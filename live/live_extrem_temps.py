@@ -65,6 +65,11 @@ TNK_OUTPUT = os.path.join(
     "extrema_tnk.png"
 )
 
+TGK_OUTPUT = os.path.join(
+    OUTPUT_DIR,
+    "extrema_tgk.png"
+)
+
 MAX_WORKERS = 16
 REQUEST_TIMEOUT = 120
 
@@ -1118,6 +1123,21 @@ PLOT_STYLES = {
         ]
     },
 
+    "TGK": {
+        "vmin": 0,
+        "vmax": 35,
+        "colors": [
+            (0.0000, "#e8f1f8"),
+            (0.1429, "#9ecae1"),
+            (0.2857, "#41b6c4"),
+            (0.4286, "#78c679"),
+            (0.5714, "#ffff66"),
+            (0.7143, "#fdae61"),
+            (0.8571, "#d7191c"),
+            (1.0000, "#7a0177")
+        ]
+    },
+
     # --------------------------------------------------------
     # TAGESMITTELTEMPERATUR – TTT
     # Gleiche Farbfolge wie TX, aber bis +35 °C
@@ -1417,6 +1437,11 @@ def draw_parameter_legend(
         ticks = list(range(-30, 31, 5))
         title = "Tiefsttemperatur in °C"
 
+    elif parameter == "TGK":
+
+        ticks = list(range(0, 36, 5))
+        title = "Tagesgang"
+
     elif parameter == "TTT":
 
         ticks = list(range(-20, 36, 5))
@@ -1673,6 +1698,17 @@ def draw_parameter_legend(
             va="center",
             fontsize=10.5,
             color="#333333"
+        )
+
+    if parameter == "TGK":
+        ax.text(
+            0.5,
+            0.07,
+            "≥25 außergewöhnlich · ≥30 extrem selten · Deutschlandrekord: 32,9",
+            transform=ax.transAxes,
+            ha="center",
+            fontsize=9.5,
+            color="#555555"
         )
 
 
@@ -2118,6 +2154,7 @@ def plot_map(
     column = {
         "TXK": "txk",
         "TNK": "tnk",
+        "TGK": "tgk",
         "TTT": "TTT",
         "SunD1": "SunD1",
         "RR1c": "RR1c",
@@ -2391,6 +2428,8 @@ def main():
         station_list
     )
 
+    gdf["tgk"] = gdf["txk"] - gdf["tnk"]
+
     log(
         f"      {len(gdf)} Stationen "
         "mit Koordinaten und CSV-Zuordnung."
@@ -2430,6 +2469,11 @@ def main():
             "TNK",
             "Tiefsttemperatur (°C)",
             TNK_OUTPUT
+        ),
+        (
+            "TGK",
+            "Tagesgang",
+            TGK_OUTPUT
         )
     ]:
 
@@ -2583,6 +2627,10 @@ def main():
 
     log(
         f"TNK-Karte: {TNK_OUTPUT}"
+    )
+
+    log(
+        f"TGK-Karte: {TGK_OUTPUT}"
     )
 
     for parameter in ("TTT", "SunD1", "RR1c", "FX1"):
