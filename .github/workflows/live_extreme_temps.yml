@@ -50,6 +50,7 @@ jobs:
           $files = @(
             "extrema_txk.png",
             "extrema_tnk.png",
+            "extrema_tgk.png",
             "extrema_ttt.png",
             "extrema_sund1.png",
             "extrema_rr1c.png",
@@ -70,6 +71,7 @@ jobs:
 
           git add .\live\output\extrema_txk.png
           git add .\live\output\extrema_tnk.png
+          git add .\live\output\extrema_tgk.png
           git add .\live\output\extrema_ttt.png
           git add .\live\output\extrema_sund1.png
           git add .\live\output\extrema_rr1c.png
