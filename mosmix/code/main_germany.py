@@ -17,6 +17,8 @@ from shapely import vectorized
 import requests
 import pandas as pd
 import geopandas as gpd
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 
@@ -94,6 +96,14 @@ PARAMETERS = {
         "aggregation": "min",
         "window_hours": 12,
         "conversion": "kelvin"
+    },
+
+    "TGK": {
+        "name": "Tagesgang",
+        "unit": "",
+        "aggregation": "difference",
+        "window_hours": 0,
+        "conversion": "identity"
     },
 
     "TTT": {
@@ -218,6 +228,21 @@ PLOT_STYLES = {
             (0.83, "#e31a1c"),
             (0.92, "#99000d"),
             (1.00, "#67000d")
+        ]
+    },
+
+    "TGK": {
+        "vmin": 0,
+        "vmax": 35,
+        "colors": [
+            (0.0000, "#e8f1f8"),
+            (0.1429, "#9ecae1"),
+            (0.2857, "#41b6c4"),
+            (0.4286, "#78c679"),
+            (0.5714, "#ffff66"),
+            (0.7143, "#fdae61"),
+            (0.8571, "#d7191c"),
+            (1.0000, "#7a0177")
         ]
     },
 
@@ -1095,7 +1120,7 @@ def process_placemark(
 
     
     # --------------------------------------------------------
-    # SECHS PARAMETER BERECHNEN
+    # SIEBEN PARAMETER BERECHNEN
     # --------------------------------------------------------
 
     for parameter, config in PARAMETERS.items():
@@ -1294,6 +1319,9 @@ def process_placemark(
             final_value = None
 
         result[parameter] = final_value
+
+    if result["TX"] is not None and result["TN"] is not None:
+        result["TGK"] = result["TX"] - result["TN"]
 
     return result
 
@@ -1951,6 +1979,11 @@ def draw_parameter_legend(
         ticks = list(range(-30, 31, 5))
         title = "Tiefsttemperatur in °C"
 
+    elif parameter == "TGK":
+
+        ticks = list(range(0, 36, 5))
+        title = "Tagesgang"
+
     elif parameter == "TTT":
 
         ticks = list(range(-20, 36, 5))
@@ -2210,6 +2243,18 @@ def draw_parameter_legend(
         )
 
         
+    if parameter == "TGK":
+        ax.text(
+            0.5,
+            0.07,
+            "≥25 außergewöhnlich · ≥30 extrem selten · Deutschlandrekord: 32,9",
+            transform=ax.transAxes,
+            ha="center",
+            fontsize=9.5,
+            color="#555555"
+        )
+
+
 def plot_map(
     germany,
     gdf,
@@ -2333,7 +2378,7 @@ def plot_map(
     
     # --------------------------------------------------------
     # RÄUMLICHE IDW-INTERPOLATION
-    # ALLE SECHS WETTERPARAMETER
+    # ALLE SIEBEN WETTERPARAMETER
     # --------------------------------------------------------
 
     if interpolated:
@@ -2697,7 +2742,7 @@ def main():
             )
 
         # --------------------------------------------
-        # ALLE SECHS KARTEN ERSTELLEN
+        # ALLE SIEBEN KARTEN ERSTELLEN
         # --------------------------------------------
 
         log("[6/6] Erstelle Prognosekarten ...")
@@ -2736,6 +2781,7 @@ def main():
                 "FX1": "wind",
                 "TX": "tx",
                 "TN": "tn",
+                "TGK": "tg",
                 "TTT": "tt"
             }
 
