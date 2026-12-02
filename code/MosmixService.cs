@@ -24,7 +24,7 @@ public class MosmixService
     public MosmixData LoadMosmixDataLatest(DateTime today)
     {
         // Nur im 00z-Lauf: Tag 1 aus echter 00z-Datei
-        if (_run == "00z" || true)
+        if (_run == "00z")
         {
             var stations00 = ParseFromDwd00z();
             var stationen00 = MosmixParser.FilterGermany(stations00).ToList();
