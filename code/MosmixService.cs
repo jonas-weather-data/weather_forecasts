@@ -21,90 +21,70 @@ public class MosmixService
         return BuildMosmixData(stationen, today);
     }
 
-    public MosmixData LoadMosmixDataLatest(DateTime today)
+   
+private List<MosmixParser.StationData> ParseFromDwdLatest()
+{
+    string tempDir = Path.Combine(Path.GetTempPath(), "mosmix_" + Guid.NewGuid());
+    Directory.CreateDirectory(tempDir);
+
+    string fileName = "MOSMIX_S_LATEST_240.kmz";
+    string url = $"https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_S/all_stations/kml/{fileName}";
+    string kmzPath = Path.Combine(tempDir, fileName);
+
+    try
     {
-        // Nur im 00z-Lauf: Tag 1 aus echter 00z-Datei
-        if (_run == "00z")
+        DownloadKmz(url, kmzPath);
+
+        var parser = new MosmixParser();
+        return parser.ParseKmz(kmzPath);
+    }
+    finally
+    {
+        try { Directory.Delete(tempDir, true); } catch { }
+    }
+}
+
+private List<MosmixParser.StationData> ParseFromDwd00z()
+{
+    string tempDir = Path.Combine(Path.GetTempPath(), "mosmix00_" + Guid.NewGuid());
+    Directory.CreateDirectory(tempDir);
+
+    var runDate = DateTime.UtcNow.Date;
+    string fileName = $"MOSMIX_S_{runDate:yyyyMMdd}00_240.kmz";
+
+    string url = $"https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_S/all_stations/kml/{fileName}";
+    string kmzPath = Path.Combine(tempDir, fileName);
+
+    try
+    {
+        DownloadKmz(url, kmzPath);
+
+        var parser = new MosmixParser();
+        return parser.ParseKmz(kmzPath);
+    }
+    finally
+    {
+        try { Directory.Delete(tempDir, true); } catch { }
+    }
+}
+
+private void DownloadKmz(string url, string kmzPath)
+{
+    using (var http = new HttpClient())
+    using (var response = http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult())
+    {
+        response.EnsureSuccessStatusCode();
+
+        using (var content = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+        using (var file = File.Create(kmzPath))
         {
-            var stations00 = ParseFromDwd00z();
-            var stationen00 = MosmixParser.FilterGermany(stations00).ToList();
-            var data00 = BuildMosmixData(stationen00, today);
-
-            double firstDay00 = data00.DailyTempMean[today];
-
-            // Rest wie bisher aus LATEST
-            var stationsLatest = ParseFromDwdLatest();
-            var stationenLatest = MosmixParser.FilterGermany(stationsLatest).ToList();
-            var dataLatest = BuildMosmixData(stationenLatest, today);
-
-            // Nur Tag 1 ersetzen
-            dataLatest.DailyTempMean[today] = firstDay00;
-
-            return dataLatest;
+            content.CopyTo(file);
         }
-
-        // Alle anderen Läufe unverändert
-        var stations = ParseFromDwdLatest();
-        var stationen = MosmixParser.FilterGermany(stations).ToList();
-        return BuildMosmixData(stationen, today);
     }
 
-    private List<MosmixParser.StationData> ParseFromDwdLatest()
-    {
-        string tempDir = Path.Combine(Path.GetTempPath(), "mosmix_" + Guid.NewGuid());
-        Directory.CreateDirectory(tempDir);
+    Console.WriteLine($"MOSMIX Download abgeschlossen: {new FileInfo(kmzPath).Length:N0} Bytes");
+}
 
-        string fileName = "MOSMIX_S_LATEST_240.kmz";
-        string url = $"https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_S/all_stations/kml/{fileName}";
-        string kmzPath = Path.Combine(tempDir, fileName);
-
-        using (var http = new HttpClient())
-        {
-            var bytes = http.GetByteArrayAsync(url).Result;
-            File.WriteAllBytes(kmzPath, bytes);
-        }
-
-        try
-        {
-            var parser = new MosmixParser();
-            return parser.ParseKmz(kmzPath);
-        }
-        finally
-        {
-            try { Directory.Delete(tempDir, true); } catch { }
-        }
-    }
-
-    private List<MosmixParser.StationData> ParseFromDwd00z()
-    {
-        string tempDir = Path.Combine(Path.GetTempPath(), "mosmix00_" + Guid.NewGuid());
-        Directory.CreateDirectory(tempDir);
-
-        // Beispiel heute (12.07.2026):
-        // DateTime.UtcNow.Date = 2026-07-12
-        // -> MOSMIX_S_2026071200_240.kmz
-        var runDate = DateTime.UtcNow.Date;
-        string fileName = $"MOSMIX_S_{runDate:yyyyMMdd}00_240.kmz";
-
-        string url = $"https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_S/all_stations/kml/{fileName}";
-        string kmzPath = Path.Combine(tempDir, fileName);
-
-        using (var http = new HttpClient())
-        {
-            var bytes = http.GetByteArrayAsync(url).Result;
-            File.WriteAllBytes(kmzPath, bytes);
-        }
-
-        try
-        {
-            var parser = new MosmixParser();
-            return parser.ParseKmz(kmzPath);
-        }
-        finally
-        {
-            try { Directory.Delete(tempDir, true); } catch { }
-        }
-    }
 
 
 
