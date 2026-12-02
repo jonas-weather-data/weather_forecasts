@@ -566,7 +566,7 @@ def create_map(
     gdf = gpd.read_file(SHAPEFILE)
 
     fig, ax = plt.subplots(
-        figsize=(8, 9.33)
+        figsize=(12, 14)
     )
 
     gdf.plot(
@@ -762,7 +762,7 @@ def create_map(
 
     plt.savefig(
         outfile,
-        dpi=70,
+        dpi=100,
         bbox_inches='tight'
     )
 
