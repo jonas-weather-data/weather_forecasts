@@ -17,6 +17,31 @@ public class MosmixService
 
     public MosmixData LoadMosmixData(DateTime today)
     {
+        return LoadMosmixDataLatest(today);
+    }
+
+    public MosmixData LoadMosmixDataLatest(DateTime today)
+    {
+        if (_run == "00z")
+        {
+            var stations00z = ParseFromDwd00z();
+            var stationen00z = MosmixParser.FilterGermany(stations00z).ToList();
+            var data00z = BuildMosmixData(stationen00z, today);
+
+            double? todayTemp = data00z.DailyTempMean.TryGetValue(today.Date, out var temp)
+                ? temp
+                : (double?)null;
+
+            var stationsLatest = ParseFromDwdLatest();
+            var stationenLatest = MosmixParser.FilterGermany(stationsLatest).ToList();
+            var dataLatest = BuildMosmixData(stationenLatest, today);
+
+            if (todayTemp.HasValue)
+                dataLatest.DailyTempMean[today.Date] = todayTemp.Value;
+
+            return dataLatest;
+        }
+
         var stations = ParseFromDwdLatest();
         var stationen = MosmixParser.FilterGermany(stations).ToList();
         return BuildMosmixData(stationen, today);
