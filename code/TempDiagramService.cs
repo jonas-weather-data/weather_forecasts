@@ -299,7 +299,7 @@ public class TempDiagramService
         var legend = new Legend
         {
             LegendPlacement = LegendPlacement.Inside,
-            LegendPosition = LegendPosition.TopRight,
+            LegendPosition = LegendPosition.TopLeft,
             LegendOrientation = LegendOrientation.Vertical,
             Font = "Segoe UI Bold",
             FontSize = 64,
