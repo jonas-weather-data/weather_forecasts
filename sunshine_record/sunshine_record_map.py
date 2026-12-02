@@ -762,7 +762,7 @@ def create_map(
 
     plt.savefig(
         outfile,
-        dpi=100,
+        dpi=80,
         bbox_inches='tight'
     )
 
