@@ -1,4 +1,5 @@
-﻿using System;
+
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -21,72 +22,68 @@ public class MosmixService
         return BuildMosmixData(stationen, today);
     }
 
-   
-private List<MosmixParser.StationData> ParseFromDwdLatest()
-{
-    string tempDir = Path.Combine(Path.GetTempPath(), "mosmix_" + Guid.NewGuid());
-    Directory.CreateDirectory(tempDir);
-
-    string fileName = "MOSMIX_S_LATEST_240.kmz";
-    string url = $"https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_S/all_stations/kml/{fileName}";
-    string kmzPath = Path.Combine(tempDir, fileName);
-
-    try
+    private List<MosmixParser.StationData> ParseFromDwdLatest()
     {
-        DownloadKmz(url, kmzPath);
+        string tempDir = Path.Combine(Path.GetTempPath(), "mosmix_" + Guid.NewGuid());
+        Directory.CreateDirectory(tempDir);
 
-        var parser = new MosmixParser();
-        return parser.ParseKmz(kmzPath);
-    }
-    finally
-    {
-        try { Directory.Delete(tempDir, true); } catch { }
-    }
-}
+        string fileName = "MOSMIX_S_LATEST_240.kmz";
+        string url = $"https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_S/all_stations/kml/{fileName}";
+        string kmzPath = Path.Combine(tempDir, fileName);
 
-private List<MosmixParser.StationData> ParseFromDwd00z()
-{
-    string tempDir = Path.Combine(Path.GetTempPath(), "mosmix00_" + Guid.NewGuid());
-    Directory.CreateDirectory(tempDir);
-
-    var runDate = DateTime.UtcNow.Date;
-    string fileName = $"MOSMIX_S_{runDate:yyyyMMdd}00_240.kmz";
-
-    string url = $"https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_S/all_stations/kml/{fileName}";
-    string kmzPath = Path.Combine(tempDir, fileName);
-
-    try
-    {
-        DownloadKmz(url, kmzPath);
-
-        var parser = new MosmixParser();
-        return parser.ParseKmz(kmzPath);
-    }
-    finally
-    {
-        try { Directory.Delete(tempDir, true); } catch { }
-    }
-}
-
-private void DownloadKmz(string url, string kmzPath)
-{
-    using (var http = new HttpClient())
-    using (var response = http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult())
-    {
-        response.EnsureSuccessStatusCode();
-
-        using (var content = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
-        using (var file = File.Create(kmzPath))
+        try
         {
-            content.CopyTo(file);
+            DownloadKmz(url, kmzPath);
+
+            var parser = new MosmixParser();
+            return parser.ParseKmz(kmzPath);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
         }
     }
 
-    Console.WriteLine($"MOSMIX Download abgeschlossen: {new FileInfo(kmzPath).Length:N0} Bytes");
-}
+    private List<MosmixParser.StationData> ParseFromDwd00z()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "mosmix00_" + Guid.NewGuid());
+        Directory.CreateDirectory(tempDir);
 
+        var runDate = DateTime.UtcNow.Date;
+        string fileName = $"MOSMIX_S_{runDate:yyyyMMdd}00_240.kmz";
 
+        string url = $"https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_S/all_stations/kml/{fileName}";
+        string kmzPath = Path.Combine(tempDir, fileName);
 
+        try
+        {
+            DownloadKmz(url, kmzPath);
+
+            var parser = new MosmixParser();
+            return parser.ParseKmz(kmzPath);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private void DownloadKmz(string url, string kmzPath)
+    {
+        using (var http = new HttpClient())
+        using (var response = http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult())
+        {
+            response.EnsureSuccessStatusCode();
+
+            using (var content = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+            using (var file = File.Create(kmzPath))
+            {
+                content.CopyTo(file);
+            }
+        }
+
+        Console.WriteLine($"MOSMIX Download abgeschlossen: {new FileInfo(kmzPath).Length:N0} Bytes");
+    }
 
     private MosmixData BuildMosmixData(List<MosmixParser.StationData> stationen, DateTime today)
     {
@@ -242,7 +239,6 @@ private void DownloadKmz(string url, string kmzPath)
             );
         }
     }
-
 }
 
 public class MosmixData
