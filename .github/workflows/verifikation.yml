@@ -40,7 +40,7 @@ jobs:
       - name: Generate MOSMIX verification maps
         shell: pwsh
         run: |
-          .\.venv\Scripts\python.exe .\live\verification_today.py
+          .\.venv\Scripts\python.exe .\live\verifikation_today.py
 
       - name: Check generated files
         shell: pwsh
