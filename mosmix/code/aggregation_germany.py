@@ -81,7 +81,7 @@ RESOLUTION_Y = 500
 NEIGHBORS = 8
 POWER = 2.0
 
-FORCE_RECREATE = False
+FORCE_RECREATE = True
 
 
 # ============================================================
