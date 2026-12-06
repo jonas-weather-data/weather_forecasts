@@ -1,5 +1,5 @@
 
-name: DWD MOSMIX Forecast Maps
+name: DWD MOSMIX Aggregation Maps
 
 permissions:
   contents: write
