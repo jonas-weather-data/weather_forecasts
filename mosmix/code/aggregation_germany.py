@@ -81,6 +81,8 @@ RESOLUTION_Y = 500
 NEIGHBORS = 8
 POWER = 2.0
 
+FORCE_RECREATE = True
+
 
 # ============================================================
 # MOSMIX-PARAMETER
@@ -1621,10 +1623,13 @@ def get_metric_style(
 # WERTE FORMATIEREN
 # ============================================================
 
-def format_value(value):
+def format_value(value, integer=False):
 
     if value is None or pd.isna(value):
         return "–"
+
+    if integer:
+        return str(int(value))
 
     return f"{value:.1f}".replace(".", ",")
 
@@ -1795,15 +1800,21 @@ def draw_state_summary(
             row["min"]
         ]
 
-        for (x, _), value in zip(
-            columns,
-            values
-        ):
-
-            ax.text(
-                x,
-                y,
-                format_value(value),
+        for (x, column_label), value in zip(
+			columns,
+			values
+		):	
+		
+			ax.text(
+				x,
+				y,
+				format_value(
+					value,
+					integer=(
+						metric["type"] == "count"
+						and column_label != "Ø"
+					)
+				),
                 transform=ax.transAxes,
                 fontsize=10.5,
                 ha="center",
@@ -1841,15 +1852,21 @@ def draw_state_summary(
         germany_stats["min"]
     ]
 
-    for (x, _), value in zip(
-        columns,
-        values
-    ):
-
-        ax.text(
-            x,
-            y,
-            format_value(value),
+    for (x, column_label), value in zip(
+		columns,
+		values
+	):
+	
+		ax.text(
+			x,
+			y,
+			format_value(
+				value,
+				integer=(
+					metric["type"] == "count"
+					and column_label != "Ø"
+				)
+			),
             transform=ax.transAxes,
             fontsize=11,
             fontweight="bold",
@@ -2143,7 +2160,10 @@ def plot_map(
         ax.text(
             text_x,
             text_y,
-            format_value(value),
+            format_value(
+				value,
+				integer=metric["type"] == "count"
+			),		
             fontsize=10,
             fontfamily="DejaVu Sans",
             fontweight="bold",
@@ -2397,14 +2417,21 @@ def main():
         exist_ok=True
     )
 
-    if already_completed_today():
+    if already_completed_today() and not FORCE_RECREATE:
 
-        log(
-            "Die Statistikkarten wurden heute bereits "
-            "erfolgreich erstellt."
-        )
+    log(
+        "Die Statistikkarten wurden heute bereits "
+        "erfolgreich erstellt."
+    )
 
-        return
+    return
+
+	if FORCE_RECREATE:
+
+    log(
+        "Erzwungene Neuerstellung aktiviert. "
+        "Der Tagesmarker wird ignoriert."
+    )
 
     if not acquire_lock():
 
