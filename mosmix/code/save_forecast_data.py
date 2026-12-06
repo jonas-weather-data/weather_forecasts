@@ -454,11 +454,18 @@ def load_mosmix_data(
         f"      {len(placemarks)} MOSMIX-Placemarks."
     )
 
-    station_lookup = (
-        station_data
-        .set_index("mosmix_code")
-        .to_dict("index")
-    )
+    station_lookup = {
+        mosmix_code: {
+            "mosmix_code": mosmix_code,
+            **station_info
+        }
+        for mosmix_code, station_info in (
+            station_data
+            .set_index("mosmix_code")
+            .to_dict("index")
+            .items()
+        )
+    }
 
     forecasts_by_station = {}
 
