@@ -81,7 +81,7 @@ RESOLUTION_Y = 500
 NEIGHBORS = 8
 POWER = 2.0
 
-FORCE_RECREATE = True
+FORCE_RECREATE = False
 
 
 # ============================================================
@@ -1801,27 +1801,25 @@ def draw_state_summary(
         ]
 
         for (x, column_label), value in zip(
-			columns,
-			values
-		):	
-		
-			ax.text(
-				x,
-				y,
-				format_value(
-					value,
-					integer=(
-						metric["type"] == "count"
-						and column_label != "Ø"
-					)
-				),
+            columns,
+            values
+        ):
+            ax.text(
+                x,
+                y,
+                format_value(
+                    value,
+                    integer=(
+                        metric["type"] == "count"
+                        and column_label != "Ø"
+                    )
+                ),
                 transform=ax.transAxes,
                 fontsize=10.5,
                 ha="center",
                 va="center",
                 color="#333333"
             )
-
         y -= line_height
 
     y -= 0.012
