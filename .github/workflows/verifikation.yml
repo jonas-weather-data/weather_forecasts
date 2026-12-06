@@ -1,0 +1,83 @@
+
+name: DWD Heute Verifikation
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [live-extrem-temps-update]
+
+jobs:
+  run-verification-maps:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore Python environment
+        id: python-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: windows-python-3.12-${{ hashFiles('requirements.txt') }}
+
+      - name: Create Python environment
+        if: steps.python-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+      - name: Generate MOSMIX verification maps
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe .\live\verification_today.py
+
+      - name: Check generated files
+        shell: pwsh
+        run: |
+          Get-ChildItem .\live\output
+
+          $files = @(
+            "deviation_txk.png",
+            "deviation_tnk.png",
+            "deviation_tgk.png",
+            "deviation_ttt.png",
+            "deviation_sund1.png",
+            "deviation_rr1c.png",
+            "deviation_fx1.png"
+          )
+
+          foreach ($file in $files) {
+            if (!(Test-Path ".\live\output\$file")) {
+              Write-Error "$file wurde nicht erzeugt."
+            }
+          }
+
+      - name: Commit and push PNGs
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add .\live\output\deviation_txk.png
+          git add .\live\output\deviation_tnk.png
+          git add .\live\output\deviation_tgk.png
+          git add .\live\output\deviation_ttt.png
+          git add .\live\output\deviation_sund1.png
+          git add .\live\output\deviation_rr1c.png
+          git add .\live\output\deviation_fx1.png
+
+          git commit -m "DWD MOSMIX-Verifikationskarten aktualisieren" `
+            || Write-Host "Keine Änderungen vorhanden."
+
+          git push origin HEAD:main
