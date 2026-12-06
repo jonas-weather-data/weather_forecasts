@@ -4,6 +4,8 @@ import math
 import zipfile
 from io import BytesIO
 from datetime import timedelta
+import gzip
+
 from xml.etree import ElementTree as ET
 
 import pandas as pd
@@ -41,10 +43,7 @@ OUTPUT_DIR = os.path.join(
     "forecast_values"
 )
 
-OUTPUT_FILE = os.path.join(
-    OUTPUT_DIR,
-    "mosmix_forecast_archive.csv"
-)
+OUTPUT_PREFIX = "mosmix_forecast_archive"
 
 LOCK_FILE = os.path.join(
     OUTPUT_DIR,
@@ -52,6 +51,16 @@ LOCK_FILE = os.path.join(
 )
 
 REQUEST_TIMEOUT = 180
+
+
+def get_archive_file(run_date):
+
+    month = pd.Timestamp(run_date).strftime("%Y-%m")
+
+    return os.path.join(
+        OUTPUT_DIR,
+        f"{OUTPUT_PREFIX}_{month}.csv.gz"
+    )
 
 
 # ============================================================
@@ -960,18 +969,21 @@ def create_aggregate_rows(
 
 def already_completed_today():
 
-    if not os.path.exists(OUTPUT_FILE):
-        return False
-
     today = pd.Timestamp.now(
         tz="Europe/Berlin"
     ).strftime("%Y-%m-%d")
 
+    output_file = get_archive_file(today)
+
+    if not os.path.exists(output_file):
+        return False
+
     existing_dates = pd.read_csv(
-        OUTPUT_FILE,
+        output_file,
         usecols=["run_date"],
         dtype=str,
-        encoding="utf-8-sig"
+        encoding="utf-8",
+        compression="gzip"
     )
 
     return (
@@ -1017,7 +1029,10 @@ def release_lock():
 # CSV SCHREIBEN
 # ============================================================
 
-def save_archive(rows):
+def save_archive(
+    rows,
+    run_date
+):
 
     if not rows:
 
@@ -1027,46 +1042,40 @@ def save_archive(rows):
 
     new_data = pd.DataFrame(rows)
 
-    if os.path.exists(OUTPUT_FILE):
+    output_file = get_archive_file(run_date)
 
-        existing_data = pd.read_csv(
-            OUTPUT_FILE,
-            encoding="utf-8-sig"
+    file_exists = os.path.exists(output_file)
+
+    # GZIP erlaubt das Anhängen weiterer komprimierter
+    # Datenblöcke. Die Datei bleibt eine reguläre CSV.gz
+    # und kann vollständig mit pandas eingelesen werden.
+
+    with gzip.open(
+        output_file,
+        mode="at",
+        encoding="utf-8",
+        newline=""
+    ) as file:
+
+        new_data.to_csv(
+            file,
+            index=False,
+            sep=",",
+            header=not file_exists,
+            na_rep=""
         )
-
-        combined_data = pd.concat(
-            [
-                existing_data,
-                new_data
-            ],
-            ignore_index=True
-        )
-
-    else:
-
-        combined_data = new_data
-
-    temp_file = OUTPUT_FILE + ".tmp"
-
-    combined_data.to_csv(
-        temp_file,
-        index=False,
-        sep=",",
-        encoding="utf-8-sig",
-        na_rep=""
-    )
-
-    os.replace(
-        temp_file,
-        OUTPUT_FILE
-    )
 
     log(
         f"      {len(new_data)} neue Datensätze gespeichert."
     )
 
     log(
-        f"      Insgesamt {len(combined_data)} Datensätze."
+        f"      Archivdatei: {output_file}"
+    )
+
+    log(
+        f"      Dateigröße: "
+        f"{os.path.getsize(output_file) / 1024 / 1024:.2f} MB"
     )
 
 
@@ -1245,7 +1254,10 @@ def main():
         log("")
         log("[5/5] Schreibe Prognosearchiv ...")
 
-        save_archive(all_rows)
+        save_archive(
+            all_rows,
+            run_date
+        )
 
         log("")
         log("=" * 70)
@@ -1265,7 +1277,7 @@ def main():
         )
 
         log(
-            f"Ausgabedatei: {OUTPUT_FILE}"
+            f"Ausgabedatei: {get_archive_file(run_date)}"
         )
 
     finally:
