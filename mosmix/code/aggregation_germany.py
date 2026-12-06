@@ -1804,6 +1804,7 @@ def draw_state_summary(
             columns,
             values
         ):
+
             ax.text(
                 x,
                 y,
@@ -1820,6 +1821,7 @@ def draw_state_summary(
                 va="center",
                 color="#333333"
             )
+
         y -= line_height
 
     y -= 0.012
@@ -1851,20 +1853,20 @@ def draw_state_summary(
     ]
 
     for (x, column_label), value in zip(
-		columns,
-		values
-	):
-	
-		ax.text(
-			x,
-			y,
-			format_value(
-				value,
-				integer=(
-					metric["type"] == "count"
-					and column_label != "Ø"
-				)
-			),
+        columns,
+        values
+    ):
+
+        ax.text(
+            x,
+            y,
+            format_value(
+                value,
+                integer=(
+                    metric["type"] == "count"
+                    and column_label != "Ø"
+                )
+            ),
             transform=ax.transAxes,
             fontsize=11,
             fontweight="bold",
@@ -2159,9 +2161,9 @@ def plot_map(
             text_x,
             text_y,
             format_value(
-				value,
-				integer=metric["type"] == "count"
-			),		
+                value,
+                integer=metric["type"] == "count"
+            ),
             fontsize=10,
             fontfamily="DejaVu Sans",
             fontweight="bold",
@@ -2417,19 +2419,19 @@ def main():
 
     if already_completed_today() and not FORCE_RECREATE:
 
-    log(
-        "Die Statistikkarten wurden heute bereits "
-        "erfolgreich erstellt."
-    )
+        log(
+            "Die Statistikkarten wurden heute bereits "
+            "erfolgreich erstellt."
+        )
 
-    return
+        return
 
-	if FORCE_RECREATE:
+    if FORCE_RECREATE:
 
-    log(
-        "Erzwungene Neuerstellung aktiviert. "
-        "Der Tagesmarker wird ignoriert."
-    )
+        log(
+            "Erzwungene Neuerstellung aktiviert. "
+            "Der Tagesmarker wird ignoriert."
+        )
 
     if not acquire_lock():
 
