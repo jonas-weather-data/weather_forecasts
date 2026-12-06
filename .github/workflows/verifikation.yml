@@ -7,7 +7,7 @@ permissions:
 on:
   workflow_dispatch:
   repository_dispatch:
-    types: [live-extrem-temps-update]
+    types: [live-verifikation]
 
 jobs:
   run-verification-maps:
