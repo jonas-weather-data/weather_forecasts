@@ -9,7 +9,7 @@ on:
 
   repository_dispatch:
     types:
-      - mosmix-update
+      - mosmix-forecast
 
 # Verhindert parallele Läufe, die sich beim Push überschneiden könnten.
 concurrency:
