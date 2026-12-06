@@ -1,0 +1,1274 @@
+
+import os
+import math
+import zipfile
+from io import BytesIO
+from datetime import timedelta
+from xml.etree import ElementTree as ET
+
+import pandas as pd
+import requests
+
+
+# ============================================================
+# KONFIGURATION
+# ============================================================
+
+MOSMIX_URL = (
+    "https://opendata.dwd.de/weather/local_forecasts/"
+    "mos/MOSMIX_S/all_stations/kml/"
+    "MOSMIX_S_LATEST_240.kmz"
+)
+
+BASE_DIR = os.path.dirname(
+    os.path.abspath(__file__)
+)
+
+REPO_DIR = os.path.dirname(
+    os.path.dirname(BASE_DIR)
+)
+
+STATION_FILE = os.path.join(
+    BASE_DIR,
+    "stationsdaten.csv"
+)
+
+OUTPUT_DIR = os.path.join(
+    REPO_DIR,
+    "mosmix",
+    "output",
+    "germany",
+    "forecast_values"
+)
+
+OUTPUT_FILE = os.path.join(
+    OUTPUT_DIR,
+    "mosmix_forecast_archive.csv"
+)
+
+LOCK_FILE = os.path.join(
+    OUTPUT_DIR,
+    ".running"
+)
+
+REQUEST_TIMEOUT = 180
+
+
+# ============================================================
+# MOSMIX-PARAMETER
+# Entspricht der Konfiguration aus main_germany.py
+# ============================================================
+
+PARAMETERS = {
+
+    "TX": {
+        "name": "Höchsttemperatur",
+        "unit": "°C",
+        "aggregation": "max",
+        "window_hours": 12,
+        "conversion": "kelvin"
+    },
+
+    "TN": {
+        "name": "Tiefsttemperatur",
+        "unit": "°C",
+        "aggregation": "min",
+        "window_hours": 12,
+        "conversion": "kelvin"
+    },
+
+    "TGK": {
+        "name": "Tagesgang",
+        "unit": "°C",
+        "aggregation": "difference",
+        "window_hours": 0,
+        "conversion": "identity"
+    },
+
+    "TTT": {
+        "name": "Tagesmitteltemperatur",
+        "unit": "°C",
+        "aggregation": "mean",
+        "window_hours": 0,
+        "conversion": "kelvin"
+    },
+
+    "SunD1": {
+        "name": "Sonnenscheindauer",
+        "unit": "h",
+        "aggregation": "sum",
+        "window_hours": 1,
+        "conversion": "seconds_to_hours"
+    },
+
+    "RR1c": {
+        "name": "Niederschlagsmenge",
+        "unit": "mm",
+        "aggregation": "sum",
+        "window_hours": 1,
+        "conversion": "identity"
+    },
+
+    "FX1": {
+        "name": "Stärkste Windböe",
+        "unit": "km/h",
+        "aggregation": "max",
+        "window_hours": 1,
+        "conversion": "ms_to_kmh"
+    }
+
+}
+
+
+# ============================================================
+# XML-NAMESPACES
+# ============================================================
+
+NS = {
+    "kml": "http://www.opengis.net/kml/2.2",
+    "dwd": (
+        "https://opendata.dwd.de/weather/lib/"
+        "pointforecast_dwd_extension_V1_0.xsd"
+    )
+}
+
+
+# ============================================================
+# HTTP
+# ============================================================
+
+HTTP = requests.Session()
+
+HTTP.headers.update({
+    "User-Agent": "DWD-MOSMIX-Prognosearchiv/1.0"
+})
+
+
+def get(url):
+
+    response = HTTP.get(
+        url,
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    return response
+
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+def log(message):
+
+    print(
+        message,
+        flush=True
+    )
+
+
+# ============================================================
+# STATIONSDATEN LADEN
+# ============================================================
+
+def load_station_data():
+
+    log("[1/5] Lade Stationsdaten ...")
+
+    if not os.path.exists(STATION_FILE):
+
+        raise FileNotFoundError(
+            f"Datei nicht gefunden: {STATION_FILE}"
+        )
+
+    df = pd.read_csv(
+        STATION_FILE,
+        sep=",",
+        dtype=str,
+        encoding="utf-8-sig",
+        keep_default_na=False
+    )
+
+    df.columns = [
+        str(column).strip().lower()
+        for column in df.columns
+    ]
+
+    required = {
+        "mosmix_code",
+        "mosmix_name",
+        "station_id",
+        "name",
+        "bundesland",
+        "latitude",
+        "longitude",
+        "stationshoehe"
+    }
+
+    missing = required - set(df.columns)
+
+    if missing:
+
+        raise ValueError(
+            "Fehlende Spalten: "
+            + ", ".join(sorted(missing))
+        )
+
+    df = df[
+        [
+            "mosmix_code",
+            "mosmix_name",
+            "station_id",
+            "name",
+            "bundesland",
+            "latitude",
+            "longitude",
+            "stationshoehe"
+        ]
+    ].copy()
+
+    for column in [
+        "mosmix_code",
+        "mosmix_name",
+        "station_id",
+        "name",
+        "bundesland"
+    ]:
+
+        df[column] = df[column].str.strip()
+
+    for column in [
+        "latitude",
+        "longitude",
+        "stationshoehe"
+    ]:
+
+        df[column] = pd.to_numeric(
+            df[column].str.replace(
+                ",",
+                ".",
+                regex=False
+            ),
+            errors="coerce"
+        )
+
+    df = df[
+        (df["mosmix_code"] != "")
+        & (df["bundesland"] != "")
+        & df["latitude"].notna()
+        & df["longitude"].notna()
+    ].copy()
+
+    df = df.drop_duplicates(
+        subset="mosmix_code",
+        keep="first"
+    )
+
+    log(
+        f"      {len(df)} Stationen geladen."
+    )
+
+    return df
+
+
+# ============================================================
+# MOSMIX-KMZ LADEN
+# ============================================================
+
+def download_mosmix():
+
+    log("[2/5] Lade aktuelle MOSMIX-Datei ...")
+
+    response = get(MOSMIX_URL)
+
+    log(
+        f"      Download: "
+        f"{len(response.content) / 1024 / 1024:.1f} MB"
+    )
+
+    return response.content
+
+
+# ============================================================
+# ZAHLEN AUS MOSMIX PARSEN
+# ============================================================
+
+def parse_forecast_values(value_text):
+
+    if not value_text:
+        return []
+
+    result = []
+
+    for token in value_text.split():
+
+        try:
+            value = float(
+                token.replace(",", ".")
+            )
+
+        except ValueError:
+            result.append(None)
+            continue
+
+        if not math.isfinite(value) or value <= -900:
+
+            result.append(None)
+            continue
+
+        result.append(value)
+
+    return result
+
+
+# ============================================================
+# MOSMIX-ZEITSTEMPEL
+# ============================================================
+
+def parse_time_steps(root):
+
+    time_steps = []
+
+    for node in root.findall(
+        ".//dwd:TimeStep",
+        NS
+    ):
+
+        try:
+
+            timestamp = pd.to_datetime(
+                node.text.strip(),
+                utc=True
+            )
+
+            time_steps.append(timestamp)
+
+        except Exception:
+            continue
+
+    if not time_steps:
+
+        raise RuntimeError(
+            "Keine MOSMIX-Zeitstempel gefunden."
+        )
+
+    return time_steps
+
+
+def parse_issue_time(root):
+
+    node = root.find(
+        ".//dwd:ProductDefinition/dwd:IssueTime",
+        NS
+    )
+
+    if node is None or not node.text:
+
+        raise RuntimeError(
+            "MOSMIX IssueTime nicht gefunden."
+        )
+
+    return pd.to_datetime(
+        node.text.strip(),
+        utc=True
+    )
+
+
+# ============================================================
+# VERFÜGBARE PROGNOSETAGE
+# ============================================================
+
+def get_forecast_dates(time_steps):
+
+    today = pd.Timestamp.now(
+        tz="Europe/Berlin"
+    ).date()
+
+    last_day = today + timedelta(days=9)
+
+    dates = sorted({
+        timestamp.date()
+        for timestamp in time_steps
+        if today <= timestamp.date() <= last_day
+    })
+
+    if not dates:
+
+        raise RuntimeError(
+            "Keine zukünftigen Prognosetage gefunden."
+        )
+
+    return dates
+
+
+# ============================================================
+# MOSMIX-DATEN EINMALIG EINLESEN
+# ============================================================
+
+def load_mosmix_data(
+    kmz_bytes,
+    station_data
+):
+
+    log("[3/5] Verarbeite MOSMIX-Daten ...")
+
+    with zipfile.ZipFile(
+        BytesIO(kmz_bytes)
+    ) as archive:
+
+        kml_files = [
+            name
+            for name in archive.namelist()
+            if name.lower().endswith(".kml")
+        ]
+
+        if not kml_files:
+
+            raise RuntimeError(
+                "Keine KML-Datei in KMZ gefunden."
+            )
+
+        with archive.open(kml_files[0]) as stream:
+            root = ET.parse(stream).getroot()
+
+    issue_time = parse_issue_time(root)
+
+    time_steps = parse_time_steps(root)
+
+    log(
+        "      MOSMIX-Lauf: "
+        + issue_time.strftime("%d.%m.%Y %Hz")
+    )
+
+    log(
+        f"      {len(time_steps)} Prognosezeitpunkte."
+    )
+
+    placemarks = root.findall(
+        ".//kml:Placemark",
+        NS
+    )
+
+    log(
+        f"      {len(placemarks)} MOSMIX-Placemarks."
+    )
+
+    station_lookup = (
+        station_data
+        .set_index("mosmix_code")
+        .to_dict("index")
+    )
+
+    forecasts_by_station = {}
+
+    for placemark in placemarks:
+
+        name_node = placemark.find(
+            "kml:name",
+            NS
+        )
+
+        if name_node is None or not name_node.text:
+            continue
+
+        mosmix_code = name_node.text.strip()
+
+        if mosmix_code not in station_lookup:
+            continue
+
+        forecasts = {}
+
+        for forecast in placemark.findall(
+            ".//dwd:Forecast",
+            NS
+        ):
+
+            element_name = forecast.get(
+                "{" + NS["dwd"] + "}elementName"
+            )
+
+            if element_name not in PARAMETERS:
+                continue
+
+            value_node = forecast.find(
+                "dwd:value",
+                NS
+            )
+
+            if value_node is None:
+                continue
+
+            values = parse_forecast_values(
+                value_node.text
+            )
+
+            if len(values) != len(time_steps):
+                continue
+
+            forecasts[element_name] = values
+
+        forecasts_by_station[mosmix_code] = {
+            "station": station_lookup[mosmix_code],
+            "forecasts": forecasts
+        }
+
+    log(
+        f"      {len(forecasts_by_station)} "
+        "zugeordnete Stationen."
+    )
+
+    return (
+        time_steps,
+        issue_time,
+        forecasts_by_station
+    )
+
+
+# ============================================================
+# EINHEITENUMRECHNUNG
+# ============================================================
+
+def convert_values(
+    values,
+    conversion
+):
+
+    if conversion == "kelvin":
+
+        return [
+            value - 273.15
+            for value in values
+        ]
+
+    if conversion == "seconds_to_hours":
+
+        return [
+            value / 3600.0
+            for value in values
+        ]
+
+    if conversion == "ms_to_kmh":
+
+        return [
+            value * 3.6
+            for value in values
+        ]
+
+    return values
+
+
+# ============================================================
+# EINZELNE STATION UND EINEN TAG AUSWERTEN
+# ============================================================
+
+def process_station_day(
+    station_info,
+    forecasts,
+    time_steps,
+    target_date
+):
+
+    day_start = pd.Timestamp(
+        target_date,
+        tz="UTC"
+    )
+
+    day_end = day_start + pd.Timedelta(days=1)
+
+    result = {
+        "mosmix_code": station_info["mosmix_code"],
+        "mosmix_name": station_info["mosmix_name"],
+        "station_id": station_info["station_id"],
+        "name": station_info["name"],
+        "bundesland": station_info["bundesland"],
+        "latitude": station_info["latitude"],
+        "longitude": station_info["longitude"],
+        "stationshoehe": station_info["stationshoehe"]
+    }
+
+    for parameter, config in PARAMETERS.items():
+
+        values = forecasts.get(parameter)
+
+        if values is None:
+
+            result[parameter] = None
+            continue
+
+        selected = []
+
+        window_hours = config["window_hours"]
+
+        for timestamp, value in zip(
+            time_steps,
+            values
+        ):
+
+            if value is None:
+                continue
+
+            # TX und TN:
+            # 12-Stunden-Intervall 06:00 bis 18:00 UTC
+
+            if window_hours == 12:
+
+                target_timestamp = (
+                    day_start
+                    + pd.Timedelta(hours=18)
+                )
+
+                if timestamp == target_timestamp:
+                    selected.append(value)
+
+            # TTT:
+            # Stundenwerte von 00:00 bis exklusiv 24:00 UTC
+
+            elif window_hours == 0:
+
+                if (
+                    timestamp >= day_start
+                    and timestamp < day_end
+                ):
+
+                    selected.append(value)
+
+            # Stundenintervalle:
+            # 01:00 bis einschließlich 24:00 UTC
+
+            else:
+
+                if (
+                    timestamp > day_start
+                    and timestamp <= day_end
+                ):
+
+                    selected.append(value)
+
+        if not selected:
+
+            result[parameter] = None
+            continue
+
+        # RR1c und SunD1:
+        # Zurückliegende Tage müssen 24 Werte besitzen.
+        # Für den aktuellen UTC-Tag gilt die Sonderbehandlung.
+
+        if window_hours == 1:
+
+            if (
+                len(selected) < 24
+                and target_date != pd.Timestamp.now(
+                    tz="UTC"
+                ).date()
+            ):
+
+                result[parameter] = None
+                continue
+
+        selected = convert_values(
+            selected,
+            config["conversion"]
+        )
+
+        # TX und TN:
+        # 12-Stunden-Extrem mit TTT-Stundenextrem
+        # des gesamten Kalendertages kombinieren.
+
+        if parameter in ("TX", "TN"):
+
+            ttt_values = forecasts.get("TTT")
+
+            if ttt_values is None:
+
+                result[parameter] = None
+                continue
+
+            ttt_selected = []
+
+            for timestamp, value in zip(
+                time_steps,
+                ttt_values
+            ):
+
+                if (
+                    value is not None
+                    and timestamp >= day_start
+                    and timestamp < day_end
+                ):
+
+                    ttt_selected.append(
+                        value - 273.15
+                    )
+
+            if not ttt_selected:
+
+                result[parameter] = None
+                continue
+
+            candidates = (
+                selected + ttt_selected
+            )
+
+            if parameter == "TX":
+
+                result[parameter] = max(
+                    candidates
+                )
+
+            else:
+
+                result[parameter] = min(
+                    candidates
+                )
+
+            continue
+
+        aggregation = config["aggregation"]
+
+        if aggregation == "max":
+
+            final_value = max(selected)
+
+        elif aggregation == "min":
+
+            final_value = min(selected)
+
+        elif aggregation == "mean":
+
+            final_value = sum(selected) / len(selected)
+
+        elif aggregation == "sum":
+
+            final_value = sum(selected)
+
+        else:
+
+            final_value = None
+
+        result[parameter] = final_value
+
+    # Tagesgang aus Höchst- und Tiefsttemperatur berechnen.
+
+    if (
+        result["TX"] is not None
+        and result["TN"] is not None
+    ):
+
+        result["TGK"] = (
+            result["TX"] - result["TN"]
+        )
+
+    return result
+
+
+# ============================================================
+# CSV-ZEILEN FÜR STATIONSWERTE
+# ============================================================
+
+def create_station_rows(
+    results,
+    target_date,
+    run_date,
+    created_at,
+    issue_time
+):
+
+    rows = []
+
+    for result in results:
+
+        for parameter, config in PARAMETERS.items():
+
+            rows.append({
+
+                "run_date": run_date,
+
+                "run_timestamp": created_at,
+
+                "issue_time": issue_time,
+
+                "forecast_date": target_date,
+
+                "record_type": "station",
+
+                "statistic": "station",
+
+                "region": result["bundesland"],
+
+                "mosmix_code": result["mosmix_code"],
+
+                "mosmix_name": result["mosmix_name"],
+
+                "station_id": result["station_id"],
+
+                "name": result["name"],
+
+                "bundesland": result["bundesland"],
+
+                "latitude": result["latitude"],
+
+                "longitude": result["longitude"],
+
+                "stationshoehe": result["stationshoehe"],
+
+                "parameter": parameter,
+
+                "parameter_name": config["name"],
+
+                "unit": config["unit"],
+
+                "value": result[parameter]
+
+            })
+
+    return rows
+
+
+# ============================================================
+# BUNDESLAND- UND DEUTSCHLANDWERTE
+# ============================================================
+
+def create_aggregate_rows(
+    results,
+    station_data,
+    target_date,
+    run_date,
+    created_at,
+    issue_time
+):
+
+    rows = []
+
+    df = pd.DataFrame(results)
+
+    state_names = sorted(
+        station_data["bundesland"]
+        .dropna()
+        .unique()
+    )
+
+    regions = [
+        (
+            "bundesland",
+            state,
+            df.loc[
+                df["bundesland"] == state
+            ]
+        )
+        for state in state_names
+    ]
+
+    regions.append((
+        "deutschland",
+        "Deutschland",
+        df
+    ))
+
+    for record_type, region, region_df in regions:
+
+        for parameter, config in PARAMETERS.items():
+
+            values = pd.to_numeric(
+                region_df[parameter],
+                errors="coerce"
+            ).dropna()
+
+            statistics = {
+
+                "max": (
+                    values.max()
+                    if not values.empty
+                    else None
+                ),
+
+                "mean": (
+                    values.mean()
+                    if not values.empty
+                    else None
+                ),
+
+                "min": (
+                    values.min()
+                    if not values.empty
+                    else None
+                )
+
+            }
+
+            for statistic, value in statistics.items():
+
+                rows.append({
+
+                    "run_date": run_date,
+
+                    "run_timestamp": created_at,
+
+                    "issue_time": issue_time,
+
+                    "forecast_date": target_date,
+
+                    "record_type": record_type,
+
+                    "statistic": statistic,
+
+                    "region": region,
+
+                    "mosmix_code": "",
+
+                    "mosmix_name": "",
+
+                    "station_id": "",
+
+                    "name": "",
+
+                    "bundesland": (
+                        region
+                        if record_type == "bundesland"
+                        else ""
+                    ),
+
+                    "latitude": None,
+
+                    "longitude": None,
+
+                    "stationshoehe": None,
+
+                    "parameter": parameter,
+
+                    "parameter_name": config["name"],
+
+                    "unit": config["unit"],
+
+                    "value": value
+
+                })
+
+    return rows
+
+
+# ============================================================
+# TAGESSTATUS PRÜFEN
+# ============================================================
+
+def already_completed_today():
+
+    if not os.path.exists(OUTPUT_FILE):
+        return False
+
+    today = pd.Timestamp.now(
+        tz="Europe/Berlin"
+    ).strftime("%Y-%m-%d")
+
+    existing_dates = pd.read_csv(
+        OUTPUT_FILE,
+        usecols=["run_date"],
+        dtype=str,
+        encoding="utf-8-sig"
+    )
+
+    return (
+        existing_dates["run_date"] == today
+    ).any()
+
+
+# ============================================================
+# SPERRE
+# ============================================================
+
+def acquire_lock():
+
+    try:
+
+        descriptor = os.open(
+            LOCK_FILE,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        )
+
+        with os.fdopen(
+            descriptor,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            file.write(str(os.getpid()))
+
+        return True
+
+    except FileExistsError:
+
+        return False
+
+
+def release_lock():
+
+    if os.path.exists(LOCK_FILE):
+        os.remove(LOCK_FILE)
+
+
+# ============================================================
+# CSV SCHREIBEN
+# ============================================================
+
+def save_archive(rows):
+
+    if not rows:
+
+        raise RuntimeError(
+            "Es wurden keine CSV-Datensätze erzeugt."
+        )
+
+    new_data = pd.DataFrame(rows)
+
+    if os.path.exists(OUTPUT_FILE):
+
+        existing_data = pd.read_csv(
+            OUTPUT_FILE,
+            encoding="utf-8-sig"
+        )
+
+        combined_data = pd.concat(
+            [
+                existing_data,
+                new_data
+            ],
+            ignore_index=True
+        )
+
+    else:
+
+        combined_data = new_data
+
+    temp_file = OUTPUT_FILE + ".tmp"
+
+    combined_data.to_csv(
+        temp_file,
+        index=False,
+        sep=",",
+        encoding="utf-8-sig",
+        na_rep=""
+    )
+
+    os.replace(
+        temp_file,
+        OUTPUT_FILE
+    )
+
+    log(
+        f"      {len(new_data)} neue Datensätze gespeichert."
+    )
+
+    log(
+        f"      Insgesamt {len(combined_data)} Datensätze."
+    )
+
+
+# ============================================================
+# HAUPTPROGRAMM
+# ============================================================
+
+def main():
+
+    log("")
+    log("=" * 70)
+    log("MOSMIX – PROGNOSEARCHIV DEUTSCHLAND")
+    log("=" * 70)
+
+    os.makedirs(
+        OUTPUT_DIR,
+        exist_ok=True
+    )
+
+    if already_completed_today():
+
+        log(
+            "Für heute existiert bereits ein erfolgreicher "
+            "MOSMIX-Lauf. Abbruch."
+        )
+
+        return
+
+    if not acquire_lock():
+
+        log(
+            "Ein anderer Lauf ist bereits aktiv. Abbruch."
+        )
+
+        return
+
+    try:
+
+        created_at = pd.Timestamp.now(
+            tz="Europe/Berlin"
+        ).isoformat()
+
+        run_date = pd.Timestamp.now(
+            tz="Europe/Berlin"
+        ).strftime("%Y-%m-%d")
+
+        # ----------------------------------------------------
+        # 1. STATIONSDATEN
+        # ----------------------------------------------------
+
+        station_data = load_station_data()
+
+        # ----------------------------------------------------
+        # 2. MOSMIX DOWNLOAD
+        # ----------------------------------------------------
+
+        kmz_bytes = download_mosmix()
+
+        # ----------------------------------------------------
+        # 3. MOSMIX-DATEN EINLESEN
+        # ----------------------------------------------------
+
+        (
+            time_steps,
+            issue_time,
+            forecasts_by_station
+        ) = load_mosmix_data(
+            kmz_bytes,
+            station_data
+        )
+
+        forecast_dates = get_forecast_dates(
+            time_steps
+        )
+
+        log("")
+
+        log(
+            f"{len(forecast_dates)} Prognosetage gefunden:"
+        )
+
+        for target_date in forecast_dates:
+
+            log(
+                target_date.strftime("%d.%m.%Y")
+            )
+
+        # ----------------------------------------------------
+        # 4. ALLE PROGNOSETAGE AUSWERTEN
+        # ----------------------------------------------------
+
+        all_rows = []
+
+        for day_number, target_date in enumerate(
+            forecast_dates,
+            start=1
+        ):
+
+            log("")
+            log("=" * 70)
+
+            log(
+                f"PROGNOSETAG {day_number}/{len(forecast_dates)}: "
+                + target_date.strftime("%d.%m.%Y")
+            )
+
+            log("=" * 70)
+
+            results = []
+
+            for mosmix_code, station_data_entry in (
+                forecasts_by_station.items()
+            ):
+
+                result = process_station_day(
+                    station_info=station_data_entry["station"],
+                    forecasts=station_data_entry["forecasts"],
+                    time_steps=time_steps,
+                    target_date=target_date
+                )
+
+                results.append(result)
+
+            log(
+                f"      {len(results)} Stationen ausgewertet."
+            )
+
+            for parameter in PARAMETERS:
+
+                valid_count = sum(
+                    1
+                    for result in results
+                    if result[parameter] is not None
+                )
+
+                log(
+                    f"      {parameter}: "
+                    f"{valid_count} gültige Stationen"
+                )
+
+            # Stationswerte
+
+            all_rows.extend(
+                create_station_rows(
+                    results=results,
+                    target_date=target_date,
+                    run_date=run_date,
+                    created_at=created_at,
+                    issue_time=issue_time.isoformat()
+                )
+            )
+
+            # Bundesland- und Deutschlandwerte
+
+            all_rows.extend(
+                create_aggregate_rows(
+                    results=results,
+                    station_data=station_data,
+                    target_date=target_date,
+                    run_date=run_date,
+                    created_at=created_at,
+                    issue_time=issue_time.isoformat()
+                )
+            )
+
+        if not all_rows:
+
+            raise RuntimeError(
+                "Es wurden keine Prognosedaten erzeugt."
+            )
+
+        # ----------------------------------------------------
+        # 5. CSV ARCHIVIEREN
+        # ----------------------------------------------------
+
+        log("")
+        log("[5/5] Schreibe Prognosearchiv ...")
+
+        save_archive(all_rows)
+
+        log("")
+        log("=" * 70)
+        log("MOSMIX-PROGNOSEARCHIV ERFOLGREICH AKTUALISIERT")
+        log("=" * 70)
+
+        log(
+            f"Prognoselauf: {issue_time.strftime('%d.%m.%Y %Hz')}"
+        )
+
+        log(
+            f"Prognosetage: {len(forecast_dates)}"
+        )
+
+        log(
+            f"Neue Datensätze: {len(all_rows)}"
+        )
+
+        log(
+            f"Ausgabedatei: {OUTPUT_FILE}"
+        )
+
+    finally:
+
+        release_lock()
+
+
+# ============================================================
+# START
+# ============================================================
+
+if __name__ == "__main__":
+    main()
