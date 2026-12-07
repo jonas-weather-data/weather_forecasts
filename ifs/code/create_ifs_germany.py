@@ -85,8 +85,6 @@ def fetch_station_batch(start_index, batch, run_string):
     latitudes = ",".join(f"{float(row.latitude):.5f}" for row in batch.itertuples())
     longitudes = ",".join(f"{float(row.longitude):.5f}" for row in batch.itertuples())
 
-    first_date = datetime.strptime(run_string[:10], "%Y-%m-%d").date()
-    last_date = first_date + timedelta(days=1)
     params = {
         "latitude": latitudes,
         "longitude": longitudes,
@@ -97,21 +95,23 @@ def fetch_station_batch(start_index, batch, run_string):
         "temperature_unit": "celsius",
         "wind_speed_unit": "ms",
         "precipitation_unit": "mm",
-        "hourly": "temperature_2m",
+        "hourly": "temperature_2m,sunshine_duration",
         "daily": (
             "temperature_2m_max,temperature_2m_min,"
             "precipitation_sum,wind_gusts_10m_max"
         ),
-        "minutely_15": "sunshine_duration",
-        "start_minutely_15": f"{first_date.isoformat()}T00:00",
-        "end_minutely_15": f"{last_date.isoformat()}T23:45"
+        
     }
 
     last_error = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             response = requests.get(API_URL, params=params, timeout=TIMEOUT)
-            response.raise_for_status()
+            if not response.ok:
+                raise requests.HTTPError(
+                    f"HTTP {response.status_code}: {response.text[:1000]}",
+                    response=response
+                )
             data = response.json()
 
             if isinstance(data, dict) and data.get("error"):
@@ -135,12 +135,6 @@ def fetch_station_batch(start_index, batch, run_string):
                         f"API-Antwort für Standort {start_index + location_index} "
                         "enthält keine Stunden- oder Tageswerte."
                     )
-                if "minutely_15" not in location_data:
-                    raise ValueError(
-                        f"API-Antwort für Standort {start_index + location_index} "
-                        "enthält keine 15-Minuten-Werte für die Sonnenscheindauer."
-                    )
-
             return start_index, data
 
         except (requests.RequestException, ValueError) as error:
@@ -213,25 +207,28 @@ def get_daily_mean_temperature(hourly, date_string):
     return float(np.mean(selected))
 
 
-def get_daily_sunshine(minutely_15, date_string, station_code):
-    times = minutely_15.get("time", [])
-    values = minutely_15.get("sunshine_duration", [])
+def get_daily_sunshine(hourly, date_string, station_code):
+    times = hourly.get("time", [])
+    values = hourly.get("sunshine_duration", [])
+    next_date = (datetime.strptime(date_string, "%Y-%m-%d").date()
+                 + timedelta(days=1)).isoformat()
+
     selected = [
         value
         for timestamp, value in zip(times, values)
-        if timestamp.startswith(date_string)
+        if date_string < timestamp <= f"{next_date}T00:00"
     ]
 
-    if len(selected) != 96:
+    if len(selected) != 24:
         raise ValueError(
             f"Sonnenscheindauer für Station {station_code} am {date_string}: "
-            f"{len(selected)} statt 96 Viertelstundenwerte erhalten."
+            f"{len(selected)} statt 24 Stundenwerte erhalten."
         )
     if any(value is None for value in selected):
         missing = sum(value is None for value in selected)
         raise ValueError(
             f"Sonnenscheindauer für Station {station_code} am {date_string}: "
-            f"{missing} fehlende Viertelstundenwerte."
+            f"{missing} fehlende Stundenwerte."
         )
 
     return float(np.sum(np.asarray(selected, dtype=float)) / 3600.0)
@@ -245,7 +242,6 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
         data = forecasts[index]
         daily = data["daily"]
         hourly = data["hourly"]
-        minutely_15 = data["minutely_15"]
 
         temperature_mean = get_daily_mean_temperature(hourly, date_string)
         temperature_max = get_daily_value(daily, "temperature_2m_max", date_string)
@@ -253,7 +249,7 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
         precipitation = get_daily_value(daily, "precipitation_sum", date_string)
         max_gust = get_daily_value(daily, "wind_gusts_10m_max", date_string)
         sunshine = get_daily_sunshine(
-            minutely_15, date_string, station["mosmix_code"]
+            hourly, date_string, station["mosmix_code"]
         )
 
         values_by_parameter = {
