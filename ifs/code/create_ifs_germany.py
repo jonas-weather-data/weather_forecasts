@@ -12,6 +12,7 @@ import requests
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATION_FILE = os.path.join(BASE_DIR, "stationsdaten.csv")
 OUTPUT_DIR = os.path.join(BASE_DIR, "ifs_archive")
+
 API_URL = "https://single-runs-api.open-meteo.com/v1/forecast"
 MODEL = "ecmwf_ifs"
 RUN_HOUR_UTC = 0
@@ -49,6 +50,7 @@ def load_station_data():
         encoding="utf-8-sig"
     )
     stations.columns = stations.columns.str.strip()
+
     required_columns = {
         "mosmix_code", "mosmix_name", "station_id", "name",
         "bundesland", "latitude", "longitude", "stationshoehe"
@@ -58,6 +60,7 @@ def load_station_data():
         raise ValueError(
             f"Fehlende Spalten in stationsdaten.csv: {sorted(missing_columns)}"
         )
+
     stations["mosmix_code"] = stations["mosmix_code"].str.strip()
     if stations["mosmix_code"].duplicated().any():
         raise ValueError("Doppelte mosmix_code in stationsdaten.csv.")
@@ -67,6 +70,7 @@ def load_station_data():
     stations["stationshoehe"] = pd.to_numeric(
         stations["stationshoehe"], errors="coerce"
     )
+
     if stations.empty:
         raise ValueError("Keine Stationsdaten gefunden.")
     if not np.isfinite(
@@ -80,6 +84,7 @@ def load_station_data():
 def fetch_station_batch(start_index, batch, run_string):
     latitudes = ",".join(f"{float(row.latitude):.5f}" for row in batch.itertuples())
     longitudes = ",".join(f"{float(row.longitude):.5f}" for row in batch.itertuples())
+
     params = {
         "latitude": latitudes,
         "longitude": longitudes,
@@ -95,6 +100,7 @@ def fetch_station_batch(start_index, batch, run_string):
             "temperature_2m_max,temperature_2m_min,wind_gusts_10m_max"
         )
     }
+
     last_error = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -104,6 +110,7 @@ def fetch_station_batch(start_index, batch, run_string):
 
             if isinstance(data, dict) and data.get("error"):
                 raise ValueError(data.get("reason", "Open-Meteo API-Fehler"))
+
             if isinstance(data, dict):
                 data = [data]
             if not isinstance(data, list) or len(data) != len(batch):
@@ -111,6 +118,7 @@ def fetch_station_batch(start_index, batch, run_string):
                     f"Unerwartete API-Antwort: erwartet {len(batch)} Standorte, "
                     f"erhalten {len(data) if isinstance(data, list) else type(data).__name__}."
                 )
+
             for location_index, location_data in enumerate(data):
                 if not isinstance(location_data, dict):
                     raise ValueError(
@@ -138,6 +146,7 @@ def fetch_station_batch(start_index, batch, run_string):
                         f"API-Antwort für Standort {start_index + location_index}: "
                         f"fehlende Tagesfelder {sorted(missing_daily)}."
                     )
+
             return start_index, data
 
         except (requests.RequestException, ValueError) as error:
@@ -163,6 +172,7 @@ def load_forecasts(stations, run_date):
         f"Lade ECMWF IFS ({MODEL}) für {len(stations)} Stationen in "
         f"{len(batches)} API-Anfragen, Modelllauf {run_string} UTC."
     )
+
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         futures = {
             executor.submit(fetch_station_batch, start, batch, run_string): start
@@ -175,6 +185,7 @@ def load_forecasts(stations, run_date):
                 forecasts[start_index + offset] = location_data
             completed += len(batch_data)
             print(f"[{completed}/{len(stations)}] Stationen geladen.")
+
     if any(item is None for item in forecasts):
         raise RuntimeError("Nicht für alle Stationen wurden Prognosedaten geladen.")
     return forecasts
@@ -207,6 +218,7 @@ def get_hourly_daily_sum(hourly, parameter, date_string, station_code):
         for timestamp, value in zip(times, values)
         if start_time < timestamp <= end_time
     ]
+
     if len(selected) != 24:
         raise ValueError(
             f"{parameter} für Station {station_code} am {date_string}: "
@@ -220,6 +232,7 @@ def get_hourly_daily_sum(hourly, parameter, date_string, station_code):
             f"{parameter} für Station {station_code} am {date_string}: "
             f"{missing} fehlende oder ungültige Stundenwerte."
         )
+
     return float(np.sum(np.asarray(selected, dtype=float)))
 
 
@@ -247,6 +260,7 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
         data = forecasts[index]
         daily = data["daily"]
         hourly = data["hourly"]
+
         temperature_mean = get_daily_mean_temperature(hourly, date_string)
         temperature_max = get_daily_value(daily, "temperature_2m_max", date_string)
         temperature_min = get_daily_value(daily, "temperature_2m_min", date_string)
@@ -257,6 +271,7 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
         sunshine = get_hourly_daily_sum(
             hourly, "sunshine_duration", date_string, station["mosmix_code"]
         ) / 3600.0
+
         values_by_parameter = {
             "TTT": temperature_mean,
             "TX": temperature_max,
@@ -270,6 +285,7 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
             "FX1": max_gust,
             "SunD1": round(sunshine, 1) if np.isfinite(sunshine) else np.nan
         }
+
         for parameter, value in values_by_parameter.items():
             parameter_name, unit = PARAMETERS[parameter]
             results.append({
@@ -290,6 +306,7 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
                 "unit": unit,
                 "value": value
             })
+
     return results
 
 
@@ -302,6 +319,7 @@ def calculate_region_averages(station_results):
         parameter_name = parameter_df.iloc[0]["parameter_name"]
         unit = parameter_df.iloc[0]["unit"]
         forecast_date = parameter_df.iloc[0]["forecast_date"]
+
         for bundesland in sorted(parameter_df["bundesland"].dropna().unique()):
             region_df = parameter_df[parameter_df["bundesland"] == bundesland]
             results.append({
@@ -318,6 +336,7 @@ def calculate_region_averages(station_results):
                     else region_df["value"].mean()
                 )
             })
+
         results.append({
             "forecast_date": forecast_date,
             "record_type": "germany",
@@ -341,11 +360,13 @@ def save_archive(result_df, run_date):
     output_file = os.path.join(
         OUTPUT_DIR, f"ifs_{run_date.strftime('%Y-%m')}.csv.gz"
     )
+
     if os.path.exists(output_file):
         existing_df = pd.read_csv(output_file, compression="gzip")
         existing_df["run_date"] = existing_df["run_date"].astype(str)
         existing_df = existing_df[existing_df["run_date"] != run_date.isoformat()]
         result_df = pd.concat([existing_df, result_df], ignore_index=True)
+
     temp_output = output_file + ".tmp"
     try:
         result_df.to_csv(temp_output, index=False, compression="gzip")
@@ -367,9 +388,9 @@ from pyproj import Transformer
 from shapely.ops import unary_union
 from shapely import vectorized
 
-
 SHAPEFILE = os.path.join(BASE_DIR, "gadm41_DEU_1.json")
 MAP_OUTPUT_DIR = os.path.join(BASE_DIR, "ifs_maps")
+
 MAP_PARAMETERS = {
     "TX": ("Tageshöchsttemperatur (°C)", ""),
     "TN": ("Tagestiefsttemperatur (°C)", ""),
@@ -379,6 +400,7 @@ MAP_PARAMETERS = {
     "RR1c": ("Niederschlagsmenge (mm)", "mm"),
     "FX1": ("Stärkste Windböe (km/h)", "km/h")
 }
+
 PLOT_STYLES = {
     "TX": {"vmin": -20, "vmax": 50, "colors": [
         (0.00, "#08306b"), (0.20, "#6baed6"), (0.35, "#31a354"),
@@ -427,6 +449,7 @@ PLOT_STYLES = {
         (0.8500, "#e45ca8"), (1.0000, "#f768a1")
     ]}
 }
+
 MAP_NAMES = {
     "TX": "tx", "TN": "tn", "TGK": "tg",
     "TTT": "tt", "SunD1": "sonne",
@@ -739,6 +762,7 @@ def main():
     stations = load_station_data()
     print(f"{len(stations)} Stationen geladen.")
     forecasts = load_forecasts(stations, run_date)
+
     all_results = []
     for day_offset in range(15):
         forecast_date = run_date + timedelta(days=day_offset)
@@ -749,6 +773,7 @@ def main():
         region_results = calculate_region_averages(station_results)
         all_results.extend(station_results)
         all_results.extend(region_results)
+
     result_df = pd.DataFrame(all_results)
     result_df.insert(0, "run_date", run_date.isoformat())
     result_df.insert(1, "run_timestamp", run_timestamp)
@@ -757,6 +782,7 @@ def main():
     print("\nVorhersage erfolgreich gespeichert:")
     print(output_file)
     print(f"Datensätze: {record_count}")
+
     print("\nLade Deutschland-Geometrie ...")
     germany = load_germany()
     forecast_dates = sorted(result_df["forecast_date"].dropna().astype(str).unique())
@@ -768,6 +794,7 @@ def main():
     print(f"\nPrognoselauf: {run_date.isoformat()}")
     print(f"Prognosetage: {', '.join(forecast_dates)}")
     print(f"Kartenausgabe: {MAP_OUTPUT_DIR}")
+
     daily_data = {}
     for day_number, forecast_date in enumerate(forecast_dates, start=1):
         print(f"\nPROGNOSETAG {day_number}: {forecast_date}", flush=True)
