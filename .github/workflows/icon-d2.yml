@@ -56,7 +56,7 @@ jobs:
 
       - name: ICON-D2-Prognose und Karten erstellen
         run: |
-          python icon-d2/code/create_icon_d2.py
+          python icon-d2/code/main_germany.py
 
       # ------------------------------------------------------
       # 5. ERZEUGTE DATEIEN PRÜFEN
