@@ -1,4 +1,3 @@
-```yaml
 name: ECMWF IFS Forecast Maps
 
 permissions:
@@ -136,4 +135,3 @@ jobs:
             echo "Archiv und Prognosekarten erfolgreich übertragen."
 
           fi
-```
