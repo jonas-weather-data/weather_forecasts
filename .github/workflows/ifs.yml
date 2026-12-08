@@ -28,6 +28,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: true
 
       # ------------------------------------------------------
       # 2. PYTHON EINRICHTEN
@@ -63,6 +64,8 @@ jobs:
 
       - name: Erzeugte Dateien prüfen
         run: |
+          set -euo pipefail
+
           ARCHIVE_DIR="ifs/code/ifs_archive"
           OUTPUT_DIR="ifs/code/ifs_maps"
 
@@ -89,8 +92,62 @@ jobs:
             exit 1
           fi
 
-          echo "$archive_count Archivdatei(en) erfolgreich vorhanden."
-          echo "$map_count aktuelle Prognosekarten erfolgreich erzeugt."
+          echo "$archive_count Archivdatei(en) erfolgreich erzeugt."
+          echo "$map_count Prognosekarten erfolgreich erzeugt."
 
           echo "Archivdateien:"
           ls -lh "$ARCHIVE_DIR"
+
+          echo "Prognosekarten:"
+          ls -lh "$OUTPUT_DIR"
+
+      # ------------------------------------------------------
+      # 6. GITHUB IDENTITÄT KONFIGURIEREN
+      # ------------------------------------------------------
+
+      - name: Git konfigurieren
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # ------------------------------------------------------
+      # 7. ARCHIV UND KARTEN COMMITTEN UND PUSHEN
+      # ------------------------------------------------------
+
+      - name: Archiv und Karten committen und pushen
+        run: |
+          set -euo pipefail
+
+          git add -f -A -- ifs/code/ifs_archive/ ifs/code/ifs_maps/
+
+          if git diff --cached --quiet; then
+            echo "Keine Änderungen an Archiv oder Prognosekarten."
+            exit 0
+          fi
+
+          git commit -m "ECMWF IFS-Prognose und Karten aktualisieren"
+
+          branch="${GITHUB_REF_NAME}"
+
+          for attempt in 1 2 3 4 5; do
+            echo "Push-Versuch ${attempt}/5 ..."
+
+            git fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+
+            if ! git rebase -X theirs "refs/remotes/origin/${branch}"; then
+              echo "Rebase fehlgeschlagen. Abbruch statt Änderungen zu überschreiben."
+              git rebase --abort || true
+              exit 1
+            fi
+
+            if git push origin "HEAD:refs/heads/${branch}"; then
+              echo "Archiv und Prognosekarten erfolgreich auf GitHub übertragen."
+              exit 0
+            fi
+
+            echo "Push abgelehnt; aktueller Remote-Stand wird erneut integriert."
+            sleep $((attempt * 2))
+          done
+
+          echo "Push nach fünf Versuchen fehlgeschlagen."
+          exit 1
