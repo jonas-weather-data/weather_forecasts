@@ -17,16 +17,21 @@ from eccodes import (
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATION_FILE = os.path.join(BASE_DIR, "stationsdaten.csv")
+GRID_FILE = os.path.join(BASE_DIR, "icon_station_grid.csv")
 OUTPUT_DIR = os.path.join(BASE_DIR, "icon_archive")
 MAP_OUTPUT_DIR = os.path.join(BASE_DIR, "icon_maps")
 SHAPEFILE = os.path.join(BASE_DIR, "gadm41_DEU_1.json")
 
 DWD_BASE_URL = "https://opendata.dwd.de/weather/nwp/v1/m/icon"
-MODEL_NAME = "DWD-ICON-Global"
+MODEL_NAME = "DWD ICON Global"
 RUN_INTERVAL_HOURS = 6
-TIMEOUT = 180
+EXPECTED_GRID_POINTS = 2_949_120
+EXPECTED_GRID_NUMBER = 26
+EXPECTED_GRID_TYPE = "unstructured_grid"
+TIMEOUT = (30, 180)
 MAX_RETRIES = 3
 MAX_WORKERS = 6
+EARTH_RADIUS_KM = 6371.229
 
 SUNSHINE_THRESHOLD_LOW = 60.0
 SUNSHINE_THRESHOLD_HIGH = 180.0
@@ -41,13 +46,185 @@ PARAMETERS = {
     "FX1": ("Maximale Windböe", "m/s")
 }
 
-
 HTTP = requests.Session()
 HTTP.headers.update({"User-Agent": "DWD-ICON-Germany-Forecast/1.0"})
 
 
 def log(message):
     print(message, flush=True)
+
+
+def normalize_uuid(value):
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex().lower()
+    if isinstance(value, (list, tuple, np.ndarray)):
+        try:
+            return bytes(value).hex().lower()
+        except (TypeError, ValueError):
+            pass
+    if isinstance(value, int):
+        return f"{value:032x}"[-32:]
+    text = str(value).strip().lower()
+    if text in {"", "unbekannt", "unknown", "none", "nan"}:
+        return None
+    text = text.removeprefix("0x").replace("-", "").replace(" ", "")
+    return text or None
+
+
+def safe_codes_get(gid, key, default=None):
+    try:
+        return codes_get(gid, key)
+    except Exception:
+        return default
+
+
+def load_station_data():
+    if not os.path.exists(STATION_FILE):
+        raise FileNotFoundError(STATION_FILE)
+    if not os.path.exists(GRID_FILE):
+        raise FileNotFoundError(GRID_FILE)
+
+    stations = pd.read_csv(
+        STATION_FILE,
+        dtype={"station_id": str, "mosmix_code": str},
+        encoding="utf-8-sig"
+    )
+    grid = pd.read_csv(
+        GRID_FILE,
+        sep=";",
+        dtype={"mosmix_code": str},
+        encoding="utf-8-sig"
+    )
+    stations.columns = stations.columns.str.strip()
+    grid.columns = grid.columns.str.strip()
+
+    required_station_columns = {
+        "mosmix_code", "mosmix_name", "station_id", "name",
+        "bundesland", "latitude", "longitude", "stationshoehe"
+    }
+    required_grid_columns = {"mosmix_code", "grid_index"}
+    missing_station = required_station_columns - set(stations.columns)
+    missing_grid = required_grid_columns - set(grid.columns)
+    if missing_station:
+        raise ValueError(
+            f"Fehlende Spalten in stationsdaten.csv: {sorted(missing_station)}"
+        )
+    if missing_grid:
+        raise ValueError(
+            f"Fehlende Spalten in icon_station_grid.csv: {sorted(missing_grid)}"
+        )
+
+    stations["mosmix_code"] = stations["mosmix_code"].astype(str).str.strip()
+    grid["mosmix_code"] = grid["mosmix_code"].astype(str).str.strip()
+    if stations["mosmix_code"].duplicated().any():
+        raise ValueError("Doppelte mosmix_code in stationsdaten.csv.")
+    if grid["mosmix_code"].duplicated().any():
+        raise ValueError("Doppelte mosmix_code in icon_station_grid.csv.")
+
+    stations["latitude"] = pd.to_numeric(stations["latitude"], errors="raise")
+    stations["longitude"] = pd.to_numeric(stations["longitude"], errors="raise")
+    stations["stationshoehe"] = pd.to_numeric(
+        stations["stationshoehe"], errors="coerce"
+    )
+    grid["grid_index"] = pd.to_numeric(grid["grid_index"], errors="raise")
+
+    if stations.empty:
+        raise ValueError("Keine Stationsdaten gefunden.")
+    if not np.isfinite(
+        stations[["latitude", "longitude"]].to_numpy(dtype=float)
+    ).all():
+        raise ValueError("Ungültige Stationskoordinaten.")
+    if grid["grid_index"].isna().any():
+        raise ValueError("Fehlende grid_index-Werte in icon_station_grid.csv.")
+    if not np.equal(
+        grid["grid_index"].to_numpy(dtype=float),
+        np.floor(grid["grid_index"].to_numpy(dtype=float))
+    ).all():
+        raise ValueError("Nicht ganzzahlige grid_index-Werte in icon_station_grid.csv.")
+
+    metadata_columns = [
+        column for column in (
+            "grid_latitude", "grid_longitude", "distance_km",
+            "grid_type", "grid_number", "grid_uuid", "grid_run"
+        )
+        if column in grid.columns
+    ]
+    grid_subset = grid[["mosmix_code", "grid_index"] + metadata_columns].copy()
+    merged = stations.merge(
+        grid_subset,
+        on="mosmix_code",
+        how="left",
+        validate="one_to_one",
+        indicator=True
+    )
+    missing = merged[merged["_merge"] != "both"]
+    if not missing.empty:
+        raise ValueError(
+            "Keine Gitterzuordnung für folgende Stationen: "
+            + ", ".join(missing["mosmix_code"].astype(str))
+        )
+    merged = merged.drop(columns="_merge")
+
+    grid_indices = merged["grid_index"].to_numpy(dtype=np.int64)
+    if np.any(grid_indices < 0) or np.any(grid_indices >= EXPECTED_GRID_POINTS):
+        raise ValueError("grid_index außerhalb des ICON-Global-Gitters.")
+
+    if "grid_type" in merged.columns:
+        grid_types = merged["grid_type"].dropna().astype(str).unique()
+        if len(grid_types) and any(
+            "ICON-GLOBAL-R03B07" not in value.upper() for value in grid_types
+        ):
+            raise ValueError(
+                f"Unerwarteter Gittertyp in icon_station_grid.csv: {grid_types.tolist()}"
+            )
+
+    if "grid_number" in merged.columns:
+        grid_numbers = pd.to_numeric(
+            merged["grid_number"], errors="coerce"
+        ).dropna().unique()
+        if len(grid_numbers) and any(
+            int(value) != EXPECTED_GRID_NUMBER for value in grid_numbers
+        ):
+            raise ValueError(
+                f"Unerwartete Gitterkennung in icon_station_grid.csv: {grid_numbers.tolist()}"
+            )
+
+    grid_uuids = []
+    if "grid_uuid" in merged.columns:
+        grid_uuids = sorted({
+            normalize_uuid(value)
+            for value in merged["grid_uuid"].dropna().unique()
+            if normalize_uuid(value)
+        })
+        if len(grid_uuids) > 1:
+            raise ValueError(
+                "icon_station_grid.csv enthält mehrere Gitter-UUIDs: "
+                + ", ".join(grid_uuids)
+            )
+
+    grid_info = {
+        "point_count": EXPECTED_GRID_POINTS,
+        "grid_number": EXPECTED_GRID_NUMBER,
+        "grid_type": EXPECTED_GRID_TYPE,
+        "uuid": grid_uuids[0] if grid_uuids else None
+    }
+
+    if "distance_km" in merged.columns:
+        distances = pd.to_numeric(merged["distance_km"], errors="coerce")
+        if distances.notna().any():
+            log(
+                f"Stationszuordnung aus CSV übernommen. Mittlere Distanz: "
+                f"{distances.mean():.2f} km, maximal: {distances.max():.2f} km."
+            )
+
+    log(
+        f"ICON-Gitter: R03B07, {EXPECTED_GRID_POINTS:,} Punkte; "
+        f"UUID: {grid_info['uuid'] or 'nicht in CSV hinterlegt'}."
+        .replace(",", ".")
+    )
+    return merged.reset_index(drop=True), grid_indices, grid_info
 
 
 def get_run_max_hours(run_datetime):
@@ -59,9 +236,8 @@ def get_run_path(run_datetime):
 
 
 def get_grib_url(parameter, step, run_datetime):
-    run_path = get_run_path(run_datetime)
     return (
-        f"{DWD_BASE_URL}/p/{parameter}/r/{run_path}/s/"
+        f"{DWD_BASE_URL}/p/{parameter}/r/{get_run_path(run_datetime)}/s/"
         f"PT{step:03d}H00M.grib2"
     )
 
@@ -86,16 +262,14 @@ def find_latest_available_run():
     )
 
     for offset in range(0, 10 * 24 // RUN_INTERVAL_HOURS + 1):
-        candidate = latest_cycle - timedelta(
-            hours=offset * RUN_INTERVAL_HOURS
-        )
+        candidate = latest_cycle - timedelta(hours=offset * RUN_INTERVAL_HOURS)
         max_hours = get_run_max_hours(candidate)
-
         required_files = [
-            get_grib_url("CLAT", 0, candidate),
-            get_grib_url("CLON", 0, candidate),
             get_grib_url("T_2M", 1, candidate),
-            get_grib_url("T_2M", max_hours, candidate)
+            get_grib_url("T_2M", max_hours, candidate),
+            get_grib_url("TOT_PREC", max_hours, candidate),
+            get_grib_url("VMAX_10M", max_hours, candidate),
+            get_grib_url("ASWDIR_S", max_hours, candidate)
         ]
 
         if all(url_available(url) for url in required_files):
@@ -112,28 +286,22 @@ def find_latest_available_run():
         )
 
     raise RuntimeError(
-        "Kein vollständig verfügbarer DWD-ICON-Lauf innerhalb der "
-        "letzten 10 Tage gefunden."
+        "Kein vollständig verfügbarer DWD-ICON-Lauf innerhalb der letzten "
+        "10 Tage gefunden."
     )
 
 
 def download_grib(url, optional=True):
     last_error = None
-
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             response = HTTP.get(url, timeout=TIMEOUT)
-
             if response.status_code == 404:
                 return None
-
             response.raise_for_status()
-
             if not response.content.startswith(b"GRIB"):
                 raise ValueError(f"Antwort enthält keine GRIB-Datei: {url}")
-
             return response.content
-
         except (requests.RequestException, ValueError) as error:
             last_error = error
             if attempt < MAX_RETRIES:
@@ -142,269 +310,74 @@ def download_grib(url, optional=True):
     if optional:
         log(f"Warnung: GRIB-Datei wird ignoriert: {url} ({last_error})")
         return None
-
     raise RuntimeError(
-        f"Download nach {MAX_RETRIES} Versuchen fehlgeschlagen: "
-        f"{url}\n{last_error}"
+        f"Download nach {MAX_RETRIES} Versuchen fehlgeschlagen: {url}\n{last_error}"
     )
-
-
-def safe_codes_get(gid, key, default=None):
-    try:
-        return codes_get(gid, key)
-    except Exception:
-        return default
-
-
-def normalize_grid_uuid(value):
-    if value is None:
-        return None
-    if isinstance(value, bytes):
-        value = value.decode("ascii", errors="ignore")
-    return str(value).strip().lower()
-
-
-def normalize_coordinate_values(values, units, parameter):
-    values = np.asarray(values, dtype=np.float64).copy()
-    unit_text = str(units or "").lower()
-
-    if "rad" in unit_text:
-        values = np.degrees(values)
-    elif "deg" not in unit_text and values.size:
-        finite = values[np.isfinite(values)]
-        if finite.size and np.nanmax(np.abs(finite)) <= (math.pi + 0.01):
-            values = np.degrees(values)
-
-    if parameter == "CLAT":
-        values[(values < -90.001) | (values > 90.001)] = np.nan
-    else:
-        values[(values < -360.001) | (values > 360.001)] = np.nan
-
-    return values
-
-
-def read_grid_coordinate(parameter, run_datetime):
-    url = get_grib_url(parameter, 0, run_datetime)
-    content = download_grib(url, optional=False)
-    gid = codes_new_from_message(content)
-
-    try:
-        number_of_points = int(codes_get(gid, "numberOfDataPoints"))
-        values = np.asarray(
-            codes_get_array(gid, "values"),
-            dtype=np.float64
-        )
-
-        if len(values) != number_of_points:
-            raise ValueError(
-                f"{parameter}: Anzahl der Werte ({len(values)}) stimmt nicht "
-                f"mit numberOfDataPoints ({number_of_points}) überein."
-            )
-
-        if parameter not in ("CLAT", "CLON"):
-            raise ValueError(f"Ungültiges Koordinatenfeld: {parameter}")
-
-        units = safe_codes_get(gid, "units", "")
-        values = normalize_coordinate_values(values, units, parameter)
-        grid_uuid = normalize_grid_uuid(
-            safe_codes_get(gid, "uuidOfHGrid")
-        )
-
-        if not np.isfinite(values).any():
-            raise ValueError(f"{parameter} enthält keine gültigen Koordinaten.")
-
-        return values, number_of_points, grid_uuid
-
-    finally:
-        codes_release(gid)
-
-
-def lonlat_to_xyz(longitude, latitude):
-    longitude_rad = np.radians(longitude)
-    latitude_rad = np.radians(latitude)
-    cos_latitude = np.cos(latitude_rad)
-    return np.column_stack((
-        cos_latitude * np.cos(longitude_rad),
-        cos_latitude * np.sin(longitude_rad),
-        np.sin(latitude_rad)
-    ))
-
-
-def load_station_data():
-    if not os.path.exists(STATION_FILE):
-        raise FileNotFoundError(STATION_FILE)
-
-    stations = pd.read_csv(
-        STATION_FILE,
-        dtype={"station_id": str, "mosmix_code": str},
-        encoding="utf-8-sig"
-    )
-    stations.columns = stations.columns.str.strip()
-
-    required_columns = {
-        "mosmix_code", "mosmix_name", "station_id", "name",
-        "bundesland", "latitude", "longitude", "stationshoehe"
-    }
-    missing_columns = required_columns - set(stations.columns)
-    if missing_columns:
-        raise ValueError(
-            f"Fehlende Spalten in stationsdaten.csv: {sorted(missing_columns)}"
-        )
-
-    stations["mosmix_code"] = stations["mosmix_code"].str.strip()
-    if stations["mosmix_code"].duplicated().any():
-        raise ValueError("Doppelte mosmix_code in stationsdaten.csv.")
-
-    stations["latitude"] = pd.to_numeric(
-        stations["latitude"], errors="raise"
-    )
-    stations["longitude"] = pd.to_numeric(
-        stations["longitude"], errors="raise"
-    )
-    stations["stationshoehe"] = pd.to_numeric(
-        stations["stationshoehe"], errors="coerce"
-    )
-
-    if stations.empty:
-        raise ValueError("Keine Stationsdaten gefunden.")
-    if not np.isfinite(
-        stations[["latitude", "longitude"]].to_numpy(dtype=float)
-    ).all():
-        raise ValueError("Ungültige Stationskoordinaten.")
-
-    return stations.reset_index(drop=True)
-
-
-def build_station_grid(stations, run_datetime):
-    log("Lade DWD-ICON-Gitterkoordinaten (CLAT/CLON) ...")
-
-    latitudes, point_count, latitude_uuid = read_grid_coordinate(
-        "CLAT", run_datetime
-    )
-    longitudes, longitude_count, longitude_uuid = read_grid_coordinate(
-        "CLON", run_datetime
-    )
-
-    if point_count != longitude_count or len(latitudes) != len(longitudes):
-        raise ValueError(
-            "CLAT und CLON besitzen unterschiedliche Gittergrößen."
-        )
-    if (
-        latitude_uuid
-        and longitude_uuid
-        and latitude_uuid != longitude_uuid
-    ):
-        raise ValueError("CLAT und CLON gehören zu unterschiedlichen Gittern.")
-
-    valid_grid = np.isfinite(latitudes) & np.isfinite(longitudes)
-    grid_indices_original = np.flatnonzero(valid_grid)
-    grid_xyz = lonlat_to_xyz(
-        longitudes[valid_grid],
-        latitudes[valid_grid]
-    )
-
-    tree = cKDTree(grid_xyz)
-    station_xyz = lonlat_to_xyz(
-        stations["longitude"].to_numpy(dtype=float),
-        stations["latitude"].to_numpy(dtype=float)
-    )
-    distances, nearest_indices = tree.query(station_xyz, k=1)
-    grid_indices = grid_indices_original[nearest_indices].astype(np.int64)
-
-    distances_km = (
-        2.0 * 6371.0088
-        * np.arcsin(np.clip(distances / 2.0, 0.0, 1.0))
-    )
-    log(
-        f"{point_count:,} ICON-Gitterpunkte geladen; "
-        f"{len(stations)} Stationen zugeordnet. "
-        f"Mittlere Zuordnungsdistanz: {np.mean(distances_km):.2f} km, "
-        f"maximal: {np.max(distances_km):.2f} km."
-    )
-
-    grid_info = {
-        "point_count": point_count,
-        "uuid": latitude_uuid or longitude_uuid
-    }
-    return grid_indices, grid_info
 
 
 def validate_field_metadata(parameter, step, start_step, end_step, step_type):
     step_type = str(step_type).lower()
-
-    if end_step != step:
+    if end_step != step or start_step > end_step:
         return False
 
     if parameter == "T_2M":
         return step_type == "instant" and start_step == end_step
-
     if parameter == "TMAX_2M":
-        return (
-            step_type == "max"
-            and start_step == step - 6
-            and end_step == step
-        )
-
+        return step_type == "max" and start_step < end_step
     if parameter == "TMIN_2M":
-        return (
-            step_type == "min"
-            and start_step == step - 6
-            and end_step == step
-        )
-
+        return step_type == "min" and start_step < end_step
     if parameter == "TOT_PREC":
         return step_type == "accum" and start_step == 0
-
     if parameter == "VMAX_10M":
-        return (
-            step_type == "max"
-            and start_step == step - 1
-            and end_step == step
-        )
-
+        return step_type == "max" and start_step < end_step
     if parameter == "ASWDIR_S":
-        return step_type == "avg" and start_step == 0
+        return step_type == "avg" and start_step < end_step
+    return False
 
-    return True
 
-
-def read_grib_field(
-    parameter,
-    step,
-    run_datetime,
-    grid_indices,
-    grid_info
-):
+def read_grib_field(parameter, step, run_datetime, grid_indices, grid_info):
     url = get_grib_url(parameter, step, run_datetime)
     content = download_grib(url, optional=True)
     if content is None:
         return None
 
     gid = codes_new_from_message(content)
-
     try:
         number_of_points = int(codes_get(gid, "numberOfDataPoints"))
         if number_of_points != grid_info["point_count"]:
             raise ValueError(
-                f"Gittergröße {number_of_points} statt "
-                f"{grid_info['point_count']} bei {parameter}, PT{step:03d}."
+                f"Gittergröße {number_of_points} statt {grid_info['point_count']} "
+                f"bei {parameter}, PT{step:03d}."
             )
 
-        field_uuid = normalize_grid_uuid(
-            safe_codes_get(gid, "uuidOfHGrid")
-        )
+        grid_type = str(safe_codes_get(gid, "gridType", ""))
+        if grid_type and grid_type != grid_info["grid_type"]:
+            raise ValueError(
+                f"Falscher Gittertyp bei {parameter}, PT{step:03d}: {grid_type}."
+            )
+
+        grid_number = safe_codes_get(gid, "numberOfGridUsed")
+        if (
+            grid_number is not None
+            and int(grid_number) != grid_info["grid_number"]
+        ):
+            raise ValueError(
+                f"Falsche Gitterkennung bei {parameter}, PT{step:03d}: {grid_number}."
+            )
+
+        field_uuid = normalize_uuid(safe_codes_get(gid, "uuidOfHGrid"))
         if (
             grid_info["uuid"]
             and field_uuid
             and field_uuid != grid_info["uuid"]
         ):
             raise ValueError(
-                f"Gitter-UUID stimmt bei {parameter}, PT{step:03d} nicht überein."
+                f"Gitter-UUID stimmt bei {parameter}, PT{step:03d} nicht "
+                "mit icon_station_grid.csv überein."
             )
 
         values = np.asarray(
-            codes_get_array(gid, "values"),
-            dtype=np.float64
+            codes_get_array(gid, "values"), dtype=np.float64
         )
         if len(values) != grid_info["point_count"]:
             raise ValueError(
@@ -417,17 +390,16 @@ def read_grib_field(
         )
         start_step = int(codes_get(gid, "startStep"))
         end_step = int(codes_get(gid, "endStep"))
-        step_type = str(codes_get(gid, "stepType"))
+        step_type = str(codes_get(gid, "stepType")).lower()
         units = str(safe_codes_get(gid, "units", ""))
 
         if not validate_field_metadata(
             parameter, step, start_step, end_step, step_type
         ):
             log(
-                f"Warnung: Unerwartete GRIB-Zeitmetadaten bei "
-                f"{parameter}, PT{step:03d} "
-                f"(stepType={step_type}, start={start_step}, end={end_step}); "
-                "Feld wird ignoriert."
+                f"Warnung: Unerwartete Zeitmetadaten bei {parameter}, "
+                f"PT{step:03d} (stepType={step_type}, start={start_step}, "
+                f"end={end_step}); Feld wird ignoriert."
             )
             return None
 
@@ -444,7 +416,6 @@ def read_grib_field(
             "step_type": step_type,
             "units": units
         }
-
     finally:
         codes_release(gid)
 
@@ -468,7 +439,6 @@ def get_complete_day_windows(run_datetime, max_hours):
             "end_step": end_step
         })
         day_start = day_end
-
     return windows
 
 
@@ -495,16 +465,16 @@ def load_forecast_fields(
         for step in (window["start_step"], window["end_step"])
         if step > 0
     })
-    gust_steps = list(range(1, max_hours + 1))
 
     requests_to_load = [("T_2M", 0)]
     requests_to_load.extend(("T_2M", step) for step in forecast_steps)
     requests_to_load.extend(("TMAX_2M", step) for step in maxmin_steps)
     requests_to_load.extend(("TMIN_2M", step) for step in maxmin_steps)
     requests_to_load.extend(("TOT_PREC", step) for step in precipitation_steps)
-    requests_to_load.extend(("VMAX_10M", step) for step in gust_steps)
+    requests_to_load.extend(("VMAX_10M", step) for step in range(1, max_hours + 1))
     requests_to_load.extend(("ASWDIR_S", step) for step in forecast_steps)
 
+    requests_to_load = list(dict.fromkeys(requests_to_load))
     log(
         f"Lade DWD ICON Global für {len(requests_to_load)} GRIB-Dateien "
         f"(bis +{max_hours} h, {len(forecast_steps)} reguläre Prognoseschritte)."
@@ -523,7 +493,6 @@ def load_forecast_fields(
             ): (parameter, step)
             for parameter, step in requests_to_load
         }
-
         completed = 0
         for future in as_completed(futures):
             parameter, step = futures[future]
@@ -535,10 +504,8 @@ def load_forecast_fields(
                     f"verarbeitet werden und wird ignoriert: {error}"
                 )
                 field = None
-
             if field is not None:
                 fields[(parameter, step)] = field
-
             completed += 1
             if completed % 20 == 0 or completed == len(requests_to_load):
                 log(
@@ -595,14 +562,12 @@ def calculate_sunshine_interval(
     valid_radiation = np.isfinite(direct_radiation)
     result[valid_radiation & (direct_radiation <= 0)] = 0.0
     active = valid_radiation & (direct_radiation > 0)
-
     if not np.any(active) or interval_seconds <= 0:
         return result
 
     latitude_rad = np.radians(latitude[active])
     longitude_rad = np.radians(longitude[active])
     radiation = direct_radiation[active]
-
     declination, equation_of_time = solar_parameters(interval_end)
     solar_colatitude = np.radians(90.0 - declination)
     location_colatitude = np.radians(90.0) - latitude_rad
@@ -613,7 +578,6 @@ def calculate_sunshine_interval(
         + interval_end.second / 3600.0
     )
     utc_hour_start = utc_hour_end - interval_seconds / 3600.0
-
     solar_longitude_end = np.radians(
         -15.0 * (utc_hour_end - 12.0 + equation_of_time)
     )
@@ -634,9 +598,7 @@ def calculate_sunshine_interval(
     )
 
     alpha = np.radians(0.83333 - 5.0)
-    denominator = (
-        np.sin(location_colatitude) * np.sin(solar_colatitude)
-    )
+    denominator = np.sin(location_colatitude) * np.sin(solar_colatitude)
     argument = np.full(len(radiation), np.inf, dtype=float)
     np.divide(
         -(
@@ -709,7 +671,6 @@ def calculate_sunshine_interval(
         0.0,
         1.0
     ) * dt_bound
-
     result[active] = sunshine_seconds
     return result
 
@@ -724,27 +685,32 @@ def add_sunshine_segment(
     latitude,
     longitude
 ):
-    interval_seconds = (segment_end - segment_start).total_seconds()
-    if interval_seconds <= 0:
-        return
+    current_start = segment_start
+    while current_start < segment_end:
+        next_midnight = datetime.combine(
+            current_start.date() + timedelta(days=1),
+            datetime.min.time(),
+            tzinfo=timezone.utc
+        )
+        current_end = min(segment_end, next_midnight)
+        date_string = current_start.date().isoformat()
+        interval_seconds = (current_end - current_start).total_seconds()
 
-    segment_values = calculate_sunshine_interval(
-        interval_radiation,
-        segment_end,
-        interval_seconds,
-        latitude[station_indices],
-        longitude[station_indices]
-    )
+        if date_string in sunshine_totals and interval_seconds > 0:
+            values = calculate_sunshine_interval(
+                interval_radiation,
+                current_end,
+                interval_seconds,
+                latitude[station_indices],
+                longitude[station_indices]
+            )
+            valid = np.isfinite(values)
+            if np.any(valid):
+                valid_indices = station_indices[valid]
+                sunshine_totals[date_string][valid_indices] += values[valid]
+                sunshine_coverage[date_string][valid_indices] += interval_seconds
 
-    date_string = segment_start.date().isoformat()
-    if date_string not in sunshine_totals:
-        return
-
-    sunshine_totals[date_string][station_indices] += np.nan_to_num(
-        segment_values, nan=0.0
-    )
-    valid = np.isfinite(segment_values)
-    sunshine_coverage[date_string][station_indices[valid]] += interval_seconds
+        current_start = current_end
 
 
 def calculate_daily_sunshine(
@@ -757,97 +723,105 @@ def calculate_daily_sunshine(
     latitude = stations["latitude"].to_numpy(dtype=float)
     longitude = stations["longitude"].to_numpy(dtype=float)
     station_count = len(stations)
-
-    dates = [window["date"].isoformat() for window in day_windows]
+    date_strings = [window["date"].isoformat() for window in day_windows]
     sunshine_totals = {
         date_string: np.zeros(station_count, dtype=float)
-        for date_string in dates
+        for date_string in date_strings
     }
     sunshine_coverage = {
         date_string: np.zeros(station_count, dtype=float)
-        for date_string in dates
+        for date_string in date_strings
     }
 
     previous_values = np.zeros(station_count, dtype=float)
     previous_steps = np.zeros(station_count, dtype=np.int32)
+    loaded_steps = [
+        step for step in forecast_steps
+        if fields.get(("ASWDIR_S", step)) is not None
+    ]
 
     log(
-        f"Berechne Sonnenscheindauer aus {len(forecast_steps)} "
+        f"Berechne Sonnenscheindauer aus {len(loaded_steps)} "
         "DWD-ASWDIR_S-Feldern."
     )
 
-    for step in forecast_steps:
-        field = fields.get(("ASWDIR_S", step))
-        if field is None:
-            continue
-
+    for step in loaded_steps:
+        field = fields[("ASWDIR_S", step)]
         current_values = field["values"]
+        start_step = int(field["start"])
+        end_step = int(field["end"])
         valid_current = np.isfinite(current_values)
-        if not np.any(valid_current):
-            continue
 
-        previous_step_values = np.unique(previous_steps[valid_current])
-        for previous_step in previous_step_values:
-            selected_indices = np.flatnonzero(
-                valid_current & (previous_steps == previous_step)
-            )
-            if selected_indices.size == 0:
-                continue
-
-            interval_hours = step - int(previous_step)
-            if interval_hours <= 0:
-                continue
-
-            if interval_hours > 6:
-                log(
-                    f"Warnung: ASWDIR_S-Zeitlücke von {interval_hours} h "
-                    f"bis PT{step:03d}; Sonnenschein für das betroffene "
-                    "Tagesintervall wird als fehlend behandelt."
+        if start_step == 0:
+            previous_steps_for_valid = np.unique(previous_steps[valid_current])
+            for previous_step in previous_steps_for_valid:
+                selected_indices = np.flatnonzero(
+                    valid_current & (previous_steps == previous_step)
                 )
-                continue
+                interval_hours = end_step - int(previous_step)
+                if interval_hours <= 0:
+                    continue
+                if interval_hours > 6:
+                    log(
+                        f"Warnung: ASWDIR_S-Zeitlücke von {interval_hours} h "
+                        f"bis PT{end_step:03d}; Intervall wird ausgelassen."
+                    )
+                    continue
 
-            cumulative_current = current_values[selected_indices]
-            cumulative_previous = previous_values[selected_indices]
-            interval_radiation = (
-                step * cumulative_current
-                - int(previous_step) * cumulative_previous
-            ) / interval_hours
-            interval_radiation = np.maximum(interval_radiation, 0.0)
+                cumulative_current = current_values[selected_indices]
+                cumulative_previous = previous_values[selected_indices]
+                interval_radiation = (
+                    end_step * cumulative_current
+                    - int(previous_step) * cumulative_previous
+                ) / interval_hours
+                interval_radiation = np.maximum(interval_radiation, 0.0)
 
-            interval_start = run_datetime + timedelta(hours=int(previous_step))
-            interval_end = run_datetime + timedelta(hours=step)
-
-            segment_start = interval_start
-            while segment_start < interval_end:
-                next_midnight = datetime.combine(
-                    segment_start.date() + timedelta(days=1),
-                    datetime.min.time(),
-                    tzinfo=timezone.utc
-                )
-                segment_end = min(interval_end, next_midnight)
+                interval_start = run_datetime + timedelta(hours=int(previous_step))
+                interval_end = run_datetime + timedelta(hours=end_step)
                 add_sunshine_segment(
                     sunshine_totals,
                     sunshine_coverage,
-                    segment_start,
-                    segment_end,
+                    interval_start,
+                    interval_end,
                     interval_radiation,
                     selected_indices,
                     latitude,
                     longitude
                 )
-                segment_start = segment_end
 
-        previous_values[valid_current] = current_values[valid_current]
-        previous_steps[valid_current] = step
+            previous_values[valid_current] = current_values[valid_current]
+            previous_steps[valid_current] = end_step
+
+        else:
+            interval_hours = end_step - start_step
+            if interval_hours <= 0 or interval_hours > 6:
+                log(
+                    f"Warnung: Ungültiges ASWDIR_S-Intervall "
+                    f"{start_step}-{end_step} h; Feld wird ausgelassen."
+                )
+                continue
+            valid_indices = np.flatnonzero(valid_current)
+            if valid_indices.size == 0:
+                continue
+            interval_start = run_datetime + timedelta(hours=start_step)
+            interval_end = run_datetime + timedelta(hours=end_step)
+            add_sunshine_segment(
+                sunshine_totals,
+                sunshine_coverage,
+                interval_start,
+                interval_end,
+                current_values[valid_indices],
+                valid_indices,
+                latitude,
+                longitude
+            )
 
     result = {}
-    for window in day_windows:
-        date_string = window["date"].isoformat()
+    for date_string in date_strings:
         coverage = sunshine_coverage[date_string]
         values = sunshine_totals[date_string] / 3600.0
         values[coverage < 86400.0 - 1.0] = np.nan
         result[date_string] = np.round(values, 1)
-
     return result
 
 
@@ -861,23 +835,124 @@ def safe_nan_stat(values, operation, axis=0):
         result = np.full(np.shape(total), np.nan, dtype=float)
         np.divide(total, count, out=result, where=count > 0)
         return result
-
     if operation == "max":
         result = np.max(np.where(finite, values, -np.inf), axis=axis)
         return np.where(count > 0, result, np.nan)
-
     if operation == "min":
         result = np.min(np.where(finite, values, np.inf), axis=axis)
         return np.where(count > 0, result, np.nan)
-
     raise ValueError(f"Unbekannte Statistik: {operation}")
+
+
+def get_daily_temperature_values(fields, start_step, end_step, forecast_steps, station_count):
+    steps = sorted({
+        step for parameter, step in fields
+        if parameter == "T_2M" and start_step <= step <= end_step
+    })
+
+    if not steps:
+        empty = np.full(station_count, np.nan, dtype=float)
+        return empty.copy(), empty.copy(), empty.copy()
+
+    matrix = np.vstack([
+        fields[("T_2M", step)]["values"] for step in steps
+    ]) - 273.15
+
+    sample_max = safe_nan_stat(matrix, "max", axis=0)
+    sample_min = safe_nan_stat(matrix, "min", axis=0)
+
+    if len(steps) >= 2:
+        deltas = np.diff(np.asarray(steps, dtype=float))
+        left = matrix[:-1]
+        right = matrix[1:]
+        valid = np.isfinite(left) & np.isfinite(right)
+        valid &= (deltas[:, None] > 0) & (deltas[:, None] <= 6.0)
+        weighted_sum = np.where(
+            valid,
+            ((left + right) / 2.0) * deltas[:, None],
+            0.0
+        ).sum(axis=0)
+        covered_hours = np.where(
+            valid, deltas[:, None], 0.0
+        ).sum(axis=0)
+        mean_values = np.full(station_count, np.nan, dtype=float)
+        np.divide(
+            weighted_sum,
+            covered_hours,
+            out=mean_values,
+            where=covered_hours > 0
+        )
+    else:
+        mean_values = matrix[0].copy()
+
+    return mean_values, sample_max, sample_min
+
+
+def get_daily_extreme(fields, parameter, start_step, end_step, station_count, fallback):
+    selected_fields = [
+        field["values"]
+        for (field_parameter, _), field in fields.items()
+        if field_parameter == parameter
+        and field["start"] >= start_step
+        and field["end"] <= end_step
+        and field["end"] > field["start"]
+    ]
+    if not selected_fields:
+        return fallback.copy()
+
+    matrix = np.vstack(selected_fields)
+    operation = "max" if parameter == "TMAX_2M" else "min"
+    values = safe_nan_stat(matrix - 273.15, operation, axis=0)
+
+    if parameter == "TMAX_2M":
+        return np.fmax(values, fallback)
+    return np.fmin(values, fallback)
+
+
+def get_daily_precipitation(fields, start_step, end_step, station_count):
+    if start_step == 0:
+        start_values = np.zeros(station_count, dtype=float)
+    else:
+        start_field = fields.get(("TOT_PREC", start_step))
+        start_values = (
+            start_field["values"]
+            if start_field is not None
+            else np.full(station_count, np.nan)
+        )
+
+    end_field = fields.get(("TOT_PREC", end_step))
+    if end_field is None:
+        return np.full(station_count, np.nan)
+
+    end_values = end_field["values"]
+    precipitation = end_values - start_values
+    invalid = (
+        ~np.isfinite(start_values)
+        | ~np.isfinite(end_values)
+        | (precipitation < -0.1)
+    )
+    precipitation[invalid] = np.nan
+    return np.round(np.maximum(precipitation, 0.0), 1)
+
+
+def get_daily_max_gust(fields, start_step, end_step, station_count):
+    selected_fields = [
+        field["values"]
+        for (parameter, _), field in fields.items()
+        if parameter == "VMAX_10M"
+        and field["start"] >= start_step
+        and field["end"] <= end_step
+        and field["end"] > field["start"]
+    ]
+    if not selected_fields:
+        return np.full(station_count, np.nan)
+    return safe_nan_stat(np.vstack(selected_fields), "max", axis=0)
 
 
 def calculate_station_values(
     stations,
     fields,
     daily_sunshine,
-    run_datetime,
     day_window,
     forecast_steps
 ):
@@ -887,131 +962,29 @@ def calculate_station_values(
     end_step = day_window["end_step"]
     station_count = len(stations)
 
-    temperature_steps = sorted({start_step, end_step} | {
-        step for step in forecast_steps
-        if start_step < step < end_step
-    })
-    available_temperature_steps = [
-        step for step in temperature_steps
-        if ("T_2M", step) in fields
-    ]
-    if len(available_temperature_steps) >= 2:
-        temperature_matrix = np.vstack([
-            fields[("T_2M", step)]["values"]
-            for step in available_temperature_steps
-        ]) - 273.15
-        temperature_max_fallback = safe_nan_stat(
-            temperature_matrix, "max", axis=0
-        )
-        temperature_min_fallback = safe_nan_stat(
-            temperature_matrix, "min", axis=0
-        )
-
-        # GFS/ICON Global liefert nach +78 h nur noch 3-stündliche Werte.
-        # Deshalb wird das Tagesmittel zeitgewichtet statt mit einem einfachen
-        # Mittel der unterschiedlich dicht verteilten Zeitpunkte berechnet.
-        time_deltas = np.diff(available_temperature_steps).astype(float)
-        left_values = temperature_matrix[:-1]
-        right_values = temperature_matrix[1:]
-        valid_pairs = np.isfinite(left_values) & np.isfinite(right_values)
-        interval_means = (left_values + right_values) / 2.0
-        weighted_sum = np.where(
-            valid_pairs,
-            interval_means * time_deltas[:, None],
-            0.0
-        ).sum(axis=0)
-        covered_hours = np.where(
-            valid_pairs,
-            time_deltas[:, None],
-            0.0
-        ).sum(axis=0)
-        temperature_mean = np.full(station_count, np.nan, dtype=float)
-        np.divide(
-            weighted_sum,
-            covered_hours,
-            out=temperature_mean,
-            where=covered_hours > 0
-        )
-    else:
-        temperature_mean = np.full(station_count, np.nan)
-        temperature_max_fallback = np.full(station_count, np.nan)
-        temperature_min_fallback = np.full(station_count, np.nan)
-
-    maxmin_steps = list(range(start_step + 6, end_step + 1, 6))
-    max_matrix = np.full((len(maxmin_steps), station_count), np.nan)
-    min_matrix = np.full((len(maxmin_steps), station_count), np.nan)
-    for index, step in enumerate(maxmin_steps):
-        maximum = fields.get(("TMAX_2M", step))
-        minimum = fields.get(("TMIN_2M", step))
-        if maximum is not None and (
-            maximum["start"] == step - 6
-            and maximum["end"] == step
-        ):
-            max_matrix[index] = maximum["values"] - 273.15
-        if minimum is not None and (
-            minimum["start"] == step - 6
-            and minimum["end"] == step
-        ):
-            min_matrix[index] = minimum["values"] - 273.15
-
-    if maxmin_steps:
-        max_valid_count = np.isfinite(max_matrix).sum(axis=0)
-        min_valid_count = np.isfinite(min_matrix).sum(axis=0)
-        temperature_max = safe_nan_stat(max_matrix, "max", axis=0)
-        temperature_min = safe_nan_stat(min_matrix, "min", axis=0)
-        incomplete_max = max_valid_count < len(maxmin_steps)
-        incomplete_min = min_valid_count < len(maxmin_steps)
-        temperature_max[incomplete_max] = temperature_max_fallback[incomplete_max]
-        temperature_min[incomplete_min] = temperature_min_fallback[incomplete_min]
-    else:
-        temperature_max = temperature_max_fallback.copy()
-        temperature_min = temperature_min_fallback.copy()
-
+    temperature_mean, sample_max, sample_min = get_daily_temperature_values(
+        fields, start_step, end_step, forecast_steps, station_count
+    )
+    temperature_max = get_daily_extreme(
+        fields, "TMAX_2M", start_step, end_step, station_count, sample_max
+    )
+    temperature_min = get_daily_extreme(
+        fields, "TMIN_2M", start_step, end_step, station_count, sample_min
+    )
     temperature_range = np.where(
         np.isfinite(temperature_max) & np.isfinite(temperature_min),
         temperature_max - temperature_min,
         np.nan
     )
 
-    start_precipitation = (
-        np.zeros(station_count, dtype=float)
-        if start_step == 0
-        else (
-            fields[("TOT_PREC", start_step)]["values"]
-            if ("TOT_PREC", start_step) in fields
-            else np.full(station_count, np.nan)
-        )
+    precipitation = get_daily_precipitation(
+        fields, start_step, end_step, station_count
     )
-    end_precipitation = (
-        fields[("TOT_PREC", end_step)]["values"]
-        if ("TOT_PREC", end_step) in fields
-        else np.full(station_count, np.nan)
+    max_gust = get_daily_max_gust(
+        fields, start_step, end_step, station_count
     )
-    precipitation = end_precipitation - start_precipitation
-    invalid_precipitation = (
-        ~np.isfinite(start_precipitation)
-        | ~np.isfinite(end_precipitation)
-        | (precipitation < -0.1)
-    )
-    precipitation[invalid_precipitation] = np.nan
-    precipitation = np.round(np.maximum(precipitation, 0.0), 1)
-
-    gust_steps = [
-        step for step in range(start_step + 1, end_step + 1)
-        if ("VMAX_10M", step) in fields
-    ]
-    if gust_steps:
-        gust_matrix = np.vstack([
-            fields[("VMAX_10M", step)]["values"]
-            for step in gust_steps
-        ])
-        max_gust = safe_nan_stat(gust_matrix, "max", axis=0)
-    else:
-        max_gust = np.full(station_count, np.nan)
-
     sunshine = daily_sunshine.get(
-        date_string,
-        np.full(station_count, np.nan)
+        date_string, np.full(station_count, np.nan)
     )
 
     values_by_parameter = {
@@ -1046,14 +1019,12 @@ def calculate_station_values(
                 "unit": unit,
                 "value": values[index]
             })
-
     return results
 
 
 def calculate_region_averages(station_results):
     results = []
     df = pd.DataFrame(station_results)
-
     for parameter in df["parameter"].unique():
         parameter_df = df[df["parameter"] == parameter]
         parameter_name = parameter_df.iloc[0]["parameter_name"]
@@ -1093,7 +1064,6 @@ def calculate_region_averages(station_results):
                 else mean_value
             )
         })
-
     return results
 
 
@@ -1555,7 +1525,6 @@ def plot_map(germany, gdf, parameter, forecast_date, run_date,
 def add_cumulative_values(previous, current):
     current = current.copy()
     current["value"] = pd.to_numeric(current["value"], errors="coerce")
-
     if previous is None:
         return current
 
@@ -1568,7 +1537,6 @@ def add_cumulative_values(previous, current):
         pd.to_numeric(current["value"], errors="coerce").to_numpy(),
         index=current["station_id"].astype(str)
     )
-
     cumulative_values = previous_values.add(current_values, fill_value=0.0)
     result["value"] = result["station_id"].astype(str).map(cumulative_values)
     return result
@@ -1577,8 +1545,8 @@ def add_cumulative_values(previous, current):
 def main():
     run_timestamp = datetime.now(timezone.utc).isoformat()
 
-    log("Lade Stationsdaten ...")
-    stations = load_station_data()
+    log("Lade Stationsdaten und ICON-Global-Gitterzuordnung ...")
+    stations, grid_indices, grid_info = load_station_data()
     log(f"{len(stations)} Stationen geladen.")
 
     run_datetime, max_hours = find_latest_available_run()
@@ -1590,9 +1558,6 @@ def main():
         raise RuntimeError(
             "Der verfügbare ICON-Lauf enthält keinen vollständigen UTC-Prognosetag."
         )
-
-    log("Ermittle Stationszuordnung auf dem nativen ICON-Gitter ...")
-    grid_indices, grid_info = build_station_grid(stations, run_datetime)
 
     fields, forecast_steps = load_forecast_fields(
         run_datetime,
@@ -1622,7 +1587,6 @@ def main():
             stations,
             fields,
             daily_sunshine,
-            run_datetime,
             day_window,
             forecast_steps
         )
@@ -1646,8 +1610,8 @@ def main():
     station_rows = result_df[result_df["record_type"] == "station"].copy()
     created_at = datetime.now()
     run_label = run_datetime.strftime("%Y-%m-%d %H:%M")
-
     forecast_dates = [window["date"].isoformat() for window in day_windows]
+
     log(f"\nPrognoselauf: {run_string} UTC")
     log(f"Prognosezeitraum: {forecast_dates[0]} bis {forecast_dates[-1]}")
     log(f"Vollständige Prognosetage: {len(forecast_dates)}")
@@ -1719,7 +1683,6 @@ def main():
     log("\n" + "=" * 70)
     log("DWD-ICON-GLOBAL-PROGNOSE UND KARTEN ERFOLGREICH ERSTELLT")
     log(f"Modelllauf: {run_string} UTC")
-    log(f"Prognosehorizont: +{max_hours} h")
     log(f"Archiv: {output_file}")
     log(f"Karten: {MAP_OUTPUT_DIR}")
     log("=" * 70)
