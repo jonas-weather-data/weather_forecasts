@@ -1,3 +1,4 @@
+
 import os
 import time
 import math
@@ -27,7 +28,8 @@ PARAMETERS = {
     "TN": ("Tagestiefsttemperatur", "°C"),
     "TGK": ("Temperaturspanne", "K"),
     "RR1c": ("Niederschlag", "mm"),
-    "FX1": ("Maximale Windböe", "m/s")
+    "FX1": ("Maximale Windböe", "m/s"),
+    "SunD1": ("Sonnenscheindauer", "h")
 }
 
 
@@ -50,7 +52,7 @@ def find_latest_available_run(station):
             "temperature_unit": "celsius",
             "wind_speed_unit": "ms",
             "precipitation_unit": "mm",
-            "hourly": "temperature_2m,precipitation",
+            "hourly": "temperature_2m,precipitation,sunshine_duration",
             "daily": "temperature_2m_max,temperature_2m_min,wind_gusts_10m_max"
         }
         try:
@@ -146,7 +148,7 @@ def fetch_station_batch(start_index, batch, run_string):
         "temperature_unit": "celsius",
         "wind_speed_unit": "ms",
         "precipitation_unit": "mm",
-        "hourly": "temperature_2m,precipitation",
+        "hourly": "temperature_2m,precipitation,sunshine_duration",
         "daily": (
             "temperature_2m_max,temperature_2m_min,wind_gusts_10m_max"
         )
@@ -184,7 +186,7 @@ def fetch_station_batch(start_index, batch, run_string):
                         "enthält keine Stunden- oder Tageswerte."
                     )
                 missing_hourly = {
-                    "time", "temperature_2m", "precipitation"
+                    "time", "temperature_2m", "precipitation", "sunshine_duration"
                 } - set(location_data["hourly"])
                 if missing_hourly:
                     raise ValueError(
@@ -321,6 +323,9 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
         precipitation = get_hourly_daily_sum(
             hourly, "precipitation", date_string, station["mosmix_code"]
         )
+        sunshine = get_hourly_daily_sum(
+            hourly, "sunshine_duration", date_string, station["mosmix_code"]
+        ) / 3600
         max_gust = get_daily_value(daily, "wind_gusts_10m_max", date_string)
 
         values_by_parameter = {
@@ -333,7 +338,8 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
                 else np.nan
             ),
             "RR1c": round(precipitation, 1) if np.isfinite(precipitation) else np.nan,
-            "FX1": max_gust
+            "FX1": max_gust,
+            "SunD1": round(sunshine, 2) if np.isfinite(sunshine) else np.nan
         }
 
         for parameter, value in values_by_parameter.items():
@@ -447,7 +453,8 @@ MAP_PARAMETERS = {
     "TGK": ("Temperaturspanne (K)", ""),
     "TTT": ("Tagesmitteltemperatur (°C)", ""),
     "RR1c": ("Niederschlagsmenge (mm)", "mm"),
-    "FX1": ("Stärkste Windböe (km/h)", "km/h")
+    "FX1": ("Stärkste Windböe (km/h)", "km/h"),
+    "SunD1": ("Sonnenscheindauer (h)", "h")
 }
 
 PLOT_STYLES = {
@@ -459,7 +466,7 @@ PLOT_STYLES = {
     ]},
     "TN": {"vmin": -30, "vmax": 30, "colors": [
         (0.00, "#6a00a8"), (0.17, "#084594"), (0.33, "#2171b5"),
-        (0.50, "#9ecae1"), (0.58, "#238b45"), (0.67, "#ffff66"),
+        (0.50, "#9ecae1"), (0.58, "#238b45"), (0.67, "#ffff66'),
         (0.75, "#fd8d3c"), (0.83, "#e31a1c"), (0.92, "#99000d"),
         (1.00, "#67000d")
     ]},
@@ -490,13 +497,28 @@ PLOT_STYLES = {
         (0.6286, "#a50026"), (0.6357, "#800026"), (0.7286, "#702080"),
         (0.7357, "#54278f"), (0.8357, "#a32ca5"), (0.8429, "#c51b8a"),
         (0.8500, "#e45ca8"), (1.0000, "#f768a1")
+    ]},
+    "SunD1": {"vmin": 0, "vmax": 16, "colors": [
+        (0.00, "#303030"),
+        (0.10, "#555555"),
+        (0.20, "#858585"),
+        (0.28, "#aaaaaa"),
+        (0.35, "#d6c94c"),
+        (0.43, "#ffe600"),
+        (0.55, "#ffc400"),
+        (0.65, "#ff9f00"),
+        (0.75, "#ff7300"),
+        (0.84, "#ed3b18"),
+        (0.92, "#b80000"),
+        (1.00, "#650000")
     ]}
 }
 
 MAP_NAMES = {
     "TX": "tx", "TN": "tn", "TGK": "tg",
     "TTT": "tt",
-    "RR1c": "niederschlag", "FX1": "wind"
+    "RR1c": "niederschlag", "FX1": "wind",
+    "SunD1": "sonnenschein"
 }
 
 
@@ -516,6 +538,8 @@ def get_norm(parameter, number_of_days=None):
         vmax = style["vmax"]
     elif parameter == "RR1c":
         vmax = 50.0 + 50.0 * math.log(number_of_days)
+    elif parameter == "SunD1":
+        vmax = 16.0 * number_of_days
     else:
         vmax = style["vmax"]
     return Normalize(vmin=style["vmin"], vmax=vmax, clip=True)
@@ -696,7 +720,8 @@ def draw_legend(ax, parameter, number_of_days=None):
         "TX": "Höchsttemperatur in °C", "TN": "Tiefsttemperatur in °C",
         "TGK": "Temperaturspanne in K", "TTT": "Tagesmitteltemperatur in °C",
         "RR1c": "Niederschlagsmenge in mm",
-        "FX1": "Windböe in km/h"
+        "FX1": "Windböe in km/h",
+        "SunD1": "Sonnenscheindauer in Stunden"
     }
     ax.text(0.5, 0.91, titles[parameter], transform=ax.transAxes,
             ha="center", va="center", fontsize=11, fontweight="bold",
@@ -714,6 +739,9 @@ def draw_legend(ax, parameter, number_of_days=None):
         ticks = list(range(-20, 36, 5))
     elif parameter == "RR1c":
         step = 5 if norm.vmax <= 50 else 10
+        ticks = list(range(0, int(norm.vmax) + 1, step))
+    elif parameter == "SunD1":
+        step = 2 if number_of_days is None else 2 * number_of_days
         ticks = list(range(0, int(norm.vmax) + 1, step))
     else:
         ticks = list(range(0, 141, 10))
@@ -834,9 +862,12 @@ def main():
 
     daily_data = {}
     cumulative_precipitation = None
+    cumulative_sunshine = None
+
     for day_number, forecast_date in enumerate(forecast_dates, start=1):
         print(f"\nPROGNOSETAG {day_number}: {forecast_date}", flush=True)
         daily_data[forecast_date] = {}
+
         for parameter in MAP_PARAMETERS:
             gdf = create_geodata(station_rows, forecast_date, parameter)
             daily_data[forecast_date][parameter] = gdf
@@ -862,6 +893,24 @@ def main():
         )
         plot_map(germany, cumulative_precipitation, "RR1c", forecast_date,
                  run_string, created_at, cumulative_map,
+                 number_of_days=day_number)
+
+        sunshine = daily_data[forecast_date]["SunD1"]
+        if cumulative_sunshine is None:
+            cumulative_sunshine = sunshine.copy()
+        else:
+            previous_values = cumulative_sunshine.set_index("station_id")["value"]
+            current_values = sunshine.set_index("station_id")["value"]
+            cumulative_sunshine = cumulative_sunshine.copy()
+            cumulative_sunshine["value"] = (
+                cumulative_sunshine["station_id"].map(previous_values)
+                + cumulative_sunshine["station_id"].map(current_values)
+            )
+        sunshine_map = os.path.join(
+            MAP_OUTPUT_DIR, f"sonnenschein_bis_tag{day_number}.png"
+        )
+        plot_map(germany, cumulative_sunshine, "SunD1", forecast_date,
+                 run_string, created_at, sunshine_map,
                  number_of_days=day_number)
 
     print("\n" + "=" * 70)
