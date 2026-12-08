@@ -7,92 +7,227 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 import requests
+from eccodes import (
+    codes_new_from_message,
+    codes_get,
+    codes_get_array,
+    codes_release
+)
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATION_FILE = os.path.join(BASE_DIR, "stationsdaten.csv")
 OUTPUT_DIR = os.path.join(BASE_DIR, "icon_archive")
+MAP_OUTPUT_DIR = os.path.join(BASE_DIR, "icon_maps")
+SHAPEFILE = os.path.join(BASE_DIR, "gadm41_DEU_1.json")
 
-API_URL = "https://single-runs-api.open-meteo.com/v1/forecast"
-MODEL = "icon_seamless"
+DWD_BASE_URL = "https://opendata.dwd.de/weather/nwp/v1/m/icon"
+MODEL_NAME = "DWD-ICON-Global"
 RUN_INTERVAL_HOURS = 6
-TIMEOUT = 120
+TIMEOUT = 180
 MAX_RETRIES = 3
-MAX_WORKERS = 5
-BATCH_SIZE = 25
+MAX_WORKERS = 6
+
+SUNSHINE_THRESHOLD_LOW = 60.0
+SUNSHINE_THRESHOLD_HIGH = 180.0
 
 PARAMETERS = {
     "TTT": ("Temperaturmittel", "°C"),
     "TX": ("Tageshöchsttemperatur", "°C"),
     "TN": ("Tagestiefsttemperatur", "°C"),
     "TGK": ("Temperaturspanne", "K"),
-    "SunD1": ("Sonnenscheindauer", "h"),
+    "SunD1": ("Sonnenscheindauer (geschätzt)", "h"),
     "RR1c": ("Niederschlag", "mm"),
     "FX1": ("Maximale Windböe", "m/s")
 }
 
 
-def find_latest_available_run(station):
-    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    latest_cycle = now.replace(hour=(now.hour // RUN_INTERVAL_HOURS) * RUN_INTERVAL_HOURS)
-    latitude = f"{float(station['latitude']):.5f}"
-    longitude = f"{float(station['longitude']):.5f}"
+HTTP = requests.Session()
+HTTP.headers.update({"User-Agent": "DWD-ICON-Germany-Forecast/1.0"})
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def get_run_max_hours(run_datetime):
+    return 180 if run_datetime.hour in (0, 12) else 120
+
+
+def get_run_path(run_datetime):
+    return run_datetime.strftime("%Y-%m-%dT%H") + "%3A00"
+
+
+def get_grib_url(parameter, step, run_datetime):
+    run_path = get_run_path(run_datetime)
+    return (
+        f"{DWD_BASE_URL}/p/{parameter}/r/{run_path}/s/"
+        f"PT{step:03d}H00M.grib2"
+    )
+
+
+def url_available(url):
+    try:
+        response = HTTP.head(url, timeout=30, allow_redirects=True)
+        if response.status_code == 405:
+            response = HTTP.get(url, timeout=30, stream=True)
+            response.close()
+        return response.status_code == 200
+    except requests.RequestException:
+        return False
+
+
+def find_latest_available_run():
+    now = datetime.now(timezone.utc).replace(
+        minute=0, second=0, microsecond=0
+    )
+    latest_cycle = now.replace(
+        hour=(now.hour // RUN_INTERVAL_HOURS) * RUN_INTERVAL_HOURS
+    )
 
     for offset in range(0, 10 * 24 // RUN_INTERVAL_HOURS + 1):
-        candidate = latest_cycle - timedelta(hours=offset * RUN_INTERVAL_HOURS)
-        run_string = candidate.strftime("%Y-%m-%dT%H:%M")
-        params = {
-            "latitude": latitude,
-            "longitude": longitude,
-            "models": MODEL,
-            "run": run_string,
-            "timezone": "UTC",
-            "forecast_days": 8,
-            "temperature_unit": "celsius",
-            "wind_speed_unit": "ms",
-            "precipitation_unit": "mm",
-            "hourly": "temperature_2m,precipitation",
-            "daily": (
-                "temperature_2m_max,temperature_2m_min,"
-                "wind_gusts_10m_max,sunshine_duration,precipitation_sum"
-            )
-        }
-        try:
-            response = requests.get(API_URL, params=params, timeout=TIMEOUT)
-            if response.status_code == 400:
-                try:
-                    error_data = response.json()
-                except ValueError:
-                    error_data = {}
-                reason = error_data.get("reason", response.text[:500])
-                if "run" in str(reason).lower() or "available" in str(reason).lower():
-                    log(f"Modelllauf {run_string} noch nicht verfügbar.")
-                    continue
-                raise RuntimeError(
-                    f"Open-Meteo HTTP 400 beim Prüfen von {run_string}: {reason}"
-                )
-            response.raise_for_status()
-            data = response.json()
-            if isinstance(data, dict) and data.get("error"):
-                reason = data.get("reason", "Unbekannter API-Fehler")
-                if "run" in str(reason).lower() or "available" in str(reason).lower():
-                    log(f"Modelllauf {run_string} noch nicht verfügbar: {reason}")
-                    continue
-                raise RuntimeError(f"Open-Meteo API-Fehler: {reason}")
-            if isinstance(data, list):
-                if not data or not isinstance(data[0], dict):
-                    raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
-                data = data[0]
-            if not isinstance(data, dict):
-                raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
-            log(f"Verwende letzten vollständig verfügbaren Modelllauf: {run_string} UTC.")
-            return candidate, run_string
-        except requests.RequestException as error:
-            if getattr(error.response, "status_code", None) == 400:
-                continue
-            raise RuntimeError(f"Fehler bei der Prüfung des Modelllaufs {run_string}: {error}") from error
+        candidate = latest_cycle - timedelta(
+            hours=offset * RUN_INTERVAL_HOURS
+        )
+        max_hours = get_run_max_hours(candidate)
 
-    raise RuntimeError("Kein vollständig verfügbarer DWD-ICON-Modelllauf innerhalb der letzten 10 Tage gefunden.")
+        required_files = [
+            get_grib_url("CLAT", 0, candidate),
+            get_grib_url("CLON", 0, candidate),
+            get_grib_url("T_2M", 1, candidate),
+            get_grib_url("T_2M", max_hours, candidate)
+        ]
+
+        if all(url_available(url) for url in required_files):
+            log(
+                f"Verwende letzten vollständig verfügbaren DWD-ICON-Lauf: "
+                f"{candidate.strftime('%Y-%m-%dT%H:%M')} UTC "
+                f"(Vorhersage bis +{max_hours} h)."
+            )
+            return candidate, max_hours
+
+        log(
+            f"DWD-ICON-Lauf {candidate.strftime('%Y-%m-%dT%H:%M')} "
+            "noch nicht vollständig verfügbar."
+        )
+
+    raise RuntimeError(
+        "Kein vollständig verfügbarer DWD-ICON-Lauf innerhalb der "
+        "letzten 10 Tage gefunden."
+    )
+
+
+def download_grib(url, optional=True):
+    last_error = None
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            response = HTTP.get(url, timeout=TIMEOUT)
+
+            if response.status_code == 404:
+                return None
+
+            response.raise_for_status()
+
+            if not response.content.startswith(b"GRIB"):
+                raise ValueError(f"Antwort enthält keine GRIB-Datei: {url}")
+
+            return response.content
+
+        except (requests.RequestException, ValueError) as error:
+            last_error = error
+            if attempt < MAX_RETRIES:
+                time.sleep(attempt * 2)
+
+    if optional:
+        log(f"Warnung: GRIB-Datei wird ignoriert: {url} ({last_error})")
+        return None
+
+    raise RuntimeError(
+        f"Download nach {MAX_RETRIES} Versuchen fehlgeschlagen: "
+        f"{url}\n{last_error}"
+    )
+
+
+def safe_codes_get(gid, key, default=None):
+    try:
+        return codes_get(gid, key)
+    except Exception:
+        return default
+
+
+def normalize_grid_uuid(value):
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("ascii", errors="ignore")
+    return str(value).strip().lower()
+
+
+def normalize_coordinate_values(values, units, parameter):
+    values = np.asarray(values, dtype=np.float64).copy()
+    unit_text = str(units or "").lower()
+
+    if "rad" in unit_text:
+        values = np.degrees(values)
+    elif "deg" not in unit_text and values.size:
+        finite = values[np.isfinite(values)]
+        if finite.size and np.nanmax(np.abs(finite)) <= (math.pi + 0.01):
+            values = np.degrees(values)
+
+    if parameter == "CLAT":
+        values[(values < -90.001) | (values > 90.001)] = np.nan
+    else:
+        values[(values < -360.001) | (values > 360.001)] = np.nan
+
+    return values
+
+
+def read_grid_coordinate(parameter, run_datetime):
+    url = get_grib_url(parameter, 0, run_datetime)
+    content = download_grib(url, optional=False)
+    gid = codes_new_from_message(content)
+
+    try:
+        number_of_points = int(codes_get(gid, "numberOfDataPoints"))
+        values = np.asarray(
+            codes_get_array(gid, "values"),
+            dtype=np.float64
+        )
+
+        if len(values) != number_of_points:
+            raise ValueError(
+                f"{parameter}: Anzahl der Werte ({len(values)}) stimmt nicht "
+                f"mit numberOfDataPoints ({number_of_points}) überein."
+            )
+
+        if parameter not in ("CLAT", "CLON"):
+            raise ValueError(f"Ungültiges Koordinatenfeld: {parameter}")
+
+        units = safe_codes_get(gid, "units", "")
+        values = normalize_coordinate_values(values, units, parameter)
+        grid_uuid = normalize_grid_uuid(
+            safe_codes_get(gid, "uuidOfHGrid")
+        )
+
+        if not np.isfinite(values).any():
+            raise ValueError(f"{parameter} enthält keine gültigen Koordinaten.")
+
+        return values, number_of_points, grid_uuid
+
+    finally:
+        codes_release(gid)
+
+
+def lonlat_to_xyz(longitude, latitude):
+    longitude_rad = np.radians(longitude)
+    latitude_rad = np.radians(latitude)
+    cos_latitude = np.cos(latitude_rad)
+    return np.column_stack((
+        cos_latitude * np.cos(longitude_rad),
+        cos_latitude * np.sin(longitude_rad),
+        np.sin(latitude_rad)
+    ))
 
 
 def load_station_data():
@@ -120,8 +255,12 @@ def load_station_data():
     if stations["mosmix_code"].duplicated().any():
         raise ValueError("Doppelte mosmix_code in stationsdaten.csv.")
 
-    stations["latitude"] = pd.to_numeric(stations["latitude"], errors="raise")
-    stations["longitude"] = pd.to_numeric(stations["longitude"], errors="raise")
+    stations["latitude"] = pd.to_numeric(
+        stations["latitude"], errors="raise"
+    )
+    stations["longitude"] = pd.to_numeric(
+        stations["longitude"], errors="raise"
+    )
     stations["stationshoehe"] = pd.to_numeric(
         stations["stationshoehe"], errors="coerce"
     )
@@ -136,249 +275,759 @@ def load_station_data():
     return stations.reset_index(drop=True)
 
 
-def fetch_station_batch(start_index, batch, run_string):
-    latitudes = ",".join(f"{float(row.latitude):.5f}" for row in batch.itertuples())
-    longitudes = ",".join(f"{float(row.longitude):.5f}" for row in batch.itertuples())
+def build_station_grid(stations, run_datetime):
+    log("Lade DWD-ICON-Gitterkoordinaten (CLAT/CLON) ...")
 
-    params = {
-        "latitude": latitudes,
-        "longitude": longitudes,
-        "models": MODEL,
-        "run": run_string,
-        "timezone": "UTC",
-        "forecast_days": 8,
-        "temperature_unit": "celsius",
-        "wind_speed_unit": "ms",
-        "precipitation_unit": "mm",
-        "hourly": "temperature_2m,precipitation",
-        "daily": (
-            "temperature_2m_max,temperature_2m_min,"
-            "wind_gusts_10m_max,sunshine_duration,precipitation_sum"
+    latitudes, point_count, latitude_uuid = read_grid_coordinate(
+        "CLAT", run_datetime
+    )
+    longitudes, longitude_count, longitude_uuid = read_grid_coordinate(
+        "CLON", run_datetime
+    )
+
+    if point_count != longitude_count or len(latitudes) != len(longitudes):
+        raise ValueError(
+            "CLAT und CLON besitzen unterschiedliche Gittergrößen."
         )
+    if (
+        latitude_uuid
+        and longitude_uuid
+        and latitude_uuid != longitude_uuid
+    ):
+        raise ValueError("CLAT und CLON gehören zu unterschiedlichen Gittern.")
+
+    valid_grid = np.isfinite(latitudes) & np.isfinite(longitudes)
+    grid_indices_original = np.flatnonzero(valid_grid)
+    grid_xyz = lonlat_to_xyz(
+        longitudes[valid_grid],
+        latitudes[valid_grid]
+    )
+
+    tree = cKDTree(grid_xyz)
+    station_xyz = lonlat_to_xyz(
+        stations["longitude"].to_numpy(dtype=float),
+        stations["latitude"].to_numpy(dtype=float)
+    )
+    distances, nearest_indices = tree.query(station_xyz, k=1)
+    grid_indices = grid_indices_original[nearest_indices].astype(np.int64)
+
+    distances_km = (
+        2.0 * 6371.0088
+        * np.arcsin(np.clip(distances / 2.0, 0.0, 1.0))
+    )
+    log(
+        f"{point_count:,} ICON-Gitterpunkte geladen; "
+        f"{len(stations)} Stationen zugeordnet. "
+        f"Mittlere Zuordnungsdistanz: {np.mean(distances_km):.2f} km, "
+        f"maximal: {np.max(distances_km):.2f} km."
+    )
+
+    grid_info = {
+        "point_count": point_count,
+        "uuid": latitude_uuid or longitude_uuid
     }
+    return grid_indices, grid_info
 
-    last_error = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            response = requests.get(API_URL, params=params, timeout=TIMEOUT)
-            if not response.ok:
-                raise RuntimeError(
-                    f"HTTP {response.status_code}: {response.text[:1000]}"
-                )
-            data = response.json()
 
-            if isinstance(data, dict) and data.get("error"):
-                raise ValueError(data.get("reason", "Open-Meteo API-Fehler"))
+def validate_field_metadata(parameter, step, start_step, end_step, step_type):
+    step_type = str(step_type).lower()
 
-            if isinstance(data, dict):
-                data = [data]
-            if not isinstance(data, list) or len(data) != len(batch):
-                raise ValueError(
-                    f"Unerwartete API-Antwort: erwartet {len(batch)} Standorte, "
-                    f"erhalten {len(data) if isinstance(data, list) else type(data).__name__}."
-                )
+    if end_step != step:
+        return False
 
-            for location_index, location_data in enumerate(data):
-                if not isinstance(location_data, dict):
-                    log(
-                        f"Warnung: Ungültige API-Antwort für Standort "
-                        f"{start_index + location_index}; Stationswerte werden ignoriert."
-                    )
-                    location_data = {}
-                    data[location_index] = location_data
+    if parameter == "T_2M":
+        return step_type == "instant" and start_step == end_step
 
-                if not isinstance(location_data.get("hourly"), dict):
-                    location_data["hourly"] = {}
-                if not isinstance(location_data.get("daily"), dict):
-                    location_data["daily"] = {}
+    if parameter == "TMAX_2M":
+        return (
+            step_type == "max"
+            and start_step == step - 6
+            and end_step == step
+        )
 
-                # Einzelne fehlende Felder oder vollständig fehlende Tageswerte
-                # sind zulässig. Die Auswertung trägt dafür NaN ins Archiv ein.
+    if parameter == "TMIN_2M":
+        return (
+            step_type == "min"
+            and start_step == step - 6
+            and end_step == step
+        )
 
-            return start_index, data
+    if parameter == "TOT_PREC":
+        return step_type == "accum" and start_step == 0
 
-        except (requests.RequestException, ValueError, RuntimeError) as error:
-            last_error = error
-            if attempt < MAX_RETRIES:
-                time.sleep(attempt * 3)
+    if parameter == "VMAX_10M":
+        return (
+            step_type == "max"
+            and start_step == step - 1
+            and end_step == step
+        )
 
-    raise RuntimeError(
-        f"Abruf für Stationsblock ab Index {start_index} "
-        f"nach {MAX_RETRIES} Versuchen fehlgeschlagen: {last_error}"
+    if parameter == "ASWDIR_S":
+        return step_type == "avg" and start_step == 0
+
+    return True
+
+
+def read_grib_field(
+    parameter,
+    step,
+    run_datetime,
+    grid_indices,
+    grid_info
+):
+    url = get_grib_url(parameter, step, run_datetime)
+    content = download_grib(url, optional=True)
+    if content is None:
+        return None
+
+    gid = codes_new_from_message(content)
+
+    try:
+        number_of_points = int(codes_get(gid, "numberOfDataPoints"))
+        if number_of_points != grid_info["point_count"]:
+            raise ValueError(
+                f"Gittergröße {number_of_points} statt "
+                f"{grid_info['point_count']} bei {parameter}, PT{step:03d}."
+            )
+
+        field_uuid = normalize_grid_uuid(
+            safe_codes_get(gid, "uuidOfHGrid")
+        )
+        if (
+            grid_info["uuid"]
+            and field_uuid
+            and field_uuid != grid_info["uuid"]
+        ):
+            raise ValueError(
+                f"Gitter-UUID stimmt bei {parameter}, PT{step:03d} nicht überein."
+            )
+
+        values = np.asarray(
+            codes_get_array(gid, "values"),
+            dtype=np.float64
+        )
+        if len(values) != grid_info["point_count"]:
+            raise ValueError(
+                f"Falsche Anzahl dekodierter Werte bei {parameter}, "
+                f"PT{step:03d}: {len(values)}"
+            )
+
+        missing_value = float(
+            safe_codes_get(gid, "missingValue", np.nan)
+        )
+        start_step = int(codes_get(gid, "startStep"))
+        end_step = int(codes_get(gid, "endStep"))
+        step_type = str(codes_get(gid, "stepType"))
+        units = str(safe_codes_get(gid, "units", ""))
+
+        if not validate_field_metadata(
+            parameter, step, start_step, end_step, step_type
+        ):
+            log(
+                f"Warnung: Unerwartete GRIB-Zeitmetadaten bei "
+                f"{parameter}, PT{step:03d} "
+                f"(stepType={step_type}, start={start_step}, end={end_step}); "
+                "Feld wird ignoriert."
+            )
+            return None
+
+        selected = values[grid_indices].copy()
+        invalid = ~np.isfinite(selected)
+        if np.isfinite(missing_value):
+            invalid |= np.isclose(selected, missing_value)
+        selected[invalid] = np.nan
+
+        return {
+            "values": selected,
+            "start": start_step,
+            "end": end_step,
+            "step_type": step_type,
+            "units": units
+        }
+
+    finally:
+        codes_release(gid)
+
+
+def get_complete_day_windows(run_datetime, max_hours):
+    run_end = run_datetime + timedelta(hours=max_hours)
+    day_start = run_datetime.replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    if day_start < run_datetime:
+        day_start += timedelta(days=1)
+
+    windows = []
+    while day_start + timedelta(days=1) <= run_end:
+        day_end = day_start + timedelta(days=1)
+        start_step = int((day_start - run_datetime).total_seconds() // 3600)
+        end_step = int((day_end - run_datetime).total_seconds() // 3600)
+        windows.append({
+            "date": day_start.date(),
+            "start_step": start_step,
+            "end_step": end_step
+        })
+        day_start = day_end
+
+    return windows
+
+
+def get_forecast_steps(max_hours):
+    hourly_end = min(78, max_hours)
+    steps = list(range(1, hourly_end + 1))
+    if max_hours > 78:
+        steps.extend(range(81, max_hours + 1, 3))
+    return steps
+
+
+def load_forecast_fields(
+    run_datetime,
+    max_hours,
+    grid_indices,
+    grid_info,
+    day_windows
+):
+    forecast_steps = get_forecast_steps(max_hours)
+    maxmin_steps = list(range(6, max_hours + 1, 6))
+    precipitation_steps = sorted({
+        step
+        for window in day_windows
+        for step in (window["start_step"], window["end_step"])
+        if step > 0
+    })
+    gust_steps = list(range(1, max_hours + 1))
+
+    requests_to_load = [("T_2M", 0)]
+    requests_to_load.extend(("T_2M", step) for step in forecast_steps)
+    requests_to_load.extend(("TMAX_2M", step) for step in maxmin_steps)
+    requests_to_load.extend(("TMIN_2M", step) for step in maxmin_steps)
+    requests_to_load.extend(("TOT_PREC", step) for step in precipitation_steps)
+    requests_to_load.extend(("VMAX_10M", step) for step in gust_steps)
+    requests_to_load.extend(("ASWDIR_S", step) for step in forecast_steps)
+
+    log(
+        f"Lade DWD ICON Global für {len(requests_to_load)} GRIB-Dateien "
+        f"(bis +{max_hours} h, {len(forecast_steps)} reguläre Prognoseschritte)."
     )
 
-
-def load_forecasts(stations, run_string):
-    forecasts = [None] * len(stations)
-    batches = [
-        (start, stations.iloc[start:start + BATCH_SIZE])
-        for start in range(0, len(stations), BATCH_SIZE)
-    ]
-
-    print(
-        f"Lade DWD ICON ({MODEL}) für {len(stations)} Stationen in "
-        f"{len(batches)} API-Anfragen, Modelllauf {run_string} UTC."
-    )
-
+    fields = {}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         futures = {
-            executor.submit(fetch_station_batch, start, batch, run_string): start
-            for start, batch in batches
+            executor.submit(
+                read_grib_field,
+                parameter,
+                step,
+                run_datetime,
+                grid_indices,
+                grid_info
+            ): (parameter, step)
+            for parameter, step in requests_to_load
         }
-        batch_sizes = {start: len(batch) for start, batch in batches}
+
         completed = 0
         for future in as_completed(futures):
-            start_index = futures[future]
+            parameter, step = futures[future]
             try:
-                start_index, batch_data = future.result()
+                field = future.result()
             except Exception as error:
-                batch_data = [
-                    {"hourly": {}, "daily": {}}
-                    for _ in range(batch_sizes[start_index])
-                ]
                 log(
-                    f"Warnung: API-Abruf für Stationsblock ab Index "
-                    f"{start_index} fehlgeschlagen; {len(batch_data)} Stationen "
-                    f"werden für diesen Lauf ohne Werte übernommen: {error}"
+                    f"Warnung: {parameter}, PT{step:03d} konnte nicht "
+                    f"verarbeitet werden und wird ignoriert: {error}"
+                )
+                field = None
+
+            if field is not None:
+                fields[(parameter, step)] = field
+
+            completed += 1
+            if completed % 20 == 0 or completed == len(requests_to_load):
+                log(
+                    f"[{completed}/{len(requests_to_load)}] "
+                    "GRIB-Dateien verarbeitet."
                 )
 
-            for offset, location_data in enumerate(batch_data):
-                forecasts[start_index + offset] = location_data
-            completed += len(batch_data)
-            print(f"[{completed}/{len(stations)}] Stationen geladen.")
-
-    if any(item is None for item in forecasts):
-        raise RuntimeError("Nicht für alle Stationen wurden Prognosedaten geladen.")
-    return forecasts
+    return fields, forecast_steps
 
 
-def get_daily_value(daily, parameter, date_string):
-    if not isinstance(daily, dict):
-        return np.nan
-
-    dates = daily.get("time") or []
-    try:
-        index = dates.index(date_string)
-    except (ValueError, AttributeError):
-        return np.nan
-
-    values = daily.get(parameter)
-    if not isinstance(values, (list, tuple, np.ndarray)) or index >= len(values):
-        return np.nan
-
-    try:
-        value = float(values[index])
-    except (TypeError, ValueError, OverflowError):
-        return np.nan
-
-    return value if np.isfinite(value) else np.nan
-
-
-def get_hourly_daily_sum(hourly, parameter, date_string, station_code, daily=None):
-    if not isinstance(hourly, dict):
-        hourly = {}
-
-    times = hourly.get("time") or []
-    values = hourly.get(parameter) or []
-    next_date = (
-        datetime.strptime(date_string, "%Y-%m-%d").date()
-        + timedelta(days=1)
-    ).isoformat()
-    start_time = f"{date_string}T00:00"
-    end_time = f"{next_date}T00:00"
-
-    selected = [
-        value
-        for timestamp, value in zip(times, values)
-        if isinstance(timestamp, str) and start_time < timestamp <= end_time
-    ]
-
-    try:
-        hourly_values = np.asarray(selected, dtype=float)
-        hourly_values_valid = (
-            len(hourly_values) == 24
-            and np.isfinite(hourly_values).all()
-        )
-    except (TypeError, ValueError, OverflowError):
-        hourly_values = np.asarray([], dtype=float)
-        hourly_values_valid = False
-
-    if hourly_values_valid:
-        return float(hourly_values.sum())
-
-    # Bei unvollständigen Stundenwerten den offiziellen Tageswert verwenden.
-    daily_total = get_daily_value(daily, "precipitation_sum", date_string)
-    if np.isfinite(daily_total):
-        return float(daily_total)
-
-    return np.nan
+def solar_parameters(timestamp):
+    day_of_year = timestamp.timetuple().tm_yday
+    hour = (
+        timestamp.hour
+        + timestamp.minute / 60.0
+        + timestamp.second / 3600.0
+    )
+    days_in_year = (
+        366 if timestamp.year % 4 == 0
+        and (timestamp.year % 100 != 0 or timestamp.year % 400 == 0)
+        else 365
+    )
+    gamma = (
+        2.0 * np.pi / days_in_year
+        * (day_of_year - 1 + (hour - 12.0) / 24.0)
+    )
+    equation_of_time = 229.18 * (
+        0.000075
+        + 0.001868 * np.cos(gamma)
+        - 0.032077 * np.sin(gamma)
+        - 0.014615 * np.cos(2.0 * gamma)
+        - 0.040849 * np.sin(2.0 * gamma)
+    )
+    declination = (
+        0.006918
+        - 0.399912 * np.cos(gamma)
+        + 0.070257 * np.sin(gamma)
+        - 0.006758 * np.cos(2.0 * gamma)
+        + 0.000907 * np.sin(2.0 * gamma)
+        - 0.002697 * np.cos(3.0 * gamma)
+        + 0.001480 * np.sin(3.0 * gamma)
+    )
+    return np.degrees(declination), equation_of_time / 60.0
 
 
-def get_daily_mean_temperature(hourly, date_string):
-    if not isinstance(hourly, dict):
-        return np.nan
+def calculate_sunshine_interval(
+    direct_radiation,
+    interval_end,
+    interval_seconds,
+    latitude,
+    longitude
+):
+    result = np.full(len(direct_radiation), np.nan, dtype=float)
+    valid_radiation = np.isfinite(direct_radiation)
+    result[valid_radiation & (direct_radiation <= 0)] = 0.0
+    active = valid_radiation & (direct_radiation > 0)
 
-    times = hourly.get("time") or []
-    values = hourly.get("temperature_2m") or []
-    selected = []
+    if not np.any(active) or interval_seconds <= 0:
+        return result
 
-    for timestamp, value in zip(times, values):
-        if not isinstance(timestamp, str) or not timestamp.startswith(date_string):
+    latitude_rad = np.radians(latitude[active])
+    longitude_rad = np.radians(longitude[active])
+    radiation = direct_radiation[active]
+
+    declination, equation_of_time = solar_parameters(interval_end)
+    solar_colatitude = np.radians(90.0 - declination)
+    location_colatitude = np.radians(90.0) - latitude_rad
+
+    utc_hour_end = (
+        interval_end.hour
+        + interval_end.minute / 60.0
+        + interval_end.second / 3600.0
+    )
+    utc_hour_start = utc_hour_end - interval_seconds / 3600.0
+
+    solar_longitude_end = np.radians(
+        -15.0 * (utc_hour_end - 12.0 + equation_of_time)
+    )
+    solar_longitude_start = np.radians(
+        -15.0 * (utc_hour_start - 12.0 + equation_of_time)
+    )
+
+    location_longitude = longitude_rad.copy()
+    location_longitude = np.where(
+        location_longitude < solar_longitude_end - np.pi,
+        location_longitude + 2.0 * np.pi,
+        location_longitude
+    )
+    location_longitude = np.where(
+        location_longitude > solar_longitude_start + np.pi,
+        location_longitude - 2.0 * np.pi,
+        location_longitude
+    )
+
+    alpha = np.radians(0.83333 - 5.0)
+    denominator = (
+        np.sin(location_colatitude) * np.sin(solar_colatitude)
+    )
+    argument = np.full(len(radiation), np.inf, dtype=float)
+    np.divide(
+        -(
+            np.sin(alpha)
+            + np.cos(location_colatitude) * np.cos(solar_colatitude)
+        ),
+        denominator,
+        out=argument,
+        where=np.abs(denominator) > 1e-12
+    )
+    crossing_angle = np.where(
+        (argument > 1.0) | (argument < -1.0),
+        np.pi,
+        np.arccos(np.clip(argument, -1.0, 1.0))
+    )
+
+    sunrise = location_longitude + crossing_angle
+    sunset = location_longitude - crossing_angle
+    p1 = solar_longitude_end
+    p10 = solar_longitude_start
+    p1_l = np.minimum(sunrise, p10)
+    p10_l = np.maximum(sunset, p1)
+    longitude_span = p10 - p1
+    bounded_span = p1_l - p10_l
+
+    dt_bound = np.zeros(len(radiation), dtype=float)
+    np.divide(
+        interval_seconds * np.abs(bounded_span),
+        longitude_span,
+        out=dt_bound,
+        where=np.abs(longitude_span) > 1e-12
+    )
+    dt_bound = np.clip(dt_bound, 0.0, float(interval_seconds))
+
+    integral_left = (
+        np.sin(location_colatitude)
+        * np.sin(solar_colatitude)
+        * np.sin(p1_l - location_longitude)
+        + p1_l
+        * np.cos(location_colatitude)
+        * np.cos(solar_colatitude)
+    )
+    integral_right = (
+        np.sin(location_colatitude)
+        * np.sin(solar_colatitude)
+        * np.sin(p10_l - location_longitude)
+        + p10_l
+        * np.cos(location_colatitude)
+        * np.cos(solar_colatitude)
+    )
+
+    mean_cos_zenith = np.zeros(len(radiation), dtype=float)
+    np.divide(
+        integral_left - integral_right,
+        bounded_span,
+        out=mean_cos_zenith,
+        where=np.abs(bounded_span) > 1e-12
+    )
+
+    direct_normal_irradiance = np.full(len(radiation), np.nan)
+    normal_valid = mean_cos_zenith > 0.0001
+    direct_normal_irradiance[normal_valid] = (
+        radiation[normal_valid] / mean_cos_zenith[normal_valid]
+    )
+    direct_normal_irradiance[~normal_valid] = radiation[~normal_valid]
+
+    sunshine_seconds = np.clip(
+        (direct_normal_irradiance - SUNSHINE_THRESHOLD_LOW)
+        / (SUNSHINE_THRESHOLD_HIGH - SUNSHINE_THRESHOLD_LOW),
+        0.0,
+        1.0
+    ) * dt_bound
+
+    result[active] = sunshine_seconds
+    return result
+
+
+def add_sunshine_segment(
+    sunshine_totals,
+    sunshine_coverage,
+    segment_start,
+    segment_end,
+    interval_radiation,
+    station_indices,
+    latitude,
+    longitude
+):
+    interval_seconds = (segment_end - segment_start).total_seconds()
+    if interval_seconds <= 0:
+        return
+
+    segment_values = calculate_sunshine_interval(
+        interval_radiation,
+        segment_end,
+        interval_seconds,
+        latitude[station_indices],
+        longitude[station_indices]
+    )
+
+    date_string = segment_start.date().isoformat()
+    if date_string not in sunshine_totals:
+        return
+
+    sunshine_totals[date_string][station_indices] += np.nan_to_num(
+        segment_values, nan=0.0
+    )
+    valid = np.isfinite(segment_values)
+    sunshine_coverage[date_string][station_indices[valid]] += interval_seconds
+
+
+def calculate_daily_sunshine(
+    run_datetime,
+    stations,
+    fields,
+    forecast_steps,
+    day_windows
+):
+    latitude = stations["latitude"].to_numpy(dtype=float)
+    longitude = stations["longitude"].to_numpy(dtype=float)
+    station_count = len(stations)
+
+    dates = [window["date"].isoformat() for window in day_windows]
+    sunshine_totals = {
+        date_string: np.zeros(station_count, dtype=float)
+        for date_string in dates
+    }
+    sunshine_coverage = {
+        date_string: np.zeros(station_count, dtype=float)
+        for date_string in dates
+    }
+
+    previous_values = np.zeros(station_count, dtype=float)
+    previous_steps = np.zeros(station_count, dtype=np.int32)
+
+    log(
+        f"Berechne Sonnenscheindauer aus {len(forecast_steps)} "
+        "DWD-ASWDIR_S-Feldern."
+    )
+
+    for step in forecast_steps:
+        field = fields.get(("ASWDIR_S", step))
+        if field is None:
             continue
-        try:
-            numeric_value = float(value)
-        except (TypeError, ValueError, OverflowError):
+
+        current_values = field["values"]
+        valid_current = np.isfinite(current_values)
+        if not np.any(valid_current):
             continue
-        if np.isfinite(numeric_value):
-            selected.append(numeric_value)
 
-    return float(np.mean(selected)) if selected else np.nan
+        previous_step_values = np.unique(previous_steps[valid_current])
+        for previous_step in previous_step_values:
+            selected_indices = np.flatnonzero(
+                valid_current & (previous_steps == previous_step)
+            )
+            if selected_indices.size == 0:
+                continue
 
-def calculate_station_values(stations, forecasts, forecast_date, day_offset):
+            interval_hours = step - int(previous_step)
+            if interval_hours <= 0:
+                continue
+
+            if interval_hours > 6:
+                log(
+                    f"Warnung: ASWDIR_S-Zeitlücke von {interval_hours} h "
+                    f"bis PT{step:03d}; Sonnenschein für das betroffene "
+                    "Tagesintervall wird als fehlend behandelt."
+                )
+                continue
+
+            cumulative_current = current_values[selected_indices]
+            cumulative_previous = previous_values[selected_indices]
+            interval_radiation = (
+                step * cumulative_current
+                - int(previous_step) * cumulative_previous
+            ) / interval_hours
+            interval_radiation = np.maximum(interval_radiation, 0.0)
+
+            interval_start = run_datetime + timedelta(hours=int(previous_step))
+            interval_end = run_datetime + timedelta(hours=step)
+
+            segment_start = interval_start
+            while segment_start < interval_end:
+                next_midnight = datetime.combine(
+                    segment_start.date() + timedelta(days=1),
+                    datetime.min.time(),
+                    tzinfo=timezone.utc
+                )
+                segment_end = min(interval_end, next_midnight)
+                add_sunshine_segment(
+                    sunshine_totals,
+                    sunshine_coverage,
+                    segment_start,
+                    segment_end,
+                    interval_radiation,
+                    selected_indices,
+                    latitude,
+                    longitude
+                )
+                segment_start = segment_end
+
+        previous_values[valid_current] = current_values[valid_current]
+        previous_steps[valid_current] = step
+
+    result = {}
+    for window in day_windows:
+        date_string = window["date"].isoformat()
+        coverage = sunshine_coverage[date_string]
+        values = sunshine_totals[date_string] / 3600.0
+        values[coverage < 86400.0 - 1.0] = np.nan
+        result[date_string] = np.round(values, 1)
+
+    return result
+
+
+def safe_nan_stat(values, operation, axis=0):
+    values = np.asarray(values, dtype=float)
+    finite = np.isfinite(values)
+    count = finite.sum(axis=axis)
+
+    if operation == "mean":
+        total = np.where(finite, values, 0.0).sum(axis=axis)
+        result = np.full(np.shape(total), np.nan, dtype=float)
+        np.divide(total, count, out=result, where=count > 0)
+        return result
+
+    if operation == "max":
+        result = np.max(np.where(finite, values, -np.inf), axis=axis)
+        return np.where(count > 0, result, np.nan)
+
+    if operation == "min":
+        result = np.min(np.where(finite, values, np.inf), axis=axis)
+        return np.where(count > 0, result, np.nan)
+
+    raise ValueError(f"Unbekannte Statistik: {operation}")
+
+
+def calculate_station_values(
+    stations,
+    fields,
+    daily_sunshine,
+    run_datetime,
+    day_window,
+    forecast_steps
+):
+    forecast_date = day_window["date"]
     date_string = forecast_date.isoformat()
+    start_step = day_window["start_step"]
+    end_step = day_window["end_step"]
+    station_count = len(stations)
+
+    temperature_steps = sorted({start_step, end_step} | {
+        step for step in forecast_steps
+        if start_step < step < end_step
+    })
+    available_temperature_steps = [
+        step for step in temperature_steps
+        if ("T_2M", step) in fields
+    ]
+    if len(available_temperature_steps) >= 2:
+        temperature_matrix = np.vstack([
+            fields[("T_2M", step)]["values"]
+            for step in available_temperature_steps
+        ]) - 273.15
+        temperature_max_fallback = safe_nan_stat(
+            temperature_matrix, "max", axis=0
+        )
+        temperature_min_fallback = safe_nan_stat(
+            temperature_matrix, "min", axis=0
+        )
+
+        # GFS/ICON Global liefert nach +78 h nur noch 3-stündliche Werte.
+        # Deshalb wird das Tagesmittel zeitgewichtet statt mit einem einfachen
+        # Mittel der unterschiedlich dicht verteilten Zeitpunkte berechnet.
+        time_deltas = np.diff(available_temperature_steps).astype(float)
+        left_values = temperature_matrix[:-1]
+        right_values = temperature_matrix[1:]
+        valid_pairs = np.isfinite(left_values) & np.isfinite(right_values)
+        interval_means = (left_values + right_values) / 2.0
+        weighted_sum = np.where(
+            valid_pairs,
+            interval_means * time_deltas[:, None],
+            0.0
+        ).sum(axis=0)
+        covered_hours = np.where(
+            valid_pairs,
+            time_deltas[:, None],
+            0.0
+        ).sum(axis=0)
+        temperature_mean = np.full(station_count, np.nan, dtype=float)
+        np.divide(
+            weighted_sum,
+            covered_hours,
+            out=temperature_mean,
+            where=covered_hours > 0
+        )
+    else:
+        temperature_mean = np.full(station_count, np.nan)
+        temperature_max_fallback = np.full(station_count, np.nan)
+        temperature_min_fallback = np.full(station_count, np.nan)
+
+    maxmin_steps = list(range(start_step + 6, end_step + 1, 6))
+    max_matrix = np.full((len(maxmin_steps), station_count), np.nan)
+    min_matrix = np.full((len(maxmin_steps), station_count), np.nan)
+    for index, step in enumerate(maxmin_steps):
+        maximum = fields.get(("TMAX_2M", step))
+        minimum = fields.get(("TMIN_2M", step))
+        if maximum is not None and (
+            maximum["start"] == step - 6
+            and maximum["end"] == step
+        ):
+            max_matrix[index] = maximum["values"] - 273.15
+        if minimum is not None and (
+            minimum["start"] == step - 6
+            and minimum["end"] == step
+        ):
+            min_matrix[index] = minimum["values"] - 273.15
+
+    if maxmin_steps:
+        max_valid_count = np.isfinite(max_matrix).sum(axis=0)
+        min_valid_count = np.isfinite(min_matrix).sum(axis=0)
+        temperature_max = safe_nan_stat(max_matrix, "max", axis=0)
+        temperature_min = safe_nan_stat(min_matrix, "min", axis=0)
+        incomplete_max = max_valid_count < len(maxmin_steps)
+        incomplete_min = min_valid_count < len(maxmin_steps)
+        temperature_max[incomplete_max] = temperature_max_fallback[incomplete_max]
+        temperature_min[incomplete_min] = temperature_min_fallback[incomplete_min]
+    else:
+        temperature_max = temperature_max_fallback.copy()
+        temperature_min = temperature_min_fallback.copy()
+
+    temperature_range = np.where(
+        np.isfinite(temperature_max) & np.isfinite(temperature_min),
+        temperature_max - temperature_min,
+        np.nan
+    )
+
+    start_precipitation = (
+        np.zeros(station_count, dtype=float)
+        if start_step == 0
+        else (
+            fields[("TOT_PREC", start_step)]["values"]
+            if ("TOT_PREC", start_step) in fields
+            else np.full(station_count, np.nan)
+        )
+    )
+    end_precipitation = (
+        fields[("TOT_PREC", end_step)]["values"]
+        if ("TOT_PREC", end_step) in fields
+        else np.full(station_count, np.nan)
+    )
+    precipitation = end_precipitation - start_precipitation
+    invalid_precipitation = (
+        ~np.isfinite(start_precipitation)
+        | ~np.isfinite(end_precipitation)
+        | (precipitation < -0.1)
+    )
+    precipitation[invalid_precipitation] = np.nan
+    precipitation = np.round(np.maximum(precipitation, 0.0), 1)
+
+    gust_steps = [
+        step for step in range(start_step + 1, end_step + 1)
+        if ("VMAX_10M", step) in fields
+    ]
+    if gust_steps:
+        gust_matrix = np.vstack([
+            fields[("VMAX_10M", step)]["values"]
+            for step in gust_steps
+        ])
+        max_gust = safe_nan_stat(gust_matrix, "max", axis=0)
+    else:
+        max_gust = np.full(station_count, np.nan)
+
+    sunshine = daily_sunshine.get(
+        date_string,
+        np.full(station_count, np.nan)
+    )
+
+    values_by_parameter = {
+        "TTT": temperature_mean,
+        "TX": temperature_max,
+        "TN": temperature_min,
+        "TGK": temperature_range,
+        "SunD1": sunshine,
+        "RR1c": precipitation,
+        "FX1": max_gust
+    }
+
     results = []
-
-    for index, station in stations.iterrows():
-        data = forecasts[index] if isinstance(forecasts[index], dict) else {}
-        daily = data.get("daily", {})
-        hourly = data.get("hourly", {})
-        if not isinstance(daily, dict):
-            daily = {}
-        if not isinstance(hourly, dict):
-            hourly = {}
-
-        temperature_mean = get_daily_mean_temperature(hourly, date_string)
-        temperature_max = get_daily_value(daily, "temperature_2m_max", date_string)
-        temperature_min = get_daily_value(daily, "temperature_2m_min", date_string)
-        sunshine_duration_seconds = get_daily_value(
-            daily, "sunshine_duration", date_string
-        )
-        sunshine_duration = (
-            sunshine_duration_seconds / 3600.0
-            if np.isfinite(sunshine_duration_seconds)
-            else np.nan
-        )
-        precipitation = get_hourly_daily_sum(
-            hourly, "precipitation", date_string, station["mosmix_code"], daily
-        )
-        max_gust = get_daily_value(daily, "wind_gusts_10m_max", date_string)
-
-        values_by_parameter = {
-            "TTT": temperature_mean,
-            "TX": temperature_max,
-            "TN": temperature_min,
-            "TGK": (
-                temperature_max - temperature_min
-                if np.isfinite(temperature_max) and np.isfinite(temperature_min)
-                else np.nan
-            ),
-            "SunD1": sunshine_duration,
-            "RR1c": round(precipitation, 1) if np.isfinite(precipitation) else np.nan,
-            "FX1": max_gust
-        }
-
-        for parameter, value in values_by_parameter.items():
-            parameter_name, unit = PARAMETERS[parameter]
+    for parameter, values in values_by_parameter.items():
+        parameter_name, unit = PARAMETERS[parameter]
+        for index, station in stations.iterrows():
             results.append({
                 "forecast_date": date_string,
                 "record_type": "station",
@@ -395,7 +1044,7 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
                 "parameter": parameter,
                 "parameter_name": parameter_name,
                 "unit": unit,
-                "value": value
+                "value": values[index]
             })
 
     return results
@@ -413,6 +1062,7 @@ def calculate_region_averages(station_results):
 
         for bundesland in sorted(parameter_df["bundesland"].dropna().unique()):
             region_df = parameter_df[parameter_df["bundesland"] == bundesland]
+            mean_value = region_df["value"].mean()
             results.append({
                 "forecast_date": forecast_date,
                 "record_type": "bundesland",
@@ -422,12 +1072,13 @@ def calculate_region_averages(station_results):
                 "parameter_name": parameter_name,
                 "unit": unit,
                 "value": (
-                    round(region_df["value"].mean(), 1)
-                    if parameter == "RR1c"
-                    else region_df["value"].mean()
+                    round(mean_value, 1)
+                    if parameter in ("RR1c", "SunD1")
+                    else mean_value
                 )
             })
 
+        mean_value = parameter_df["value"].mean()
         results.append({
             "forecast_date": forecast_date,
             "record_type": "germany",
@@ -437,9 +1088,9 @@ def calculate_region_averages(station_results):
             "parameter_name": parameter_name,
             "unit": unit,
             "value": (
-                round(parameter_df["value"].mean(), 1)
-                if parameter == "RR1c"
-                else parameter_df["value"].mean()
+                round(mean_value, 1)
+                if parameter in ("RR1c", "SunD1")
+                else mean_value
             )
         })
 
@@ -455,12 +1106,18 @@ def save_archive(result_df, run_date):
     if os.path.exists(output_file):
         existing_df = pd.read_csv(output_file, compression="gzip")
         existing_df["run_date"] = existing_df["run_date"].astype(str)
-        existing_df = existing_df[existing_df["run_date"] != run_date.isoformat()]
+        existing_df = existing_df[
+            existing_df["run_date"] != run_date.isoformat()
+        ]
         result_df = pd.concat([existing_df, result_df], ignore_index=True)
 
     temp_output = output_file + ".tmp"
     try:
-        result_df.to_csv(temp_output, index=False, compression="gzip")
+        result_df.to_csv(
+            temp_output,
+            index=False,
+            compression="gzip"
+        )
         os.replace(temp_output, output_file)
     finally:
         if os.path.exists(temp_output):
@@ -737,7 +1394,7 @@ def calculate_statistics(gdf, parameter):
 def draw_summary(ax, state_df, germany_stats, created_at, run_date):
     ax.axis("off")
     accent = "#a50026"
-    ax.text(0, 0.995, "DWD-ICON-Prognose", transform=ax.transAxes,
+    ax.text(0, 0.995, f"{MODEL_NAME}-Prognose", transform=ax.transAxes,
             fontsize=11, fontweight="bold", va="top", color="#555555")
     ax.text(0, 0.963, "Lauf", transform=ax.transAxes, fontsize=10.5,
             va="top", color="#777777")
@@ -893,6 +1550,8 @@ def plot_map(germany, gdf, parameter, forecast_date, run_date,
     log(f"Fertig: {output_file}")
 
 
+
+
 def add_cumulative_values(previous, current):
     current = current.copy()
     current["value"] = pd.to_numeric(current["value"], errors="coerce")
@@ -910,8 +1569,6 @@ def add_cumulative_values(previous, current):
         index=current["station_id"].astype(str)
     )
 
-    # Fehlende Tageswerte werden ignoriert. Wenn für eine Station an allen
-    # Tagen Werte fehlen, bleibt die kumulierte Summe NaN.
     cumulative_values = previous_values.add(current_values, fill_value=0.0)
     result["value"] = result["station_id"].astype(str).map(cumulative_values)
     return result
@@ -919,33 +1576,55 @@ def add_cumulative_values(previous, current):
 
 def main():
     run_timestamp = datetime.now(timezone.utc).isoformat()
-    print("Lade Stationsdaten ...")
+
+    log("Lade Stationsdaten ...")
     stations = load_station_data()
-    print(f"{len(stations)} Stationen geladen.")
+    log(f"{len(stations)} Stationen geladen.")
 
-    run_datetime, run_string = find_latest_available_run(stations.iloc[0])
+    run_datetime, max_hours = find_latest_available_run()
     run_date = run_datetime.date()
-    forecasts = load_forecasts(stations, run_string)
+    run_string = run_datetime.strftime("%Y-%m-%dT%H:%M")
 
-    forecast_dates = next(
-        (
-            forecast.get("daily", {}).get("time", [])
-            for forecast in forecasts
-            if isinstance(forecast, dict)
-            and isinstance(forecast.get("daily"), dict)
-            and forecast["daily"].get("time")
-        ),
-        []
+    day_windows = get_complete_day_windows(run_datetime, max_hours)
+    if not day_windows:
+        raise RuntimeError(
+            "Der verfügbare ICON-Lauf enthält keinen vollständigen UTC-Prognosetag."
+        )
+
+    log("Ermittle Stationszuordnung auf dem nativen ICON-Gitter ...")
+    grid_indices, grid_info = build_station_grid(stations, run_datetime)
+
+    fields, forecast_steps = load_forecast_fields(
+        run_datetime,
+        max_hours,
+        grid_indices,
+        grid_info,
+        day_windows
     )
-    if not forecast_dates:
-        raise RuntimeError("Der Modelllauf enthält für keine Station Prognosetage.")
+
+    log("Berechne tägliche Sonnenscheindauer ...")
+    daily_sunshine = calculate_daily_sunshine(
+        run_datetime,
+        stations,
+        fields,
+        forecast_steps,
+        day_windows
+    )
 
     all_results = []
-    for day_offset, date_string in enumerate(forecast_dates):
-        forecast_date = datetime.strptime(date_string, "%Y-%m-%d").date()
-        print(f"Berechne Vorhersage für {date_string} ({day_offset + 1}/{len(forecast_dates)}) ...")
+    for day_number, day_window in enumerate(day_windows, start=1):
+        forecast_date = day_window["date"]
+        log(
+            f"Berechne Vorhersage für {forecast_date.isoformat()} "
+            f"({day_number}/{len(day_windows)}) ..."
+        )
         station_results = calculate_station_values(
-            stations, forecasts, forecast_date, day_offset
+            stations,
+            fields,
+            daily_sunshine,
+            run_datetime,
+            day_window,
+            forecast_steps
         )
         region_results = calculate_region_averages(station_results)
         all_results.extend(station_results)
@@ -955,65 +1634,95 @@ def main():
     result_df.insert(0, "run_date", run_date.isoformat())
     result_df.insert(1, "run_timestamp", run_timestamp)
     result_df.insert(2, "issue_time", run_datetime.strftime("%H:%M UTC"))
-    output_file, record_count = save_archive(result_df, run_date)
-    print("\nVorhersage erfolgreich gespeichert:")
-    print(output_file)
-    print(f"Datensätze: {record_count}")
 
-    print("\nLade Deutschland-Geometrie ...")
+    output_file, record_count = save_archive(result_df, run_date)
+    log("\nVorhersage erfolgreich gespeichert:")
+    log(output_file)
+    log(f"Datensätze: {record_count}")
+
+    log("\nLade Deutschland-Geometrie ...")
     germany = load_germany()
-    if not forecast_dates:
-        raise RuntimeError("Keine Prognosetage für die Karten gefunden.")
     os.makedirs(MAP_OUTPUT_DIR, exist_ok=True)
     station_rows = result_df[result_df["record_type"] == "station"].copy()
     created_at = datetime.now()
-    print(f"\nPrognoselauf: {run_string} UTC")
-    print(f"Prognosetage: {len(forecast_dates)}")
-    print(f"Kartenausgabe: {MAP_OUTPUT_DIR}")
+    run_label = run_datetime.strftime("%Y-%m-%d %H:%M")
+
+    forecast_dates = [window["date"].isoformat() for window in day_windows]
+    log(f"\nPrognoselauf: {run_string} UTC")
+    log(f"Prognosezeitraum: {forecast_dates[0]} bis {forecast_dates[-1]}")
+    log(f"Vollständige Prognosetage: {len(forecast_dates)}")
+    log(f"Kartenausgabe: {MAP_OUTPUT_DIR}")
 
     daily_data = {}
-    cumulative_precipitation = None
     cumulative_sunshine = None
+    cumulative_precipitation = None
+
     for day_number, forecast_date in enumerate(forecast_dates, start=1):
-        print(f"\nPROGNOSETAG {day_number}: {forecast_date}", flush=True)
+        log(f"\nPROGNOSETAG {day_number}: {forecast_date}")
         daily_data[forecast_date] = {}
+
         for parameter in MAP_PARAMETERS:
             gdf = create_geodata(station_rows, forecast_date, parameter)
             daily_data[forecast_date][parameter] = gdf
             output_map = os.path.join(
-                MAP_OUTPUT_DIR, f"{MAP_NAMES[parameter]}_tag{day_number}.png"
+                MAP_OUTPUT_DIR,
+                f"{MAP_NAMES[parameter]}_tag{day_number}.png"
             )
-            plot_map(germany, gdf, parameter, forecast_date,
-                     run_string, created_at, output_map)
+            plot_map(
+                germany,
+                gdf,
+                parameter,
+                forecast_date,
+                run_label,
+                created_at,
+                output_map
+            )
 
         sunshine = daily_data[forecast_date]["SunD1"]
         cumulative_sunshine = add_cumulative_values(
             cumulative_sunshine, sunshine
         )
-        cumulative_sunshine_map = os.path.join(
-            MAP_OUTPUT_DIR, f"sonne_bis_tag{day_number}.png"
+        sunshine_map = os.path.join(
+            MAP_OUTPUT_DIR,
+            f"sonne_bis_tag{day_number}.png"
         )
-        plot_map(germany, cumulative_sunshine, "SunD1", forecast_date,
-                 run_string, created_at, cumulative_sunshine_map,
-                 number_of_days=day_number)
+        plot_map(
+            germany,
+            cumulative_sunshine,
+            "SunD1",
+            forecast_date,
+            run_label,
+            created_at,
+            sunshine_map,
+            number_of_days=day_number
+        )
 
         precipitation = daily_data[forecast_date]["RR1c"]
         cumulative_precipitation = add_cumulative_values(
             cumulative_precipitation, precipitation
         )
-        cumulative_map = os.path.join(
-            MAP_OUTPUT_DIR, f"niederschlag_bis_tag{day_number}.png"
+        precipitation_map = os.path.join(
+            MAP_OUTPUT_DIR,
+            f"niederschlag_bis_tag{day_number}.png"
         )
-        plot_map(germany, cumulative_precipitation, "RR1c", forecast_date,
-                 run_string, created_at, cumulative_map,
-                 number_of_days=day_number)
+        plot_map(
+            germany,
+            cumulative_precipitation,
+            "RR1c",
+            forecast_date,
+            run_label,
+            created_at,
+            precipitation_map,
+            number_of_days=day_number
+        )
 
-    print("\n" + "=" * 70)
-    print("DWD-ICON-PROGNOSE UND KARTEN ERFOLGREICH ERSTELLT")
-    print(f"Modelllauf: {run_string} UTC")
-    print(f"Archiv: {output_file}")
-    print(f"Karten: {MAP_OUTPUT_DIR}")
-    print("=" * 70)
+    log("\n" + "=" * 70)
+    log("DWD-ICON-GLOBAL-PROGNOSE UND KARTEN ERFOLGREICH ERSTELLT")
+    log(f"Modelllauf: {run_string} UTC")
+    log(f"Prognosehorizont: +{max_hours} h")
+    log(f"Archiv: {output_file}")
+    log(f"Karten: {MAP_OUTPUT_DIR}")
+    log("=" * 70)
 
 
 if __name__ == "__main__":
