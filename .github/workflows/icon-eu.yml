@@ -1,4 +1,3 @@
-```yaml
 name: DWD ICON-EU Forecast Maps
 
 permissions:
@@ -190,4 +189,3 @@ jobs:
 
           echo "Push nach fünf Versuchen fehlgeschlagen."
           exit 1
-```
