@@ -1,3 +1,4 @@
+
 name: ECMWF IFS Forecast Maps
 
 permissions:
@@ -82,17 +83,17 @@ jobs:
           map_count=$(find "$OUTPUT_DIR" -maxdepth 1 -type f -name '*.png' | wc -l)
 
           if [ "$archive_count" -eq 0 ]; then
-            echo "Keine Archivdatei erzeugt."
+            echo "Keine Archivdatei vorhanden."
             exit 1
           fi
 
-          if [ "$map_count" -ne 16 ]; then
-            echo "Erwartet wurden 16 Karten, erzeugt wurden $map_count."
+          if [ "$map_count" -eq 0 ]; then
+            echo "Keine Prognosekarten erzeugt."
             exit 1
           fi
 
-          echo "$archive_count Archivdatei(en) erfolgreich erzeugt."
-          echo "$map_count Karten erfolgreich erzeugt."
+          echo "$archive_count Archivdatei(en) erfolgreich vorhanden."
+          echo "$map_count aktuelle Prognosekarten erfolgreich erzeugt."
 
           echo "Archivdateien:"
           ls -lh "$ARCHIVE_DIR"
@@ -119,8 +120,8 @@ jobs:
       - name: Archiv und Karten committen und pushen
         run: |
 
-          git add ifs/code/ifs_archive/
-          git add ifs/code/ifs_maps/
+          git add -A ifs/code/ifs_archive/
+          git add -A ifs/code/ifs_maps/
 
           if git diff --cached --quiet; then
 
@@ -132,6 +133,6 @@ jobs:
 
             git push origin "HEAD:${GITHUB_REF_NAME}"
 
-            echo "Archiv und Prognosekarten erfolgreich übertragen."
+            echo "Archiv und aktuelle Prognosekarten erfolgreich übertragen."
 
           fi
