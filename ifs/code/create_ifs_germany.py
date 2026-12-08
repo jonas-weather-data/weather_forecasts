@@ -54,7 +54,7 @@ def find_latest_available_run(station):
             "hourly": "temperature_2m,precipitation",
             "daily": (
                 "temperature_2m_max,temperature_2m_min,"
-                "wind_gusts_10m_max,sunshine_duration"
+                "wind_gusts_10m_max,sunshine_duration,precipitation_sum"
             )
         }
         try:
@@ -83,12 +83,8 @@ def find_latest_available_run(station):
                 if not data or not isinstance(data[0], dict):
                     raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
                 data = data[0]
-            if not isinstance(data, dict) or "daily" not in data or not data["daily"].get("time"):
-                raise RuntimeError("Prüfantwort enthält keine Tagesprognose.")
-            if "sunshine_duration" not in data["daily"]:
-                raise RuntimeError(
-                    "Prüfantwort enthält keine tägliche Sonnenscheindauer."
-                )
+            if not isinstance(data, dict):
+                raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
             log(f"Verwende letzten vollständig verfügbaren Modelllauf: {run_string} UTC.")
             return candidate, run_string
         except requests.RequestException as error:
@@ -157,7 +153,7 @@ def fetch_station_batch(start_index, batch, run_string):
         "hourly": "temperature_2m,precipitation",
         "daily": (
             "temperature_2m_max,temperature_2m_min,"
-            "wind_gusts_10m_max,sunshine_duration"
+            "wind_gusts_10m_max,sunshine_duration,precipitation_sum"
         )
     }
 
@@ -184,31 +180,20 @@ def fetch_station_batch(start_index, batch, run_string):
 
             for location_index, location_data in enumerate(data):
                 if not isinstance(location_data, dict):
-                    raise ValueError(
-                        f"Ungültige Antwort für Standort {start_index + location_index}."
+                    log(
+                        f"Warnung: Ungültige API-Antwort für Standort "
+                        f"{start_index + location_index}; Stationswerte werden ignoriert."
                     )
-                if "hourly" not in location_data or "daily" not in location_data:
-                    raise ValueError(
-                        f"API-Antwort für Standort {start_index + location_index} "
-                        "enthält keine Stunden- oder Tageswerte."
-                    )
-                missing_hourly = {
-                    "time", "temperature_2m", "precipitation"
-                } - set(location_data["hourly"])
-                if missing_hourly:
-                    raise ValueError(
-                        f"API-Antwort für Standort {start_index + location_index}: "
-                        f"fehlende Stundenfelder {sorted(missing_hourly)}."
-                    )
-                missing_daily = {
-                    "time", "temperature_2m_max", "temperature_2m_min",
-                    "wind_gusts_10m_max", "sunshine_duration"
-                } - set(location_data["daily"])
-                if missing_daily:
-                    raise ValueError(
-                        f"API-Antwort für Standort {start_index + location_index}: "
-                        f"fehlende Tagesfelder {sorted(missing_daily)}."
-                    )
+                    location_data = {}
+                    data[location_index] = location_data
+
+                if not isinstance(location_data.get("hourly"), dict):
+                    location_data["hourly"] = {}
+                if not isinstance(location_data.get("daily"), dict):
+                    location_data["daily"] = {}
+
+                # Einzelne fehlende Felder oder vollständig fehlende Tageswerte
+                # sind zulässig. Die Auswertung trägt dafür NaN ins Archiv ein.
 
             return start_index, data
 
@@ -240,9 +225,23 @@ def load_forecasts(stations, run_string):
             executor.submit(fetch_station_batch, start, batch, run_string): start
             for start, batch in batches
         }
+        batch_sizes = {start: len(batch) for start, batch in batches}
         completed = 0
         for future in as_completed(futures):
-            start_index, batch_data = future.result()
+            start_index = futures[future]
+            try:
+                start_index, batch_data = future.result()
+            except Exception as error:
+                batch_data = [
+                    {"hourly": {}, "daily": {}}
+                    for _ in range(batch_sizes[start_index])
+                ]
+                log(
+                    f"Warnung: API-Abruf für Stationsblock ab Index "
+                    f"{start_index} fehlgeschlagen; {len(batch_data)} Stationen "
+                    f"werden für diesen Lauf ohne Werte übernommen: {error}"
+                )
+
             for offset, location_data in enumerate(batch_data):
                 forecasts[start_index + offset] = location_data
             completed += len(batch_data)
@@ -254,20 +253,33 @@ def load_forecasts(stations, run_string):
 
 
 def get_daily_value(daily, parameter, date_string):
-    dates = daily.get("time", [])
+    if not isinstance(daily, dict):
+        return np.nan
+
+    dates = daily.get("time") or []
     try:
         index = dates.index(date_string)
-    except ValueError:
+    except (ValueError, AttributeError):
         return np.nan
+
     values = daily.get(parameter)
-    if values is None or index >= len(values) or values[index] is None:
+    if not isinstance(values, (list, tuple, np.ndarray)) or index >= len(values):
         return np.nan
-    return float(values[index])
+
+    try:
+        value = float(values[index])
+    except (TypeError, ValueError, OverflowError):
+        return np.nan
+
+    return value if np.isfinite(value) else np.nan
 
 
-def get_hourly_daily_sum(hourly, parameter, date_string, station_code):
-    times = hourly.get("time", [])
-    values = hourly.get(parameter, [])
+def get_hourly_daily_sum(hourly, parameter, date_string, station_code, daily=None):
+    if not isinstance(hourly, dict):
+        hourly = {}
+
+    times = hourly.get("time") or []
+    values = hourly.get(parameter) or []
     next_date = (
         datetime.strptime(date_string, "%Y-%m-%d").date()
         + timedelta(days=1)
@@ -278,51 +290,62 @@ def get_hourly_daily_sum(hourly, parameter, date_string, station_code):
     selected = [
         value
         for timestamp, value in zip(times, values)
-        if start_time < timestamp <= end_time
+        if isinstance(timestamp, str) and start_time < timestamp <= end_time
     ]
 
-    if not selected:
-        raise ValueError(
-            f"{parameter} für Station {station_code} am {date_string}: "
-            "keine Stundenwerte erhalten."
+    try:
+        hourly_values = np.asarray(selected, dtype=float)
+        hourly_values_valid = (
+            len(hourly_values) == 24
+            and np.isfinite(hourly_values).all()
         )
-    if any(value is None or not np.isfinite(float(value)) for value in selected):
-        missing = sum(
-            value is None or not np.isfinite(float(value)) for value in selected
-        )
-        raise ValueError(
-            f"{parameter} für Station {station_code} am {date_string}: "
-            f"{missing} fehlende oder ungültige Stundenwerte."
-        )
+    except (TypeError, ValueError, OverflowError):
+        hourly_values = np.asarray([], dtype=float)
+        hourly_values_valid = False
 
-    return float(np.sum(np.asarray(selected, dtype=float)))
+    if hourly_values_valid:
+        return float(hourly_values.sum())
+
+    # Bei unvollständigen Stundenwerten den offiziellen Tageswert verwenden.
+    daily_total = get_daily_value(daily, "precipitation_sum", date_string)
+    if np.isfinite(daily_total):
+        return float(daily_total)
+
+    return np.nan
 
 
 def get_daily_mean_temperature(hourly, date_string):
-    times = hourly.get("time", [])
-    values = hourly.get("temperature_2m", [])
-    selected = [
-        float(value)
-        for timestamp, value in zip(times, values)
-        if timestamp.startswith(date_string)
-        and value is not None
-        and np.isfinite(float(value))
-    ]
-    if not selected:
-        raise ValueError(
-            f"Für {date_string} wurden keine stündlichen Temperaturwerte geliefert."
-        )
-    return float(np.mean(selected))
+    if not isinstance(hourly, dict):
+        return np.nan
 
+    times = hourly.get("time") or []
+    values = hourly.get("temperature_2m") or []
+    selected = []
+
+    for timestamp, value in zip(times, values):
+        if not isinstance(timestamp, str) or not timestamp.startswith(date_string):
+            continue
+        try:
+            numeric_value = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if np.isfinite(numeric_value):
+            selected.append(numeric_value)
+
+    return float(np.mean(selected)) if selected else np.nan
 
 def calculate_station_values(stations, forecasts, forecast_date, day_offset):
     date_string = forecast_date.isoformat()
     results = []
 
     for index, station in stations.iterrows():
-        data = forecasts[index]
-        daily = data["daily"]
-        hourly = data["hourly"]
+        data = forecasts[index] if isinstance(forecasts[index], dict) else {}
+        daily = data.get("daily", {})
+        hourly = data.get("hourly", {})
+        if not isinstance(daily, dict):
+            daily = {}
+        if not isinstance(hourly, dict):
+            hourly = {}
 
         temperature_mean = get_daily_mean_temperature(hourly, date_string)
         temperature_max = get_daily_value(daily, "temperature_2m_max", date_string)
@@ -336,7 +359,7 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
             else np.nan
         )
         precipitation = get_hourly_daily_sum(
-            hourly, "precipitation", date_string, station["mosmix_code"]
+            hourly, "precipitation", date_string, station["mosmix_code"], daily
         )
         max_gust = get_daily_value(daily, "wind_gusts_10m_max", date_string)
 
@@ -564,23 +587,67 @@ def load_germany():
 
 
 def create_geodata(archive, forecast_date, parameter):
-    data = archive[
-        (archive["forecast_date"].astype(str) == forecast_date)
-        & (archive["record_type"] == "station")
-        & (archive["parameter"] == parameter)
+    station_rows = archive[
+        (archive["record_type"] == "station")
     ].copy()
-    data["value"] = pd.to_numeric(data["value"], errors="coerce")
+    date_rows = station_rows[
+        station_rows["forecast_date"].astype(str) == str(forecast_date)
+    ].copy()
+
+    # Stations und Koordinaten bleiben auch dann erhalten, wenn für einen
+    # Parameter oder einen ganzen Prognosetag keine Werte geliefert wurden.
+    base_rows = date_rows if not date_rows.empty else station_rows
+    metadata_columns = [
+        column for column in [
+            "station_id", "mosmix_code", "mosmix_name", "name", "bundesland",
+            "latitude", "longitude", "stationshoehe"
+        ]
+        if column in base_rows.columns
+    ]
+    data = base_rows.drop_duplicates(subset="station_id", keep="first")[
+        metadata_columns
+    ].copy() if not base_rows.empty else pd.DataFrame(columns=metadata_columns)
+
+    parameter_rows = date_rows[date_rows["parameter"] == parameter].copy()
+    if not parameter_rows.empty:
+        parameter_rows["value"] = pd.to_numeric(
+            parameter_rows["value"], errors="coerce"
+        )
+        parameter_values = parameter_rows.drop_duplicates(
+            subset="station_id", keep="first"
+        ).set_index("station_id")["value"]
+        data["value"] = data["station_id"].map(parameter_values)
+    else:
+        data["value"] = np.nan
+
     if parameter == "FX1":
-        data["value"] = data["value"] * 3.6
-    data["latitude"] = pd.to_numeric(data["latitude"], errors="coerce")
-    data["longitude"] = pd.to_numeric(data["longitude"], errors="coerce")
-    data = data.dropna(subset=["value", "latitude", "longitude"])
-    if data.empty:
-        raise ValueError(f"Keine Stationswerte für {parameter} am {forecast_date}.")
+        data["value"] = pd.to_numeric(data["value"], errors="coerce") * 3.6
+
+    data["latitude"] = pd.to_numeric(data.get("latitude"), errors="coerce")
+    data["longitude"] = pd.to_numeric(data.get("longitude"), errors="coerce")
+    data = data.dropna(subset=["latitude", "longitude"])
     data = data.drop_duplicates(subset="station_id", keep="first")
+
+    if data.empty:
+        log(
+            f"Warnung: Keine Stationskoordinaten für {parameter} am "
+            f"{forecast_date}; erstelle eine leere Karte."
+        )
+        data = pd.DataFrame(columns=metadata_columns + ["value"])
+        data["latitude"] = pd.Series(dtype=float)
+        data["longitude"] = pd.Series(dtype=float)
+        data["station_id"] = pd.Series(dtype=str)
+        data["bundesland"] = pd.Series(dtype=str)
+
+    valid_count = int(pd.to_numeric(data["value"], errors="coerce").notna().sum())
+    if valid_count == 0:
+        log(
+            f"Hinweis: Keine gültigen Stationswerte für {parameter} am "
+            f"{forecast_date}; Karte wird ohne Werte erstellt."
+        )
+
     geometry = gpd.points_from_xy(data["longitude"], data["latitude"])
     return gpd.GeoDataFrame(data, geometry=geometry, crs="EPSG:4326")
-
 
 def interpolate(germany, gdf, parameter, resolution_x=400,
                 resolution_y=500, neighbors=8, power=2.0):
@@ -826,6 +893,30 @@ def plot_map(germany, gdf, parameter, forecast_date, run_date,
     log(f"Fertig: {output_file}")
 
 
+def add_cumulative_values(previous, current):
+    current = current.copy()
+    current["value"] = pd.to_numeric(current["value"], errors="coerce")
+
+    if previous is None:
+        return current
+
+    result = previous.copy()
+    previous_values = pd.Series(
+        pd.to_numeric(previous["value"], errors="coerce").to_numpy(),
+        index=previous["station_id"].astype(str)
+    )
+    current_values = pd.Series(
+        pd.to_numeric(current["value"], errors="coerce").to_numpy(),
+        index=current["station_id"].astype(str)
+    )
+
+    # Fehlende Tageswerte werden ignoriert. Wenn für eine Station an allen
+    # Tagen Werte fehlen, bleibt die kumulierte Summe NaN.
+    cumulative_values = previous_values.add(current_values, fill_value=0.0)
+    result["value"] = result["station_id"].astype(str).map(cumulative_values)
+    return result
+
+
 def main():
     run_timestamp = datetime.now(timezone.utc).isoformat()
     print("Lade Stationsdaten ...")
@@ -836,9 +927,18 @@ def main():
     run_date = run_datetime.date()
     forecasts = load_forecasts(stations, run_string)
 
-    forecast_dates = forecasts[0]["daily"].get("time", [])
+    forecast_dates = next(
+        (
+            forecast.get("daily", {}).get("time", [])
+            for forecast in forecasts
+            if isinstance(forecast, dict)
+            and isinstance(forecast.get("daily"), dict)
+            and forecast["daily"].get("time")
+        ),
+        []
+    )
     if not forecast_dates:
-        raise RuntimeError("Der Modelllauf enthält keine Prognosetage.")
+        raise RuntimeError("Der Modelllauf enthält für keine Station Prognosetage.")
 
     all_results = []
     for day_offset, date_string in enumerate(forecast_dates):
@@ -887,16 +987,9 @@ def main():
                      run_string, created_at, output_map)
 
         sunshine = daily_data[forecast_date]["SunD1"]
-        if cumulative_sunshine is None:
-            cumulative_sunshine = sunshine.copy()
-        else:
-            previous_values = cumulative_sunshine.set_index("station_id")["value"]
-            current_values = sunshine.set_index("station_id")["value"]
-            cumulative_sunshine = cumulative_sunshine.copy()
-            cumulative_sunshine["value"] = (
-                cumulative_sunshine["station_id"].map(previous_values)
-                + cumulative_sunshine["station_id"].map(current_values)
-            )
+        cumulative_sunshine = add_cumulative_values(
+            cumulative_sunshine, sunshine
+        )
         cumulative_sunshine_map = os.path.join(
             MAP_OUTPUT_DIR, f"sonne_bis_tag{day_number}.png"
         )
@@ -905,16 +998,9 @@ def main():
                  number_of_days=day_number)
 
         precipitation = daily_data[forecast_date]["RR1c"]
-        if cumulative_precipitation is None:
-            cumulative_precipitation = precipitation.copy()
-        else:
-            previous_values = cumulative_precipitation.set_index("station_id")["value"]
-            current_values = precipitation.set_index("station_id")["value"]
-            cumulative_precipitation = cumulative_precipitation.copy()
-            cumulative_precipitation["value"] = (
-                cumulative_precipitation["station_id"].map(previous_values)
-                + cumulative_precipitation["station_id"].map(current_values)
-            )
+        cumulative_precipitation = add_cumulative_values(
+            cumulative_precipitation, precipitation
+        )
         cumulative_map = os.path.join(
             MAP_OUTPUT_DIR, f"niederschlag_bis_tag{day_number}.png"
         )
