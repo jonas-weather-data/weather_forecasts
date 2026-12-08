@@ -17,7 +17,7 @@ from eccodes import (
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATION_FILE = os.path.join(BASE_DIR, "stationsdaten.csv")
-GRID_FILE = os.path.join(BASE_DIR, "icon_station_grid.csv")
+GRID_FILE = os.path.join(BASE_DIR, "icon_eu_station_grid.csv")
 OUTPUT_DIR = os.path.join(BASE_DIR, "icon_archive")
 MAP_OUTPUT_DIR = os.path.join(BASE_DIR, "icon_maps")
 SHAPEFILE = os.path.join(BASE_DIR, "gadm41_DEU_1.json")
