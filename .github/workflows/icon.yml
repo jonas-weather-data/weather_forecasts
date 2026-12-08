@@ -63,7 +63,7 @@ jobs:
           mkdir -p "$OUTPUT_DIR"
           find "$OUTPUT_DIR" -maxdepth 1 -type f -name '*.png' -delete
 
-          python icon/code/create_icon_germany.py
+          python icon/code/main_germany.py
 
       # ------------------------------------------------------
       # 5. ERZEUGTE DATEIEN PRÜFEN
