@@ -1,4 +1,3 @@
-
 name: ECMWF IFS Forecast Maps
 
 permissions:
@@ -28,7 +27,7 @@ jobs:
       - name: Repository auschecken
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       # ------------------------------------------------------
       # 2. PYTHON EINRICHTEN
@@ -64,7 +63,6 @@ jobs:
 
       - name: Erzeugte Dateien prüfen
         run: |
-
           ARCHIVE_DIR="ifs/code/ifs_archive"
           OUTPUT_DIR="ifs/code/ifs_maps"
 
@@ -79,7 +77,6 @@ jobs:
           fi
 
           archive_count=$(find "$ARCHIVE_DIR" -maxdepth 1 -type f -name '*.csv.gz' | wc -l)
-
           map_count=$(find "$OUTPUT_DIR" -maxdepth 1 -type f -name '*.png' | wc -l)
 
           if [ "$archive_count" -eq 0 ]; then
@@ -97,42 +94,3 @@ jobs:
 
           echo "Archivdateien:"
           ls -lh "$ARCHIVE_DIR"
-
-          echo "Prognosekarten:"
-          ls -lh "$OUTPUT_DIR"
-
-      # ------------------------------------------------------
-      # 6. GITHUB IDENTITÄT KONFIGURIEREN
-      # ------------------------------------------------------
-
-      - name: Git konfigurieren
-        run: |
-
-          git config user.name "github-actions[bot]"
-
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
-      # ------------------------------------------------------
-      # 7. ARCHIV UND KARTEN COMMITTEN UND PUSHEN
-      # ------------------------------------------------------
-
-      - name: Archiv und Karten committen und pushen
-        run: |
-
-          git add -A ifs/code/ifs_archive/
-          git add -A ifs/code/ifs_maps/
-
-          if git diff --cached --quiet; then
-
-            echo "Keine Änderungen an Archiv oder Prognosekarten."
-
-          else
-
-            git commit -m "ECMWF IFS-Prognose und Karten aktualisieren"
-
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-
-            echo "Archiv und aktuelle Prognosekarten erfolgreich übertragen."
-
-          fi
