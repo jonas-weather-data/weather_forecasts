@@ -54,7 +54,7 @@ def find_latest_available_run(station):
             "hourly": "temperature_2m,precipitation",
             "daily": (
                 "temperature_2m_max,temperature_2m_min,"
-                "wind_gusts_10m_max,sunshine_duration"
+                "wind_gusts_10m_max,precipitation_sum,sunshine_duration"
             )
         }
         try:
@@ -157,7 +157,7 @@ def fetch_station_batch(start_index, batch, run_string):
         "hourly": "temperature_2m,precipitation",
         "daily": (
             "temperature_2m_max,temperature_2m_min,"
-            "wind_gusts_10m_max,sunshine_duration"
+            "wind_gusts_10m_max,precipitation_sum,sunshine_duration"
         )
     }
 
@@ -202,7 +202,8 @@ def fetch_station_batch(start_index, batch, run_string):
                     )
                 missing_daily = {
                     "time", "temperature_2m_max", "temperature_2m_min",
-                    "wind_gusts_10m_max", "sunshine_duration"
+                    "wind_gusts_10m_max", "precipitation_sum",
+                    "sunshine_duration"
                 } - set(location_data["daily"])
                 if missing_daily:
                     raise ValueError(
@@ -265,39 +266,6 @@ def get_daily_value(daily, parameter, date_string):
     return float(values[index])
 
 
-def get_hourly_daily_sum(hourly, parameter, date_string, station_code):
-    times = hourly.get("time", [])
-    values = hourly.get(parameter, [])
-    next_date = (
-        datetime.strptime(date_string, "%Y-%m-%d").date()
-        + timedelta(days=1)
-    ).isoformat()
-    start_time = f"{date_string}T00:00"
-    end_time = f"{next_date}T00:00"
-
-    selected = [
-        value
-        for timestamp, value in zip(times, values)
-        if start_time < timestamp <= end_time
-    ]
-
-    if not selected:
-        raise ValueError(
-            f"{parameter} für Station {station_code} am {date_string}: "
-            "keine Stundenwerte erhalten."
-        )
-    if any(value is None or not np.isfinite(float(value)) for value in selected):
-        missing = sum(
-            value is None or not np.isfinite(float(value)) for value in selected
-        )
-        raise ValueError(
-            f"{parameter} für Station {station_code} am {date_string}: "
-            f"{missing} fehlende oder ungültige Stundenwerte."
-        )
-
-    return float(np.sum(np.asarray(selected, dtype=float)))
-
-
 def get_daily_mean_temperature(hourly, date_string):
     times = hourly.get("time", [])
     values = hourly.get("temperature_2m", [])
@@ -335,8 +303,8 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
             if np.isfinite(sunshine_duration_seconds)
             else np.nan
         )
-        precipitation = get_hourly_daily_sum(
-            hourly, "precipitation", date_string, station["mosmix_code"]
+        precipitation = get_daily_value(
+            daily, "precipitation_sum", date_string
         )
         max_gust = get_daily_value(daily, "wind_gusts_10m_max", date_string)
 
