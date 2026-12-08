@@ -56,7 +56,7 @@ jobs:
 
       - name: GFS-Prognose und Karten erstellen
         run: |
-          python gfs/code/create_gfs_germany.py
+          python gfs/code/main_germany.py
 
       # ------------------------------------------------------
       # 5. ERZEUGTE DATEIEN PRÜFEN
