@@ -18,15 +18,15 @@ from eccodes import (
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATION_FILE = os.path.join(BASE_DIR, "stationsdaten.csv")
 GRID_FILE = os.path.join(BASE_DIR, "icon_eu_station_grid.csv")
-OUTPUT_DIR = os.path.join(BASE_DIR, "icon_archive")
-MAP_OUTPUT_DIR = os.path.join(BASE_DIR, "icon_maps")
+OUTPUT_DIR = os.path.join(BASE_DIR, "icon_eu_archive")
+MAP_OUTPUT_DIR = os.path.join(BASE_DIR, "icon_eu_maps")
 SHAPEFILE = os.path.join(BASE_DIR, "gadm41_DEU_1.json")
 
-DWD_BASE_URL = "https://opendata.dwd.de/weather/nwp/v1/m/icon"
-MODEL_NAME = "DWD ICON Global"
-RUN_INTERVAL_HOURS = 6
-EXPECTED_GRID_POINTS = 2_949_120
-EXPECTED_GRID_NUMBER = 26
+DWD_BASE_URL = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu"
+MODEL_NAME = "DWD ICON-EU"
+RUN_INTERVAL_HOURS = 3
+EXPECTED_GRID_POINTS = 768608
+EXPECTED_GRID_NUMBER = 62
 EXPECTED_GRID_TYPE = "unstructured_grid"
 TIMEOUT = (30, 180)
 MAX_RETRIES = 3
@@ -113,7 +113,7 @@ def load_station_data():
         )
     if missing_grid:
         raise ValueError(
-            f"Fehlende Spalten in icon_station_grid.csv: {sorted(missing_grid)}"
+            f"Fehlende Spalten in icon_eu_station_grid.csv: {sorted(missing_grid)}"
         )
 
     stations["mosmix_code"] = stations["mosmix_code"].astype(str).str.strip()
@@ -121,7 +121,7 @@ def load_station_data():
     if stations["mosmix_code"].duplicated().any():
         raise ValueError("Doppelte mosmix_code in stationsdaten.csv.")
     if grid["mosmix_code"].duplicated().any():
-        raise ValueError("Doppelte mosmix_code in icon_station_grid.csv.")
+        raise ValueError("Doppelte mosmix_code in icon_eu_station_grid.csv.")
 
     stations["latitude"] = pd.to_numeric(stations["latitude"], errors="raise")
     stations["longitude"] = pd.to_numeric(stations["longitude"], errors="raise")
@@ -137,12 +137,12 @@ def load_station_data():
     ).all():
         raise ValueError("Ungültige Stationskoordinaten.")
     if grid["grid_index"].isna().any():
-        raise ValueError("Fehlende grid_index-Werte in icon_station_grid.csv.")
+        raise ValueError("Fehlende grid_index-Werte in icon_eu_station_grid.csv.")
     if not np.equal(
         grid["grid_index"].to_numpy(dtype=float),
         np.floor(grid["grid_index"].to_numpy(dtype=float))
     ).all():
-        raise ValueError("Nicht ganzzahlige grid_index-Werte in icon_station_grid.csv.")
+        raise ValueError("Nicht ganzzahlige grid_index-Werte in icon_eu_station_grid.csv.")
 
     metadata_columns = [
         column for column in (
@@ -169,15 +169,19 @@ def load_station_data():
 
     grid_indices = merged["grid_index"].to_numpy(dtype=np.int64)
     if np.any(grid_indices < 0) or np.any(grid_indices >= EXPECTED_GRID_POINTS):
-        raise ValueError("grid_index außerhalb des ICON-Global-Gitters.")
+        raise ValueError("grid_index außerhalb des ICON-EU-Gitters.")
 
     if "grid_type" in merged.columns:
-        grid_types = merged["grid_type"].dropna().astype(str).unique()
-        if len(grid_types) and any(
-            "ICON-GLOBAL-R03B07" not in value.upper() for value in grid_types
-        ):
+        grid_types = {
+            value.strip().upper()
+            for value in merged["grid_type"].dropna().astype(str)
+            if value.strip()
+        }
+        expected_grid_type = "ICON-EU-R03B08-N02-0062"
+        if grid_types and grid_types != {expected_grid_type}:
             raise ValueError(
-                f"Unerwarteter Gittertyp in icon_station_grid.csv: {grid_types.tolist()}"
+                f"Unerwarteter Gittertyp in icon_eu_station_grid.csv: "
+                f"{sorted(grid_types)}"
             )
 
     if "grid_number" in merged.columns:
@@ -188,7 +192,7 @@ def load_station_data():
             int(value) != EXPECTED_GRID_NUMBER for value in grid_numbers
         ):
             raise ValueError(
-                f"Unerwartete Gitterkennung in icon_station_grid.csv: {grid_numbers.tolist()}"
+                f"Unerwartete Gitterkennung in icon_eu_station_grid.csv: {grid_numbers.tolist()}"
             )
 
     grid_uuids = []
@@ -200,7 +204,7 @@ def load_station_data():
         })
         if len(grid_uuids) > 1:
             raise ValueError(
-                "icon_station_grid.csv enthält mehrere Gitter-UUIDs: "
+                "icon_eu_station_grid.csv enthält mehrere Gitter-UUIDs: "
                 + ", ".join(grid_uuids)
             )
 
@@ -220,7 +224,7 @@ def load_station_data():
             )
 
     log(
-        f"ICON-Gitter: R03B07, {EXPECTED_GRID_POINTS:,} Punkte; "
+        f"ICON-EU-Gitter: R03B08-N02, {EXPECTED_GRID_POINTS:,} Punkte; "
         f"UUID: {grid_info['uuid'] or 'nicht in CSV hinterlegt'}."
         .replace(",", ".")
     )
@@ -228,7 +232,7 @@ def load_station_data():
 
 
 def get_run_max_hours(run_datetime):
-    return 180 if run_datetime.hour in (0, 12) else 120
+    return 120 if run_datetime.hour in (0, 6, 12, 18) else 51
 
 
 def get_run_path(run_datetime):
@@ -264,9 +268,12 @@ def find_latest_available_run():
     for offset in range(0, 10 * 24 // RUN_INTERVAL_HOURS + 1):
         candidate = latest_cycle - timedelta(hours=offset * RUN_INTERVAL_HOURS)
         max_hours = get_run_max_hours(candidate)
+        maxmin_step = (max_hours // 6) * 6
         required_files = [
             get_grib_url("T_2M", 1, candidate),
             get_grib_url("T_2M", max_hours, candidate),
+            get_grib_url("TMAX_2M", maxmin_step, candidate),
+            get_grib_url("TMIN_2M", maxmin_step, candidate),
             get_grib_url("TOT_PREC", max_hours, candidate),
             get_grib_url("VMAX_10M", max_hours, candidate),
             get_grib_url("ASWDIR_S", max_hours, candidate)
@@ -323,15 +330,29 @@ def validate_field_metadata(parameter, step, start_step, end_step, step_type):
     if parameter == "T_2M":
         return step_type == "instant" and start_step == end_step
     if parameter == "TMAX_2M":
-        return step_type == "max" and start_step < end_step
+        return (
+            step_type == "max"
+            and step % 6 == 0
+            and start_step == step - 6
+            and end_step == step
+        )
     if parameter == "TMIN_2M":
-        return step_type == "min" and start_step < end_step
+        return (
+            step_type == "min"
+            and step % 6 == 0
+            and start_step == step - 6
+            and end_step == step
+        )
     if parameter == "TOT_PREC":
         return step_type == "accum" and start_step == 0
     if parameter == "VMAX_10M":
-        return step_type == "max" and start_step < end_step
+        return (
+            step_type == "max"
+            and start_step == step - 1
+            and end_step == step
+        )
     if parameter == "ASWDIR_S":
-        return step_type == "avg" and start_step < end_step
+        return step_type == "avg" and start_step == 0 and end_step == step
     return False
 
 
@@ -459,6 +480,7 @@ def load_forecast_fields(
 ):
     forecast_steps = get_forecast_steps(max_hours)
     maxmin_steps = list(range(6, max_hours + 1, 6))
+    radiation_steps = list(range(1, max_hours + 1))
     precipitation_steps = sorted({
         step
         for window in day_windows
@@ -472,7 +494,7 @@ def load_forecast_fields(
     requests_to_load.extend(("TMIN_2M", step) for step in maxmin_steps)
     requests_to_load.extend(("TOT_PREC", step) for step in precipitation_steps)
     requests_to_load.extend(("VMAX_10M", step) for step in range(1, max_hours + 1))
-    requests_to_load.extend(("ASWDIR_S", step) for step in forecast_steps)
+    requests_to_load.extend(("ASWDIR_S", step) for step in radiation_steps)
 
     requests_to_load = list(dict.fromkeys(requests_to_load))
     log(
@@ -513,7 +535,7 @@ def load_forecast_fields(
                     "GRIB-Dateien verarbeitet."
                 )
 
-    return fields, forecast_steps
+    return fields, forecast_steps, radiation_steps
 
 
 def solar_parameters(timestamp):
@@ -1107,7 +1129,7 @@ from shapely.ops import unary_union
 from shapely import vectorized
 
 SHAPEFILE = os.path.join(BASE_DIR, "gadm41_DEU_1.json")
-MAP_OUTPUT_DIR = os.path.join(BASE_DIR, "icon_maps")
+MAP_OUTPUT_DIR = os.path.join(BASE_DIR, "icon_eu_maps")
 
 MAP_PARAMETERS = {
     "TX": ("Tageshöchsttemperatur (°C)", ""),
@@ -1545,7 +1567,7 @@ def add_cumulative_values(previous, current):
 def main():
     run_timestamp = datetime.now(timezone.utc).isoformat()
 
-    log("Lade Stationsdaten und ICON-Global-Gitterzuordnung ...")
+    log("Lade Stationsdaten und ICON-EU-Gitterzuordnung ...")
     stations, grid_indices, grid_info = load_station_data()
     log(f"{len(stations)} Stationen geladen.")
 
@@ -1559,7 +1581,7 @@ def main():
             "Der verfügbare ICON-Lauf enthält keinen vollständigen UTC-Prognosetag."
         )
 
-    fields, forecast_steps = load_forecast_fields(
+    fields, forecast_steps, radiation_steps = load_forecast_fields(
         run_datetime,
         max_hours,
         grid_indices,
@@ -1572,7 +1594,7 @@ def main():
         run_datetime,
         stations,
         fields,
-        forecast_steps,
+        radiation_steps,
         day_windows
     )
 
@@ -1681,7 +1703,7 @@ def main():
         )
 
     log("\n" + "=" * 70)
-    log("DWD-ICON-GLOBAL-PROGNOSE UND KARTEN ERFOLGREICH ERSTELLT")
+    log("DWD-ICON-EU-PROGNOSE UND KARTEN ERFOLGREICH ERSTELLT")
     log(f"Modelllauf: {run_string} UTC")
     log(f"Archiv: {output_file}")
     log(f"Karten: {MAP_OUTPUT_DIR}")
