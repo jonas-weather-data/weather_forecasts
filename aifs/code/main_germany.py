@@ -48,29 +48,23 @@ def find_latest_available_run(station):
         raise RuntimeError("Ungültige Open-Meteo-Metadaten.")
 
     try:
-        initialization_timestamp = float(
-            metadata["last_run_initialisation_time"]
-        )
-        availability_timestamp = float(
-            metadata["last_run_availability_time"]
-        )
-
-        if not math.isfinite(initialization_timestamp) or not math.isfinite(availability_timestamp):
-            raise ValueError("Ungültige Zeitstempel.")
-
         latest_run = datetime.fromtimestamp(
-            initialization_timestamp, tz=timezone.utc
-        )
+            float(metadata["last_run_initialisation_time"]),
+            tz=timezone.utc
+        ).replace(minute=0, second=0, microsecond=0)
         availability_time = datetime.fromtimestamp(
-            availability_timestamp, tz=timezone.utc
+            float(metadata["last_run_availability_time"]),
+            tz=timezone.utc
         )
-
     except (KeyError, TypeError, ValueError, OverflowError) as error:
         raise RuntimeError(
             f"Ungültige Zeitangaben in den Open-Meteo-Metadaten: {error}"
         ) from error
 
-    latest_run = latest_run.replace(minute=0, second=0, microsecond=0)
+    if latest_run.minute != 0 or latest_run.hour % RUN_INTERVAL_HOURS != 0:
+        raise RuntimeError(
+            f"Ungültiger AIFS-Modelllauf in den Metadaten: {latest_run}."
+        )
 
     log(
         f"Open-Meteo meldet neuesten AIFS-Modelllauf: "
@@ -81,15 +75,19 @@ def find_latest_available_run(station):
         f"{availability_time.strftime('%Y-%m-%dT%H:%M:%S')} UTC verfügbar."
     )
 
+    # Open-Meteo empfiehlt wegen der verteilten API-Server, nach der
+    # gemeldeten Verfügbarkeit weitere zehn Minuten zu warten.
+    first_offset = 0
+    if datetime.now(timezone.utc) < availability_time + timedelta(minutes=10):
+        first_offset = 1
+        log("Wartezeit nach der gemeldeten Verfügbarkeit noch nicht erreicht; prüfe den vorherigen Lauf.")
+
     latitude = f"{float(station['latitude']):.5f}"
     longitude = f"{float(station['longitude']):.5f}"
 
-    for offset in range(0, 10 * 24 // RUN_INTERVAL_HOURS + 1):
-        candidate = latest_run - timedelta(
-            hours=offset * RUN_INTERVAL_HOURS
-        )
+    for offset in range(first_offset, 10 * 24 // RUN_INTERVAL_HOURS + 1):
+        candidate = latest_run - timedelta(hours=offset * RUN_INTERVAL_HOURS)
         run_string = candidate.strftime("%Y-%m-%dT%H:%M")
-
         params = {
             "latitude": latitude,
             "longitude": longitude,
@@ -100,10 +98,8 @@ def find_latest_available_run(station):
             "temperature_unit": "celsius",
             "wind_speed_unit": "ms",
             "precipitation_unit": "mm",
-            "hourly": "temperature_2m,precipitation",
-            "daily": (
-                "temperature_2m_max,temperature_2m_min,"
-                "wind_gusts_10m_max,sunshine_duration,precipitation_sum"
+            "hourly": (
+                "temperature_2m,precipitation,wind_gusts_10m,sunshine_duration"
             )
         }
 
@@ -115,27 +111,17 @@ def find_latest_available_run(station):
                     error_data = response.json()
                 except ValueError:
                     error_data = {}
-
                 reason = error_data.get("reason", response.text[:1000])
                 reason_lower = str(reason).lower()
-
                 run_unavailable = (
                     "run" in reason_lower
                     and any(term in reason_lower for term in (
-                        "not available",
-                        "unavailable",
-                        "no data",
-                        "not found"
+                        "not available", "unavailable", "not found", "no data"
                     ))
                 )
-
                 if run_unavailable:
-                    log(
-                        f"AIFS-Modelllauf {run_string} "
-                        f"noch nicht abrufbar: {reason}"
-                    )
+                    log(f"AIFS-Modelllauf {run_string} nicht abrufbar: {reason}")
                     continue
-
                 raise RuntimeError(
                     f"Open-Meteo HTTP 400 für {run_string}: {reason}"
                 )
@@ -143,48 +129,40 @@ def find_latest_available_run(station):
             response.raise_for_status()
             data = response.json()
 
-            if isinstance(data, dict) and data.get("error"):
+            if isinstance(data, list):
+                if not data or not isinstance(data[0], dict):
+                    raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
+                data = data[0]
+
+            if not isinstance(data, dict):
+                raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
+
+            if data.get("error"):
                 reason = data.get("reason", "Unbekannter API-Fehler")
                 reason_lower = str(reason).lower()
-
                 run_unavailable = (
                     "run" in reason_lower
                     and any(term in reason_lower for term in (
-                        "not available",
-                        "unavailable",
-                        "no data",
-                        "not found"
+                        "not available", "unavailable", "not found", "no data"
                     ))
                 )
-
                 if run_unavailable:
-                    log(
-                        f"AIFS-Modelllauf {run_string} "
-                        f"noch nicht abrufbar: {reason}"
-                    )
+                    log(f"AIFS-Modelllauf {run_string} nicht abrufbar: {reason}")
                     continue
-
                 raise RuntimeError(
                     f"Open-Meteo API-Fehler für {run_string}: {reason}"
                 )
 
-            if isinstance(data, list):
-                if not data or not isinstance(data[0], dict):
-                    raise RuntimeError(
-                        "Ungültige Prüfantwort der Open-Meteo API."
-                    )
-                data = data[0]
-
-            if not isinstance(data, dict):
+            hourly = data.get("hourly")
+            if not isinstance(hourly, dict) or not hourly.get("time"):
                 raise RuntimeError(
-                    "Ungültige Prüfantwort der Open-Meteo API."
+                    f"Open-Meteo lieferte für {run_string} keine Stundenwerte."
                 )
 
             log(
-                f"Verwende neuesten vollständig verfügbaren "
-                f"AIFS-Modelllauf: {run_string} UTC."
+                f"Verwende neuesten vollständig verfügbaren AIFS-Modelllauf: "
+                f"{run_string} UTC."
             )
-
             return candidate, run_string
 
         except requests.RequestException as error:
@@ -194,8 +172,7 @@ def find_latest_available_run(station):
             ) from error
 
     raise RuntimeError(
-        "Kein verfügbarer AIFS-Modelllauf innerhalb der letzten "
-        "10 Tage gefunden."
+        "Kein verfügbarer AIFS-Modelllauf innerhalb der letzten 10 Tage gefunden."
     )
 
 
@@ -254,10 +231,8 @@ def fetch_station_batch(start_index, batch, run_string):
         "temperature_unit": "celsius",
         "wind_speed_unit": "ms",
         "precipitation_unit": "mm",
-        "hourly": "temperature_2m,precipitation",
-        "daily": (
-            "temperature_2m_max,temperature_2m_min,"
-            "wind_gusts_10m_max,sunshine_duration,precipitation_sum"
+        "hourly": (
+            "temperature_2m,precipitation,wind_gusts_10m,sunshine_duration"
         )
     }
 
@@ -293,11 +268,6 @@ def fetch_station_batch(start_index, batch, run_string):
 
                 if not isinstance(location_data.get("hourly"), dict):
                     location_data["hourly"] = {}
-                if not isinstance(location_data.get("daily"), dict):
-                    location_data["daily"] = {}
-
-                # Einzelne fehlende Felder oder vollständig fehlende Tageswerte
-                # sind zulässig. Die Auswertung trägt dafür NaN ins Archiv ein.
 
             return start_index, data
 
@@ -337,7 +307,7 @@ def load_forecasts(stations, run_string):
                 start_index, batch_data = future.result()
             except Exception as error:
                 batch_data = [
-                    {"hourly": {}, "daily": {}}
+                    {"hourly": {}}
                     for _ in range(batch_sizes[start_index])
                 ]
                 log(
@@ -356,31 +326,9 @@ def load_forecasts(stations, run_string):
     return forecasts
 
 
-def get_daily_value(daily, parameter, date_string):
-    if not isinstance(daily, dict):
-        return np.nan
-
-    dates = daily.get("time") or []
-    try:
-        index = dates.index(date_string)
-    except (ValueError, AttributeError):
-        return np.nan
-
-    values = daily.get(parameter)
-    if not isinstance(values, (list, tuple, np.ndarray)) or index >= len(values):
-        return np.nan
-
-    try:
-        value = float(values[index])
-    except (TypeError, ValueError, OverflowError):
-        return np.nan
-
-    return value if np.isfinite(value) else np.nan
-
-
-def get_hourly_daily_sum(hourly, parameter, date_string, station_code, daily=None):
+def get_hourly_daily_values(hourly, parameter, date_string, preceding_hour=False):
     if not isinstance(hourly, dict):
-        hourly = {}
+        return np.asarray([], dtype=float)
 
     times = hourly.get("time") or []
     values = hourly.get(parameter) or []
@@ -391,52 +339,76 @@ def get_hourly_daily_sum(hourly, parameter, date_string, station_code, daily=Non
     start_time = f"{date_string}T00:00"
     end_time = f"{next_date}T00:00"
 
-    selected = [
-        value
-        for timestamp, value in zip(times, values)
-        if isinstance(timestamp, str) and start_time < timestamp <= end_time
-    ]
+    if preceding_hour:
+        selected = [
+            value
+            for timestamp, value in zip(times, values)
+            if isinstance(timestamp, str) and start_time < timestamp <= end_time
+        ]
+    else:
+        selected = [
+            value
+            for timestamp, value in zip(times, values)
+            if isinstance(timestamp, str) and start_time <= timestamp < end_time
+        ]
 
     try:
-        hourly_values = np.asarray(selected, dtype=float)
-        hourly_values_valid = (
-            len(hourly_values) == 24
-            and np.isfinite(hourly_values).all()
-        )
+        numeric_values = np.asarray(selected, dtype=float)
     except (TypeError, ValueError, OverflowError):
-        hourly_values = np.asarray([], dtype=float)
-        hourly_values_valid = False
+        return np.asarray([], dtype=float)
 
-    if hourly_values_valid:
-        return float(hourly_values.sum())
+    if len(numeric_values) != 24 or not np.isfinite(numeric_values).all():
+        return np.asarray([], dtype=float)
 
-    # Bei unvollständigen Stundenwerten den offiziellen Tageswert verwenden.
-    daily_total = get_daily_value(daily, "precipitation_sum", date_string)
-    if np.isfinite(daily_total):
-        return float(daily_total)
-
-    return np.nan
+    return numeric_values
 
 
-def get_daily_mean_temperature(hourly, date_string):
-    if not isinstance(hourly, dict):
-        return np.nan
+def get_hourly_daily_sum(hourly, parameter, date_string):
+    values = get_hourly_daily_values(
+        hourly, parameter, date_string, preceding_hour=True
+    )
+    return float(values.sum()) if len(values) == 24 else np.nan
 
-    times = hourly.get("time") or []
-    values = hourly.get("temperature_2m") or []
-    selected = []
 
-    for timestamp, value in zip(times, values):
-        if not isinstance(timestamp, str) or not timestamp.startswith(date_string):
+def get_hourly_daily_max(hourly, parameter, date_string):
+    values = get_hourly_daily_values(
+        hourly, parameter, date_string, preceding_hour=True
+    )
+    return float(values.max()) if len(values) == 24 else np.nan
+
+
+def get_complete_forecast_dates(forecasts):
+    hourly_times = None
+    for forecast in forecasts:
+        if not isinstance(forecast, dict):
             continue
-        try:
-            numeric_value = float(value)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if np.isfinite(numeric_value):
-            selected.append(numeric_value)
+        hourly = forecast.get("hourly")
+        if isinstance(hourly, dict) and hourly.get("time"):
+            hourly_times = hourly["time"]
+            break
 
-    return float(np.mean(selected)) if selected else np.nan
+    if not hourly_times:
+        return []
+
+    available_times = set(hourly_times)
+    dates = sorted({timestamp[:10] for timestamp in available_times})
+    complete_dates = []
+
+    for date_string in dates:
+        next_date = (
+            datetime.strptime(date_string, "%Y-%m-%d").date()
+            + timedelta(days=1)
+        ).isoformat()
+        expected_times = [
+            f"{date_string}T{hour:02d}:00" for hour in range(24)
+        ]
+        expected_times.append(f"{next_date}T00:00")
+
+        if all(timestamp in available_times for timestamp in expected_times):
+            complete_dates.append(date_string)
+
+    return complete_dates
+
 
 def calculate_station_values(stations, forecasts, forecast_date, day_offset):
     date_string = forecast_date.isoformat()
@@ -444,18 +416,19 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
 
     for index, station in stations.iterrows():
         data = forecasts[index] if isinstance(forecasts[index], dict) else {}
-        daily = data.get("daily", {})
         hourly = data.get("hourly", {})
-        if not isinstance(daily, dict):
-            daily = {}
         if not isinstance(hourly, dict):
             hourly = {}
 
-        temperature_mean = get_daily_mean_temperature(hourly, date_string)
-        temperature_max = get_daily_value(daily, "temperature_2m_max", date_string)
-        temperature_min = get_daily_value(daily, "temperature_2m_min", date_string)
-        sunshine_duration_seconds = get_daily_value(
-            daily, "sunshine_duration", date_string
+        temperatures = get_hourly_daily_values(
+            hourly, "temperature_2m", date_string
+        )
+        temperature_mean = float(temperatures.mean()) if len(temperatures) == 24 else np.nan
+        temperature_max = float(temperatures.max()) if len(temperatures) == 24 else np.nan
+        temperature_min = float(temperatures.min()) if len(temperatures) == 24 else np.nan
+
+        sunshine_duration_seconds = get_hourly_daily_sum(
+            hourly, "sunshine_duration", date_string
         )
         sunshine_duration = (
             sunshine_duration_seconds / 3600.0
@@ -463,9 +436,11 @@ def calculate_station_values(stations, forecasts, forecast_date, day_offset):
             else np.nan
         )
         precipitation = get_hourly_daily_sum(
-            hourly, "precipitation", date_string, station["mosmix_code"], daily
+            hourly, "precipitation", date_string
         )
-        max_gust = get_daily_value(daily, "wind_gusts_10m_max", date_string)
+        max_gust = get_hourly_daily_max(
+            hourly, "wind_gusts_10m", date_string
+        )
 
         values_by_parameter = {
             "TTT": temperature_mean,
@@ -1031,18 +1006,15 @@ def main():
     run_date = run_datetime.date()
     forecasts = load_forecasts(stations, run_string)
 
-    forecast_dates = next(
-        (
-            forecast.get("daily", {}).get("time", [])
-            for forecast in forecasts
-            if isinstance(forecast, dict)
-            and isinstance(forecast.get("daily"), dict)
-            and forecast["daily"].get("time")
-        ),
-        []
-    )
+    forecast_dates = get_complete_forecast_dates(forecasts)
     if not forecast_dates:
-        raise RuntimeError("Der Modelllauf enthält für keine Station Prognosetage.")
+        raise RuntimeError(
+            "Der Modelllauf enthält keine vollständigen UTC-Prognosetage."
+        )
+    print(
+        f"{len(forecast_dates)} vollständige UTC-Prognosetage gefunden "
+        f"(unvollständige Randtage werden ausgelassen)."
+    )
 
     all_results = []
     for day_offset, date_string in enumerate(forecast_dates):
