@@ -2,7 +2,6 @@ import os
 import time
 import math
 from datetime import datetime, timedelta, timezone
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import pandas as pd
@@ -11,15 +10,15 @@ import requests
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATION_FILE = os.path.join(BASE_DIR, "stationsdaten.csv")
+STATION_GRID_FILE = os.path.join(BASE_DIR, "ukmo_station_grid.csv")
 OUTPUT_DIR = os.path.join(BASE_DIR, "ukmo_archive")
 
 API_URL = "https://single-runs-api.open-meteo.com/v1/forecast"
-MODEL = "ukmo_seamless"
-RUN_INTERVAL_HOURS = 6
-TIMEOUT = 120
-MAX_RETRIES = 3
-MAX_WORKERS = 2
-BATCH_SIZE = 25
+MODEL = "ukmo_global_deterministic_10km"
+RUN_HOURS = (0, 12)
+TIMEOUT = (30, 300)
+MAX_RETRIES = 2
+MAX_LOCATIONS_PER_REQUEST = 1000
 
 PARAMETERS = {
     "TTT": ("Temperaturmittel", "°C"),
@@ -32,20 +31,32 @@ PARAMETERS = {
 }
 
 
-def find_latest_available_run(station):
+def find_latest_available_run(grid_point):
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    latest_cycle = now.replace(hour=(now.hour // RUN_INTERVAL_HOURS) * RUN_INTERVAL_HOURS)
-    latitude = f"{float(station['latitude']):.5f}"
-    longitude = f"{float(station['longitude']):.5f}"
+    candidates = []
 
-    for offset in range(0, 10 * 24 // RUN_INTERVAL_HOURS + 1):
-        candidate = latest_cycle - timedelta(hours=offset * RUN_INTERVAL_HOURS)
+    for day_offset in range(10):
+        run_date = now.date() - timedelta(days=day_offset)
+        for run_hour in RUN_HOURS:
+            candidate = datetime(
+                run_date.year,
+                run_date.month,
+                run_date.day,
+                run_hour,
+                tzinfo=timezone.utc
+            )
+            if candidate <= now:
+                candidates.append(candidate)
+
+    for candidate in sorted(candidates, reverse=True):
         run_string = candidate.strftime("%Y-%m-%dT%H:%M")
         params = {
-            "latitude": latitude,
-            "longitude": longitude,
+            "latitude": f"{float(grid_point['grid_latitude']):.8f}",
+            "longitude": f"{float(grid_point['grid_longitude']):.8f}",
             "models": MODEL,
             "run": run_string,
+            "cell_selection": "nearest",
+            "elevation": "nan",
             "timezone": "UTC",
             "forecast_days": 7,
             "temperature_unit": "celsius",
@@ -57,47 +68,88 @@ def find_latest_available_run(station):
                 "wind_gusts_10m_max,sunshine_duration,precipitation_sum"
             )
         }
-        try:
-            response = requests.get(API_URL, params=params, timeout=TIMEOUT)
-            if response.status_code == 400:
-                try:
-                    error_data = response.json()
-                except ValueError:
-                    error_data = {}
-                reason = error_data.get("reason", response.text[:500])
-                if "run" in str(reason).lower() or "available" in str(reason).lower():
-                    log(f"Modelllauf {run_string} noch nicht verfügbar.")
-                    continue
-                raise RuntimeError(
-                    f"Open-Meteo HTTP 400 beim Prüfen von {run_string}: {reason}"
-                )
-            response.raise_for_status()
-            data = response.json()
-            if isinstance(data, dict) and data.get("error"):
-                reason = data.get("reason", "Unbekannter API-Fehler")
-                if "run" in str(reason).lower() or "available" in str(reason).lower():
-                    log(f"Modelllauf {run_string} noch nicht verfügbar: {reason}")
-                    continue
-                raise RuntimeError(f"Open-Meteo API-Fehler: {reason}")
-            if isinstance(data, list):
-                if not data or not isinstance(data[0], dict):
-                    raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
-                data = data[0]
-            if not isinstance(data, dict):
-                raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
-            log(f"Verwende den für die Prüfstation verfügbaren Modelllauf: {run_string} UTC.")
-            return candidate, run_string
-        except requests.RequestException as error:
-            if getattr(error.response, "status_code", None) == 400:
-                continue
-            raise RuntimeError(f"Fehler bei der Prüfung des Modelllaufs {run_string}: {error}") from error
 
-    raise RuntimeError("Kein verfügbarer UKMO-Modelllauf innerhalb der letzten 10 Tage gefunden.")
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                response = requests.get(API_URL, params=params, timeout=TIMEOUT)
+
+                if response.status_code == 400:
+                    try:
+                        error_data = response.json()
+                    except ValueError:
+                        error_data = {}
+                    reason = str(error_data.get("reason", response.text[:500]))
+                    reason_lower = reason.lower()
+
+                    if "no data is available for this location" in reason_lower:
+                        log(
+                            f"UKMO-Modelllauf {run_string} am Prüfpunkt nicht verfügbar."
+                        )
+                        break
+
+                    if "run" in reason_lower or "initialisation" in reason_lower:
+                        log(f"UKMO-Modelllauf {run_string} noch nicht verfügbar.")
+                        break
+
+                    raise RuntimeError(
+                        f"Open-Meteo HTTP 400 beim Prüfen von {run_string}: {reason}"
+                    )
+
+                response.raise_for_status()
+                data = response.json()
+                if isinstance(data, dict) and data.get("error"):
+                    raise RuntimeError(
+                        data.get("reason", "Unbekannter Open-Meteo-API-Fehler")
+                    )
+                if isinstance(data, list):
+                    if not data or not isinstance(data[0], dict):
+                        raise RuntimeError("Ungültige Prüfantwort der Open-Meteo-API.")
+                    data = data[0]
+
+                hourly = data.get("hourly", {}) if isinstance(data, dict) else {}
+                daily = data.get("daily", {}) if isinstance(data, dict) else {}
+                if not hourly.get("time") or not daily.get("time"):
+                    raise RuntimeError(
+                        f"UKMO-Modelllauf {run_string} enthält am Prüfpunkt "
+                        "keine vollständigen Stunden- und Tageswerte."
+                    )
+
+                log(
+                    f"Verwende letzten verfügbaren vollständigen UKMO-Modelllauf: "
+                    f"{run_string} UTC."
+                )
+                return candidate, run_string
+
+            except requests.RequestException as error:
+                if attempt < MAX_RETRIES:
+                    wait_seconds = attempt * 5
+                    log(
+                        f"Verbindungsfehler beim Prüfen von {run_string} "
+                        f"(Versuch {attempt}/{MAX_RETRIES}): {error}. "
+                        f"Neuer Versuch in {wait_seconds} Sekunden."
+                    )
+                    time.sleep(wait_seconds)
+                    continue
+                log(f"UKMO-Modelllauf {run_string} konnte nicht geprüft werden: {error}")
+
+            except (ValueError, RuntimeError) as error:
+                raise RuntimeError(
+                    f"Fehler bei der Prüfung des UKMO-Modelllaufs {run_string}: {error}"
+                ) from error
+
+    raise RuntimeError(
+        "Kein verfügbarer vollständiger UKMO-Modelllauf (00/12 UTC) "
+        "innerhalb der letzten 10 Tage gefunden."
+    )
 
 
 def load_station_data():
     if not os.path.exists(STATION_FILE):
         raise FileNotFoundError(STATION_FILE)
+    if not os.path.exists(STATION_GRID_FILE):
+        raise FileNotFoundError(
+            f"{STATION_GRID_FILE} fehlt. Zuerst create_ukmo_station_grid.py ausführen."
+        )
 
     stations = pd.read_csv(
         STATION_FILE,
@@ -116,7 +168,7 @@ def load_station_data():
             f"Fehlende Spalten in stationsdaten.csv: {sorted(missing_columns)}"
         )
 
-    stations["mosmix_code"] = stations["mosmix_code"].str.strip()
+    stations["mosmix_code"] = stations["mosmix_code"].astype(str).str.strip()
     if stations["mosmix_code"].duplicated().any():
         raise ValueError("Doppelte mosmix_code in stationsdaten.csv.")
 
@@ -133,18 +185,75 @@ def load_station_data():
     ).all():
         raise ValueError("Ungültige Stationskoordinaten.")
 
+    grid = pd.read_csv(
+        STATION_GRID_FILE,
+        sep=";",
+        dtype={"mosmix_code": str},
+        encoding="utf-8-sig"
+    )
+    grid.columns = grid.columns.str.strip()
+    grid_required = {
+        "mosmix_code", "latitude", "longitude", "ukmo_grid_index",
+        "grid_latitude", "grid_longitude", "distance_km"
+    }
+    grid_missing = grid_required - set(grid.columns)
+    if grid_missing:
+        raise ValueError(
+            f"Fehlende Spalten in ukmo_station_grid.csv: {sorted(grid_missing)}"
+        )
+
+    grid["mosmix_code"] = grid["mosmix_code"].astype(str).str.strip()
+    if grid["mosmix_code"].duplicated().any():
+        raise ValueError("Doppelte mosmix_code in ukmo_station_grid.csv.")
+    if set(grid["mosmix_code"]) != set(stations["mosmix_code"]):
+        raise ValueError(
+            "ukmo_station_grid.csv passt nicht zu stationsdaten.csv. "
+            "Bitte create_ukmo_station_grid.py erneut ausführen."
+        )
+
+    grid = grid.set_index("mosmix_code")
+    station_index = stations.set_index("mosmix_code")
+    grid = grid.loc[station_index.index]
+
+    if not np.allclose(
+        station_index[["latitude", "longitude"]].to_numpy(dtype=float),
+        grid[["latitude", "longitude"]].to_numpy(dtype=float),
+        rtol=0,
+        atol=1e-7
+    ):
+        raise ValueError(
+            "Die Stationskoordinaten in ukmo_station_grid.csv sind veraltet. "
+            "Bitte create_ukmo_station_grid.py erneut ausführen."
+        )
+
+    stations["ukmo_grid_index"] = pd.to_numeric(
+        stations["mosmix_code"].map(grid["ukmo_grid_index"]), errors="raise"
+    ).astype(np.int64)
+    stations["grid_latitude"] = stations["mosmix_code"].map(grid["grid_latitude"])
+    stations["grid_longitude"] = stations["mosmix_code"].map(grid["grid_longitude"])
+    stations["distance_km"] = stations["mosmix_code"].map(grid["distance_km"])
+
     return stations.reset_index(drop=True)
 
 
-def fetch_station_batch(start_index, batch, run_string):
-    latitudes = ",".join(f"{float(row.latitude):.5f}" for row in batch.itertuples())
-    longitudes = ",".join(f"{float(row.longitude):.5f}" for row in batch.itertuples())
+def fetch_grid_points(grid_points, run_string):
+    if len(grid_points) > MAX_LOCATIONS_PER_REQUEST:
+        raise ValueError(
+            f"{len(grid_points)} Gitterpunkte überschreiten das Open-Meteo-Limit "
+            f"von {MAX_LOCATIONS_PER_REQUEST} Standorten pro Anfrage."
+        )
 
     params = {
-        "latitude": latitudes,
-        "longitude": longitudes,
+        "latitude": ",".join(
+            f"{value:.8f}" for value in grid_points["grid_latitude"]
+        ),
+        "longitude": ",".join(
+            f"{value:.8f}" for value in grid_points["grid_longitude"]
+        ),
         "models": MODEL,
         "run": run_string,
+        "cell_selection": "nearest",
+        "elevation": "nan",
         "timezone": "UTC",
         "forecast_days": 7,
         "temperature_unit": "celsius",
@@ -158,150 +267,132 @@ def fetch_station_batch(start_index, batch, run_string):
     }
 
     last_error = None
-    split_for_missing_data = False
-    split_for_timeout = False
-
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            response = requests.get(API_URL, params=params, timeout=TIMEOUT)
+            response = requests.post(API_URL, data=params, timeout=TIMEOUT)
 
             if response.status_code == 400:
                 try:
                     error_data = response.json()
                 except ValueError:
                     error_data = {}
-                if not isinstance(error_data, dict):
-                    error_data = {}
                 reason = error_data.get("reason", response.text[:1000])
+                raise RuntimeError(f"Open-Meteo HTTP 400: {reason}")
 
-                if "no data is available for this location" in str(reason).lower():
-                    if len(batch) == 1:
-                        station = batch.iloc[0]
-                        log(
-                            f"Warnung: UKMO liefert für Station {station['name']} "
-                            f"({station['mosmix_code']}) keine Daten."
-                        )
-                        return start_index, [{"hourly": {}, "daily": {}}]
+            if response.status_code == 429 or response.status_code >= 500:
+                response.raise_for_status()
 
-                    last_error = RuntimeError(reason)
-                    split_for_missing_data = True
-                    break
-
-            if not response.ok:
-                raise RuntimeError(
-                    f"HTTP {response.status_code}: {response.text[:1000]}"
-                )
-
+            response.raise_for_status()
             data = response.json()
 
             if isinstance(data, dict) and data.get("error"):
-                raise ValueError(data.get("reason", "Open-Meteo API-Fehler"))
-
+                raise RuntimeError(
+                    data.get("reason", "Unbekannter Open-Meteo-API-Fehler")
+                )
             if isinstance(data, dict):
                 data = [data]
-            if not isinstance(data, list) or len(data) != len(batch):
-                raise ValueError(
-                    f"Unerwartete API-Antwort: erwartet {len(batch)} Standorte, "
-                    f"erhalten {len(data) if isinstance(data, list) else type(data).__name__}."
+            if not isinstance(data, list) or len(data) != len(grid_points):
+                raise RuntimeError(
+                    f"Unerwartete API-Antwort: erwartet {len(grid_points)} "
+                    f"Gitterpunkte, erhalten "
+                    f"{len(data) if isinstance(data, list) else type(data).__name__}."
                 )
 
-            for location_index, location_data in enumerate(data):
+            for index, location_data in enumerate(data):
                 if not isinstance(location_data, dict):
-                    log(
-                        f"Warnung: Ungültige API-Antwort für Standort "
-                        f"{start_index + location_index}; Stationswerte werden ignoriert."
+                    raise RuntimeError(
+                        f"Ungültige API-Antwort für UKMO-Gitterpunkt "
+                        f"{int(grid_points.iloc[index]['ukmo_grid_index'])}."
                     )
-                    location_data = {}
-                    data[location_index] = location_data
+                hourly = location_data.get("hourly", {})
+                daily = location_data.get("daily", {})
+                grid_index = int(grid_points.iloc[index]["ukmo_grid_index"])
+                if not hourly.get("time"):
+                    raise RuntimeError(
+                        f"UKMO liefert keine Stundenwerte für Gitterpunkt {grid_index}."
+                    )
+                if not daily.get("time"):
+                    raise RuntimeError(
+                        f"UKMO liefert keine Tageswerte für Gitterpunkt {grid_index}."
+                    )
 
-                if not isinstance(location_data.get("hourly"), dict):
-                    location_data["hourly"] = {}
-                if not isinstance(location_data.get("daily"), dict):
-                    location_data["daily"] = {}
+                required_values = (
+                    (hourly, "temperature_2m"),
+                    (hourly, "precipitation"),
+                    (daily, "temperature_2m_max"),
+                    (daily, "temperature_2m_min"),
+                    (daily, "wind_gusts_10m_max"),
+                    (daily, "sunshine_duration"),
+                    (daily, "precipitation_sum")
+                )
+                for source, variable in required_values:
+                    values = source.get(variable)
+                    if not isinstance(values, list) or not any(
+                        value is not None for value in values
+                    ):
+                        raise RuntimeError(
+                            f"UKMO liefert für Gitterpunkt {grid_index} keine "
+                            f"brauchbaren Werte für {variable}."
+                        )
 
-                # Einzelne fehlende Felder oder vollständig fehlende Tageswerte
-                # sind zulässig. Die Auswertung trägt dafür NaN ins Archiv ein.
+            return data
 
-            return start_index, data
-
-        except (requests.RequestException, ValueError, RuntimeError) as error:
+        except requests.RequestException as error:
             last_error = error
-            if isinstance(error, requests.Timeout) and len(batch) > 5:
-                split_for_timeout = True
-                break
             if attempt < MAX_RETRIES:
-                time.sleep(attempt * 3)
-
-    # Bei einer fehlenden Koordinate wird der Block geteilt, damit nur die
-    # tatsächlich nicht verfügbare Station ohne Werte bleibt.
-    # Nach wiederholten Timeouts wird ebenfalls geteilt, aber nur bis auf
-    # Teilblöcke mit höchstens fünf Stationen.
-    if split_for_missing_data or split_for_timeout:
-        middle = len(batch) // 2
-        left_batch = batch.iloc[:middle]
-        right_batch = batch.iloc[middle:]
-        log(
-            f"UKMO-Abruf für Stationsblock ab Index {start_index} "
-            f"({len(batch)} Stationen) wird aufgeteilt: "
-            f"{len(left_batch)} + {len(right_batch)} Stationen."
-        )
-        _, left_data = fetch_station_batch(
-            start_index, left_batch, run_string
-        )
-        _, right_data = fetch_station_batch(
-            start_index + middle, right_batch, run_string
-        )
-        return start_index, left_data + right_data
+                wait_seconds = attempt * 5
+                log(
+                    f"UKMO-Gesamtabfrage fehlgeschlagen (Versuch "
+                    f"{attempt}/{MAX_RETRIES}): {error}. "
+                    f"Neuer Versuch in {wait_seconds} Sekunden."
+                )
+                time.sleep(wait_seconds)
+        except (ValueError, RuntimeError) as error:
+            raise RuntimeError(
+                f"UKMO-Antwort für {len(grid_points)} eindeutige Gitterpunkte "
+                f"ist unvollständig oder ungültig: {error}"
+            ) from error
 
     raise RuntimeError(
-        f"Abruf für Stationsblock ab Index {start_index} "
+        f"UKMO-Abruf für {len(grid_points)} eindeutige Gitterpunkte "
         f"nach {MAX_RETRIES} Versuchen fehlgeschlagen: {last_error}"
     )
 
 
 def load_forecasts(stations, run_string):
-    forecasts = [None] * len(stations)
-    batches = [
-        (start, stations.iloc[start:start + BATCH_SIZE])
-        for start in range(0, len(stations), BATCH_SIZE)
-    ]
-
-    print(
-        f"Lade UKMO ({MODEL}) für {len(stations)} Stationen in "
-        f"{len(batches)} API-Anfragen, Modelllauf {run_string} UTC."
+    grid_points = (
+        stations[
+            ["ukmo_grid_index", "grid_latitude", "grid_longitude"]
+        ]
+        .drop_duplicates(subset="ukmo_grid_index")
+        .reset_index(drop=True)
     )
 
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {
-            executor.submit(fetch_station_batch, start, batch, run_string): start
-            for start, batch in batches
-        }
-        batch_sizes = {start: len(batch) for start, batch in batches}
-        completed = 0
-        for future in as_completed(futures):
-            start_index = futures[future]
-            try:
-                start_index, batch_data = future.result()
-            except Exception as error:
-                batch_data = [
-                    {"hourly": {}, "daily": {}}
-                    for _ in range(batch_sizes[start_index])
-                ]
-                log(
-                    f"Warnung: API-Abruf für Stationsblock ab Index "
-                    f"{start_index} fehlgeschlagen; {len(batch_data)} Stationen "
-                    f"werden für diesen Lauf ohne Werte übernommen: {error}"
-                )
+    print(
+        f"Lade UKMO ({MODEL}) für {len(stations)} Stationen bzw. "
+        f"{len(grid_points)} eindeutige native Gitterpunkte in einer POST-Anfrage, "
+        f"Modelllauf {run_string} UTC.",
+        flush=True
+    )
 
-            for offset, location_data in enumerate(batch_data):
-                forecasts[start_index + offset] = location_data
-            completed += len(batch_data)
-            print(f"[{completed}/{len(stations)}] Stationen geladen.")
+    grid_forecasts = fetch_grid_points(grid_points, run_string)
+    forecast_by_grid_index = dict(
+        zip(grid_points["ukmo_grid_index"].astype(int), grid_forecasts)
+    )
 
-    if any(item is None for item in forecasts):
-        raise RuntimeError("Nicht für alle Stationen wurden Prognosedaten geladen.")
+    forecasts = [
+        forecast_by_grid_index[int(grid_index)]
+        for grid_index in stations["ukmo_grid_index"]
+    ]
+
+    if len(forecasts) != len(stations):
+        raise RuntimeError(
+            f"Unvollständige Stationszuordnung: {len(forecasts)} von "
+            f"{len(stations)} Stationen."
+        )
+
+    print(f"[{len(forecasts)}/{len(stations)}] Stationen mit UKMO-Daten zugeordnet.")
     return forecasts
-
 
 def get_daily_value(daily, parameter, date_string):
     if not isinstance(daily, dict):
@@ -974,7 +1065,8 @@ def main():
     stations = load_station_data()
     print(f"{len(stations)} Stationen geladen.")
 
-    run_datetime, run_string = find_latest_available_run(stations.iloc[0])
+    grid_point = stations.iloc[0]
+    run_datetime, run_string = find_latest_available_run(grid_point)
     run_date = run_datetime.date()
     forecasts = load_forecasts(stations, run_string)
 
