@@ -253,7 +253,7 @@ def fetch_grid_points(grid_points, run_string):
         "models": MODEL,
         "run": run_string,
         "cell_selection": "nearest",
-        "elevation": "nan",
+        "elevation": ",".join(["nan"] * len(grid_points)),
         "timezone": "UTC",
         "forecast_days": 7,
         "temperature_unit": "celsius",
