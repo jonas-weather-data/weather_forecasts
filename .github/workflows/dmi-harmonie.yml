@@ -11,7 +11,7 @@ on:
       - dmi-update
 
 concurrency:
-  group: dmi-germany
+  group: dmi-harmonie-germany
   cancel-in-progress: false
 
 jobs:
@@ -118,7 +118,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git add -f -A -- dmi-harmonie/code/dmi_archive/ dmi/code/dmi_maps/
+          git add -f -A -- dmi-harmonie/code/dmi_archive/ dmi-harmonie/code/dmi_maps/
 
           if git diff --cached --quiet; then
             echo "Keine Änderungen an Archiv oder Prognosekarten."
