@@ -56,7 +56,7 @@ jobs:
 
       - name: DMI HARMONIE DINI-Prognose und Karten erstellen
         run: |
-          python dmi/code/main_germany.py
+          python dmi-harmonie/code/main_germany.py
 
       # ------------------------------------------------------
       # 5. ERZEUGTE DATEIEN PRÜFEN
@@ -66,8 +66,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARCHIVE_DIR="dmi/code/dmi_archive"
-          OUTPUT_DIR="dmi/code/dmi_maps"
+          ARCHIVE_DIR="dmi-harmonie/code/dmi_archive"
+          OUTPUT_DIR="dmi-harmonie/code/dmi_maps"
 
           if [ ! -d "$ARCHIVE_DIR" ]; then
             echo "Archivordner fehlt."
@@ -118,7 +118,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git add -f -A -- dmi/code/dmi_archive/ dmi/code/dmi_maps/
+          git add -f -A -- dmi-harmonie/code/dmi_archive/ dmi/code/dmi_maps/
 
           if git diff --cached --quiet; then
             echo "Keine Änderungen an Archiv oder Prognosekarten."
