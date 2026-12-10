@@ -18,7 +18,7 @@ MODEL = "ukmo_seamless"
 RUN_INTERVAL_HOURS = 6
 TIMEOUT = 120
 MAX_RETRIES = 3
-MAX_WORKERS = 5
+MAX_WORKERS = 2
 BATCH_SIZE = 25
 
 PARAMETERS = {
@@ -85,7 +85,7 @@ def find_latest_available_run(station):
                 data = data[0]
             if not isinstance(data, dict):
                 raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
-            log(f"Verwende letzten vollständig verfügbaren Modelllauf: {run_string} UTC.")
+            log(f"Verwende den für die Prüfstation verfügbaren Modelllauf: {run_string} UTC.")
             return candidate, run_string
         except requests.RequestException as error:
             if getattr(error.response, "status_code", None) == 400:
@@ -158,13 +158,40 @@ def fetch_station_batch(start_index, batch, run_string):
     }
 
     last_error = None
+    split_for_missing_data = False
+    split_for_timeout = False
+
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             response = requests.get(API_URL, params=params, timeout=TIMEOUT)
+
+            if response.status_code == 400:
+                try:
+                    error_data = response.json()
+                except ValueError:
+                    error_data = {}
+                if not isinstance(error_data, dict):
+                    error_data = {}
+                reason = error_data.get("reason", response.text[:1000])
+
+                if "no data is available for this location" in str(reason).lower():
+                    if len(batch) == 1:
+                        station = batch.iloc[0]
+                        log(
+                            f"Warnung: UKMO liefert für Station {station['name']} "
+                            f"({station['mosmix_code']}) keine Daten."
+                        )
+                        return start_index, [{"hourly": {}, "daily": {}}]
+
+                    last_error = RuntimeError(reason)
+                    split_for_missing_data = True
+                    break
+
             if not response.ok:
                 raise RuntimeError(
                     f"HTTP {response.status_code}: {response.text[:1000]}"
                 )
+
             data = response.json()
 
             if isinstance(data, dict) and data.get("error"):
@@ -199,8 +226,32 @@ def fetch_station_batch(start_index, batch, run_string):
 
         except (requests.RequestException, ValueError, RuntimeError) as error:
             last_error = error
+            if isinstance(error, requests.Timeout) and len(batch) > 5:
+                split_for_timeout = True
+                break
             if attempt < MAX_RETRIES:
                 time.sleep(attempt * 3)
+
+    # Bei einer fehlenden Koordinate wird der Block geteilt, damit nur die
+    # tatsächlich nicht verfügbare Station ohne Werte bleibt.
+    # Nach wiederholten Timeouts wird ebenfalls geteilt, aber nur bis auf
+    # Teilblöcke mit höchstens fünf Stationen.
+    if split_for_missing_data or split_for_timeout:
+        middle = len(batch) // 2
+        left_batch = batch.iloc[:middle]
+        right_batch = batch.iloc[middle:]
+        log(
+            f"UKMO-Abruf für Stationsblock ab Index {start_index} "
+            f"({len(batch)} Stationen) wird aufgeteilt: "
+            f"{len(left_batch)} + {len(right_batch)} Stationen."
+        )
+        _, left_data = fetch_station_batch(
+            start_index, left_batch, run_string
+        )
+        _, right_data = fetch_station_batch(
+            start_index + middle, right_batch, run_string
+        )
+        return start_index, left_data + right_data
 
     raise RuntimeError(
         f"Abruf für Stationsblock ab Index {start_index} "
