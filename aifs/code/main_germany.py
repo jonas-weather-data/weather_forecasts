@@ -33,14 +33,63 @@ PARAMETERS = {
 
 
 def find_latest_available_run(station):
-    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    latest_cycle = now.replace(hour=(now.hour // RUN_INTERVAL_HOURS) * RUN_INTERVAL_HOURS)
+    metadata_url = f"https://api.open-meteo.com/data/{MODEL}/static/meta.json"
+
+    try:
+        response = requests.get(metadata_url, timeout=TIMEOUT)
+        response.raise_for_status()
+        metadata = response.json()
+    except (requests.RequestException, ValueError) as error:
+        raise RuntimeError(
+            f"Fehler beim Abrufen der AIFS-Metadaten: {error}"
+        ) from error
+
+    if not isinstance(metadata, dict):
+        raise RuntimeError("Ungültige Open-Meteo-Metadaten.")
+
+    try:
+        initialization_timestamp = float(
+            metadata["last_run_initialisation_time"]
+        )
+        availability_timestamp = float(
+            metadata["last_run_availability_time"]
+        )
+
+        if not math.isfinite(initialization_timestamp) or not math.isfinite(availability_timestamp):
+            raise ValueError("Ungültige Zeitstempel.")
+
+        latest_run = datetime.fromtimestamp(
+            initialization_timestamp, tz=timezone.utc
+        )
+        availability_time = datetime.fromtimestamp(
+            availability_timestamp, tz=timezone.utc
+        )
+
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise RuntimeError(
+            f"Ungültige Zeitangaben in den Open-Meteo-Metadaten: {error}"
+        ) from error
+
+    latest_run = latest_run.replace(minute=0, second=0, microsecond=0)
+
+    log(
+        f"Open-Meteo meldet neuesten AIFS-Modelllauf: "
+        f"{latest_run.strftime('%Y-%m-%dT%H:%M')} UTC."
+    )
+    log(
+        f"Dieser Lauf ist laut Metadaten seit "
+        f"{availability_time.strftime('%Y-%m-%dT%H:%M:%S')} UTC verfügbar."
+    )
+
     latitude = f"{float(station['latitude']):.5f}"
     longitude = f"{float(station['longitude']):.5f}"
 
     for offset in range(0, 10 * 24 // RUN_INTERVAL_HOURS + 1):
-        candidate = latest_cycle - timedelta(hours=offset * RUN_INTERVAL_HOURS)
+        candidate = latest_run - timedelta(
+            hours=offset * RUN_INTERVAL_HOURS
+        )
         run_string = candidate.strftime("%Y-%m-%dT%H:%M")
+
         params = {
             "latitude": latitude,
             "longitude": longitude,
@@ -57,42 +106,97 @@ def find_latest_available_run(station):
                 "wind_gusts_10m_max,sunshine_duration,precipitation_sum"
             )
         }
+
         try:
             response = requests.get(API_URL, params=params, timeout=TIMEOUT)
+
             if response.status_code == 400:
                 try:
                     error_data = response.json()
                 except ValueError:
                     error_data = {}
-                reason = error_data.get("reason", response.text[:500])
-                if "run" in str(reason).lower() or "available" in str(reason).lower():
-                    log(f"Modelllauf {run_string} noch nicht verfügbar.")
-                    continue
-                raise RuntimeError(
-                    f"Open-Meteo HTTP 400 beim Prüfen von {run_string}: {reason}"
+
+                reason = error_data.get("reason", response.text[:1000])
+                reason_lower = str(reason).lower()
+
+                run_unavailable = (
+                    "run" in reason_lower
+                    and any(term in reason_lower for term in (
+                        "not available",
+                        "unavailable",
+                        "no data",
+                        "not found"
+                    ))
                 )
+
+                if run_unavailable:
+                    log(
+                        f"AIFS-Modelllauf {run_string} "
+                        f"noch nicht abrufbar: {reason}"
+                    )
+                    continue
+
+                raise RuntimeError(
+                    f"Open-Meteo HTTP 400 für {run_string}: {reason}"
+                )
+
             response.raise_for_status()
             data = response.json()
+
             if isinstance(data, dict) and data.get("error"):
                 reason = data.get("reason", "Unbekannter API-Fehler")
-                if "run" in str(reason).lower() or "available" in str(reason).lower():
-                    log(f"Modelllauf {run_string} noch nicht verfügbar: {reason}")
+                reason_lower = str(reason).lower()
+
+                run_unavailable = (
+                    "run" in reason_lower
+                    and any(term in reason_lower for term in (
+                        "not available",
+                        "unavailable",
+                        "no data",
+                        "not found"
+                    ))
+                )
+
+                if run_unavailable:
+                    log(
+                        f"AIFS-Modelllauf {run_string} "
+                        f"noch nicht abrufbar: {reason}"
+                    )
                     continue
-                raise RuntimeError(f"Open-Meteo API-Fehler: {reason}")
+
+                raise RuntimeError(
+                    f"Open-Meteo API-Fehler für {run_string}: {reason}"
+                )
+
             if isinstance(data, list):
                 if not data or not isinstance(data[0], dict):
-                    raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
+                    raise RuntimeError(
+                        "Ungültige Prüfantwort der Open-Meteo API."
+                    )
                 data = data[0]
-            if not isinstance(data, dict):
-                raise RuntimeError("Ungültige Prüfantwort der Open-Meteo API.")
-            log(f"Verwende letzten vollständig verfügbaren Modelllauf: {run_string} UTC.")
-            return candidate, run_string
-        except requests.RequestException as error:
-            if getattr(error.response, "status_code", None) == 400:
-                continue
-            raise RuntimeError(f"Fehler bei der Prüfung des Modelllaufs {run_string}: {error}") from error
 
-    raise RuntimeError("Kein vollständig verfügbarer AIFS-Modelllauf innerhalb der letzten 10 Tage gefunden.")
+            if not isinstance(data, dict):
+                raise RuntimeError(
+                    "Ungültige Prüfantwort der Open-Meteo API."
+                )
+
+            log(
+                f"Verwende neuesten vollständig verfügbaren "
+                f"AIFS-Modelllauf: {run_string} UTC."
+            )
+
+            return candidate, run_string
+
+        except requests.RequestException as error:
+            raise RuntimeError(
+                f"Fehler bei der Prüfung des AIFS-Modelllaufs "
+                f"{run_string}: {error}"
+            ) from error
+
+    raise RuntimeError(
+        "Kein verfügbarer AIFS-Modelllauf innerhalb der letzten "
+        "10 Tage gefunden."
+    )
 
 
 def load_station_data():
