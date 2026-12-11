@@ -153,6 +153,80 @@ def to_numeric(values):
     return pd.to_numeric(values, errors="coerce")
 
 
+def normalize_station_ids(values):
+    """Normalisiert DWD-Stationsnummern unabhängig von führenden Nullen."""
+    result = pd.Series(values, dtype="string").str.strip()
+    result = result.str.replace(r"\.0+$", "", regex=True)
+    numeric = result.str.fullmatch(r"\d+", na=False)
+    result.loc[numeric] = result.loc[numeric].str.zfill(5)
+    return result
+
+
+def select_run_statistics(latest_run):
+    """Wählt je Parameter und Datensatztyp die tatsächliche Tagesstatistik.
+
+    Das Archiv kann bei Tagesaggregaten (insbesondere SunD1) statt 'value'
+    beispielsweise 'sum' oder 'total' führen. Ein hartes Filtern auf 'value'
+    würde dann sämtliche Stations- und Regionalwerte verwerfen.
+    """
+    if "statistic" not in latest_run.columns:
+        return latest_run
+
+    preferred = (
+        "value",
+        "sum",
+        "total",
+        "daily_sum",
+        "daily_total",
+        "accumulation",
+        "accumulated"
+    )
+    selected_groups = []
+
+    for (parameter, record_type), group in latest_run.groupby(
+        ["parameter", "record_type"],
+        dropna=False,
+        sort=False
+    ):
+        statistics = [
+            str(value).strip().casefold()
+            for value in group["statistic"].dropna().unique()
+            if str(value).strip()
+        ]
+        available = set(statistics)
+
+        if not available:
+            selected_groups.append(group)
+            log(
+                f"Statistik {parameter}/{record_type}: keine Statistikkennung; "
+                "Datensätze bleiben erhalten."
+            )
+            continue
+
+        selected = next((name for name in preferred if name in available), None)
+        if selected is None and len(available) == 1:
+            selected = next(iter(available))
+        if selected is None:
+            raise ValueError(
+                f"Mehrere nicht eindeutige Statistikkennungen für "
+                f"{parameter}/{record_type}: {sorted(available)}. "
+                "Die Daten werden nicht stillschweigend verworfen."
+            )
+
+        selected_group = group[
+            group["statistic"].astype("string").str.strip().str.casefold() == selected
+        ].copy()
+        selected_groups.append(selected_group)
+        log(
+            f"Statistik ausgewählt {parameter}/{record_type}: {selected} "
+            f"({len(selected_group)} Datensätze; vorhanden: {sorted(available)})."
+        )
+
+    if not selected_groups:
+        return latest_run.iloc[0:0].copy()
+    return pd.concat(selected_groups, ignore_index=True)
+
+
 def format_value(value, parameter_config):
     if pd.isna(value):
         return "–"
@@ -383,7 +457,7 @@ def load_climate_normals():
     climate["record_type"] = (
         climate["record_type"].astype("string").str.strip().str.lower()
     )
-    climate["station_id"] = climate["station_id"].astype("string").str.strip()
+    climate["station_id"] = normalize_station_ids(climate["station_id"])
     climate["bundesland"] = climate["bundesland"].astype("string").str.strip()
 
     station_normals = climate[
@@ -518,7 +592,7 @@ def find_latest_gfs_archive():
                     (chunk["run_timestamp"] == latest_timestamp_text)
                     & chunk["parameter"].astype("string").str.strip().isin(parameter_codes)
                     & chunk["record_type"].astype("string").str.strip().str.lower().isin(
-                        ["station", "bundesland", "germany"]
+                        ["station", "bundesland", "germany", "deutschland"]
                     )
                 ].copy()
                 if not latest_rows.empty:
@@ -552,9 +626,7 @@ def find_latest_gfs_archive():
     latest_run["parameter"] = (
         latest_run["parameter"].astype("string").str.strip()
     )
-    latest_run["station_id"] = (
-        latest_run["station_id"].astype("string").str.strip()
-    )
+    latest_run["station_id"] = normalize_station_ids(latest_run["station_id"])
     latest_run["unit"] = latest_run["unit"].astype("string").str.strip()
     latest_run["forecast_date"] = pd.to_datetime(
         latest_run["forecast_date"],
@@ -564,8 +636,20 @@ def find_latest_gfs_archive():
 
     if "statistic" in latest_run.columns:
         latest_run["statistic"] = (
-            latest_run["statistic"].astype("string").str.strip().str.lower()
+            latest_run["statistic"].astype("string").str.strip().str.casefold()
         )
+        log("Statistikkennungen im neuesten GFS-Lauf:")
+        statistic_counts = (
+            latest_run.groupby(["parameter", "record_type", "statistic"], dropna=False)
+            .size()
+            .reset_index(name="anzahl")
+        )
+        for _, statistic_row in statistic_counts.iterrows():
+            log(
+                f"  {statistic_row['parameter']}/{statistic_row['record_type']}/"
+                f"{statistic_row['statistic']}: {int(statistic_row['anzahl']):,}"
+            )
+        latest_run = select_run_statistics(latest_run)
 
     # SunD1 wird in der Quelldatei je nach Datenquelle in Sekunden,
     # Minuten oder Stunden geführt. Die Klimamittel stehen in Stunden.
@@ -579,10 +663,6 @@ def find_latest_gfs_archive():
         parameter_rows = latest_run[
             latest_run["parameter"] == parameter
         ].copy()
-        if "statistic" in parameter_rows.columns:
-            parameter_rows = parameter_rows[
-                parameter_rows["statistic"] == "value"
-            ]
 
         station_rows = parameter_rows[
             parameter_rows["record_type"] == "station"
@@ -719,6 +799,13 @@ def calculate_station_deviations(
         validate="many_to_one"
     )
     result["normal_value"] = to_numeric(result[normal_column])
+    matched_normals = int(result["normal_value"].notna().sum())
+    positive_normals = int((result["normal_value"] > 0).sum())
+    log(
+        f"{parameter} {date_string}: {len(result)} GFS-Stationswerte, "
+        f"{matched_normals} passende Klimamittel, "
+        f"{positive_normals} positive Klimamittel."
+    )
     result["deviation"] = [
         calculate_metric(forecast_value, normal_value, parameter_config)
         for forecast_value, normal_value in zip(
@@ -782,8 +869,6 @@ def calculate_regional_values(
         (latest_run["forecast_date"] == date_string)
         & (latest_run["parameter"] == parameter)
     ].copy()
-    if "statistic" in day_rows.columns:
-        day_rows = day_rows[day_rows["statistic"] == "value"]
 
     state_normal_map = {}
     for _, row in state_normals.iterrows():
