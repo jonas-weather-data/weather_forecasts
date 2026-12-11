@@ -1,7 +1,11 @@
-
 import math
+import time
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
+
+print("Initialisiere GFS-Abweichungskarten ...", flush=True)
+print("Lade Geo-, Plot- und Interpolationsbibliotheken ...", flush=True)
 
 import geopandas as gpd
 import matplotlib
@@ -14,6 +18,8 @@ from pyproj import Transformer
 from scipy.spatial import cKDTree
 from shapely import contains_xy
 from shapely.ops import unary_union
+
+print("Bibliotheken geladen.", flush=True)
 
 
 # ============================================================
@@ -36,6 +42,12 @@ CLIMATE_PERIOD = "1991–2020"
 
 DEVIATION_MIN = -15.0
 DEVIATION_MAX = 15.0
+
+# Wiederverwendbare Berechnungen für alle Karten eines Modelllaufs.
+INTERPOLATION_CACHE = OrderedDict()
+LABEL_POSITION_CACHE = OrderedDict()
+INTERPOLATION_CACHE_SIZE = 4
+LABEL_POSITION_CACHE_SIZE = 4
 
 
 # ============================================================
@@ -208,61 +220,97 @@ def find_latest_gfs_archive():
         GFS_ARCHIVE_DIR.glob("gfs_????-??.csv.gz"),
         key=lambda path: path.name
     )
-
     if not archive_files:
         raise FileNotFoundError(
-            f"Keine GFS-Monatsarchive in {GFS_ARCHIVE_DIR} gefunden."
+            f"Kein GFS-Monatsarchiv in {GFS_ARCHIVE_DIR} gefunden."
         )
-
-    # Die Monatsdatei mit dem neuesten YYYY-MM enthält den jüngsten Lauf.
     archive_file = archive_files[-1]
-    log(f"Lade GFS-Archiv: {archive_file}")
 
-    archive = pd.read_csv(
+    archive_size_mb = archive_file.stat().st_size / (1024 * 1024)
+    log(
+        f"Lese vorhandenes GFS-Monatsarchiv: {archive_file} "
+        f"({archive_size_mb:.1f} MB komprimiert). "
+        "Es wird ausschließlich der neueste Lauf und daraus TTT ausgewertet."
+    )
+
+    required_columns = {
+        "run_timestamp", "run_date", "issue_time", "forecast_date",
+        "record_type", "parameter", "value", "station_id", "name",
+        "bundesland", "region", "latitude", "longitude"
+    }
+
+    header = pd.read_csv(
         archive_file,
         compression="gzip",
         encoding="utf-8",
-        dtype={
-            "station_id": "string",
-            "bundesland_id": "string"
-        },
-        low_memory=False
+        nrows=0
     )
-    archive.columns = archive.columns.str.strip()
-
-    required_columns = {
-        "run_timestamp",
-        "run_date",
-        "issue_time",
-        "forecast_date",
-        "record_type",
-        "parameter",
-        "value",
-        "station_id",
-        "bundesland",
-        "region",
-        "latitude",
-        "longitude"
-    }
-    missing_columns = required_columns - set(archive.columns)
+    available_columns = set(header.columns.str.strip())
+    missing_columns = required_columns - available_columns
     if missing_columns:
         raise ValueError(
             f"Fehlende Spalten im GFS-Archiv: {sorted(missing_columns)}"
         )
 
-    archive["_run_timestamp"] = pd.to_datetime(
-        archive["run_timestamp"],
+    use_columns = sorted(required_columns | ({"statistic"} if "statistic" in available_columns else set()))
+    latest_timestamp_text = None
+    latest_run_parts = []
+    rows_read = 0
+
+    for chunk_number, chunk in enumerate(
+        pd.read_csv(
+            archive_file,
+            compression="gzip",
+            encoding="utf-8",
+            usecols=use_columns,
+            dtype={"station_id": "string", "run_timestamp": "string"},
+            chunksize=1_000_000,
+            low_memory=False
+        ),
+        start=1
+    ):
+        rows_read += len(chunk)
+        chunk.columns = chunk.columns.str.strip()
+        chunk["run_timestamp"] = chunk["run_timestamp"].str.strip()
+        chunk_maximum = chunk["run_timestamp"].max()
+
+        if pd.notna(chunk_maximum):
+            if latest_timestamp_text is None or chunk_maximum > latest_timestamp_text:
+                latest_timestamp_text = chunk_maximum
+                latest_run_parts = []
+
+            if chunk_maximum == latest_timestamp_text:
+                latest_rows = chunk[
+                    (chunk["run_timestamp"] == latest_timestamp_text)
+                    & (chunk["parameter"].astype("string").str.strip() == PARAMETER)
+                    & chunk["record_type"].astype("string").str.strip().str.lower().isin(
+                        ["station", "bundesland", "germany"]
+                    )
+                ].copy()
+                if not latest_rows.empty:
+                    latest_run_parts.append(latest_rows)
+
+        log(
+            f"GFS-Archiv: {rows_read:,} Datensätze geprüft "
+            f"(Block {chunk_number}); neuester Lauf: "
+            f"{latest_timestamp_text if latest_timestamp_text is not None else 'noch nicht erkannt'}"
+        )
+
+    if latest_timestamp_text is None:
+        raise ValueError("Im GFS-Archiv steht kein gültiger run_timestamp.")
+    latest_timestamp = pd.to_datetime(
+        latest_timestamp_text,
         utc=True,
         errors="coerce"
     )
-    latest_timestamp = archive["_run_timestamp"].max()
     if pd.isna(latest_timestamp):
-        raise ValueError("Im GFS-Archiv steht kein gültiger run_timestamp.")
+        raise ValueError("Der neueste run_timestamp im GFS-Archiv ist ungültig.")
+    if not latest_run_parts:
+        raise ValueError(
+            "Der neueste GFS-Lauf enthält keine Datensätze für TTT."
+        )
 
-    latest_run = archive[
-        archive["_run_timestamp"] == latest_timestamp
-    ].copy()
-
+    latest_run = pd.concat(latest_run_parts, ignore_index=True)
     latest_run["record_type"] = (
         latest_run["record_type"].astype("string").str.strip().str.lower()
     )
@@ -317,13 +365,11 @@ def find_latest_gfs_archive():
     forecast_dates = sorted(
         pd.to_datetime(station_rows["forecast_date"]).dt.date.unique()
     )
-
     if not forecast_dates:
         raise ValueError("Der neueste GFS-Lauf enthält keine Prognosetage.")
 
     run_date_values = latest_run["run_date"].dropna().astype(str).unique()
     issue_time_values = latest_run["issue_time"].dropna().astype(str).unique()
-
     run_date = run_date_values[0] if len(run_date_values) else "unbekannt"
     issue_time = issue_time_values[0] if len(issue_time_values) else "unbekannt"
 
@@ -331,6 +377,7 @@ def find_latest_gfs_archive():
     log(f"Modelllaufdatum: {run_date}; Ausgabezeit: {issue_time}")
     log(f"Prognosetage mit TTT-Werten: {len(forecast_dates)}")
     log(f"Stationswerte: {len(station_rows)}")
+    log(f"TTT-Datensätze des neuesten Laufs: {len(latest_run)}")
 
     return (
         latest_run,
@@ -521,57 +568,97 @@ def create_geodata(data):
     )
 
 
-def interpolate(germany, gdf, resolution_x=400, resolution_y=500,
-                neighbors=8, power=2.0):
-    valid = gdf[gdf["deviation"].notna()].copy()
-    if len(valid) < 3:
-        return None
-
-    transformer = Transformer.from_crs(
-        gdf.crs,
-        "EPSG:3035",
-        always_xy=True
-    )
-    station_x, station_y = transformer.transform(
-        valid.geometry.x.to_numpy(),
-        valid.geometry.y.to_numpy()
-    )
-    station_coordinates = np.column_stack((station_x, station_y))
-    station_values = valid["deviation"].to_numpy(dtype=float)
-
+def prepare_interpolation_grid(germany, resolution_x=400, resolution_y=500):
+    """Berechnet das geografische Raster und die Deutschland-Maske genau einmal."""
     xmin, ymin, xmax, ymax = germany.total_bounds
     x_values = np.linspace(xmin, xmax, resolution_x)
     y_values = np.linspace(ymin, ymax, resolution_y)
     grid_x, grid_y = np.meshgrid(x_values, y_values)
 
+    transformer = Transformer.from_crs(
+        germany.crs,
+        "EPSG:3035",
+        always_xy=True
+    )
     projected_x, projected_y = transformer.transform(grid_x, grid_y)
-    grid_coordinates = np.column_stack(
-        (projected_x.ravel(), projected_y.ravel())
-    )
-
-    tree = cKDTree(station_coordinates)
-    k = min(neighbors, len(valid))
-    distances, indices = tree.query(grid_coordinates, k=k)
-
-    if k == 1:
-        distances = distances[:, None]
-        indices = indices[:, None]
-
-    weights = 1.0 / np.maximum(distances, 0.001) ** power
-    exact = distances[:, 0] < 0.001
-
-    interpolated = (
-        np.sum(weights * station_values[indices], axis=1)
-        / np.sum(weights, axis=1)
-    )
-    interpolated[exact] = station_values[indices[exact, 0]]
-    interpolated = interpolated.reshape(grid_x.shape)
+    grid_coordinates = np.column_stack((projected_x.ravel(), projected_y.ravel()))
 
     geometry = unary_union(germany.geometry)
-    inside = contains_xy(geometry, grid_x, grid_y)
-    interpolated = np.ma.masked_where(~inside, interpolated)
+    inside = contains_xy(geometry, grid_x, grid_y).ravel()
 
-    return grid_x, grid_y, interpolated
+    return {
+        "grid_x": grid_x,
+        "grid_y": grid_y,
+        "grid_coordinates": grid_coordinates,
+        "inside": inside,
+        "transformer": transformer
+    }
+
+
+def interpolate(gdf, interpolation_grid, cache_key):
+    valid = gdf[gdf["deviation"].notna()].copy()
+    if len(valid) < 3:
+        return None
+
+    # Stabile Reihenfolge: derselbe Stationssatz erzeugt denselben Cache-Schlüssel.
+    valid["station_id"] = valid["station_id"].astype(str)
+    valid = valid.sort_values("station_id", kind="mergesort")
+    station_values = valid["deviation"].to_numpy(dtype=float)
+
+    cached = INTERPOLATION_CACHE.get(cache_key)
+    if cached is None:
+        transformer = interpolation_grid["transformer"]
+        station_x, station_y = transformer.transform(
+            valid.geometry.x.to_numpy(),
+            valid.geometry.y.to_numpy()
+        )
+        station_coordinates = np.column_stack((station_x, station_y))
+        tree = cKDTree(station_coordinates)
+        k = min(8, len(valid))
+        distances, indices = tree.query(
+            interpolation_grid["grid_coordinates"],
+            k=k,
+            workers=-1
+        )
+
+        if k == 1:
+            distances = distances[:, None]
+            indices = indices[:, None]
+
+        weights = 1.0 / np.maximum(distances, 0.001) ** 2.0
+        exact = distances[:, 0] < 0.001
+        weight_sums = weights.sum(axis=1)
+
+        cached = (
+            indices.astype(np.int32, copy=False),
+            weights.astype(np.float64, copy=False),
+            weight_sums.astype(np.float64, copy=False),
+            exact
+        )
+        INTERPOLATION_CACHE[cache_key] = cached
+        while len(INTERPOLATION_CACHE) > INTERPOLATION_CACHE_SIZE:
+            INTERPOLATION_CACHE.popitem(last=False)
+        log(f"Interpolations-Nachbarn einmalig berechnet ({len(valid)} Stationen).")
+    else:
+        INTERPOLATION_CACHE.move_to_end(cache_key)
+
+    indices, weights, weight_sums, exact = cached
+    interpolated = np.einsum(
+        "ij,ij->i",
+        weights,
+        station_values[indices],
+        optimize=True
+    ) / weight_sums
+    interpolated[exact] = station_values[indices[exact, 0]]
+    interpolated = interpolated.reshape(interpolation_grid["grid_x"].shape)
+    mask = ~interpolation_grid["inside"].reshape(interpolated.shape)
+    interpolated = np.ma.array(interpolated, mask=mask, copy=False)
+
+    return (
+        interpolation_grid["grid_x"],
+        interpolation_grid["grid_y"],
+        interpolated
+    )
 
 
 def calculate_label_positions(ax, gdf, min_distance=24, iterations=7):
@@ -613,6 +700,29 @@ def calculate_label_positions(ax, gdf, min_distance=24, iterations=7):
         index: inverse.transform(position)
         for index, position in zip(gdf.index, positions)
     }
+
+
+def get_cached_label_positions(ax, gdf):
+    ordered = gdf.assign(
+        _station_key=gdf["station_id"].astype(str)
+    ).sort_values("_station_key", kind="mergesort")
+    cache_key = tuple(ordered["_station_key"].tolist())
+    cached = LABEL_POSITION_CACHE.get(cache_key)
+    if cached is not None:
+        LABEL_POSITION_CACHE.move_to_end(cache_key)
+        return cached
+
+    positions_by_index = calculate_label_positions(ax, ordered)
+    positions_by_station = {
+        str(row["station_id"]): tuple(positions_by_index[index])
+        for index, row in ordered.iterrows()
+        if index in positions_by_index
+    }
+    LABEL_POSITION_CACHE[cache_key] = positions_by_station
+    while len(LABEL_POSITION_CACHE) > LABEL_POSITION_CACHE_SIZE:
+        LABEL_POSITION_CACHE.popitem(last=False)
+    log(f"Stationsbeschriftungen einmalig positioniert ({len(gdf)} Stationen).")
+    return positions_by_station
 
 
 # ============================================================
@@ -900,75 +1010,84 @@ def draw_legend(ax):
     )
 
 
-def plot_map(
-    germany,
-    gdf,
-    state_names,
-    regional_means,
-    germany_mean,
-    run_timestamp,
-    issue_time,
-    created_at,
-    forecast_date,
-    output_file,
-    cumulative_days=None
-):
-    map_gdf = gdf.to_crs(germany.crs).copy()
-    state_df, germany_stats = calculate_statistics(
-        map_gdf,
+class MapRenderer:
+    """Hält Karte, Deutschland-Geometrie und Stationslabels für alle PNGs offen."""
+
+    def __init__(
+        self,
+        germany,
         state_names,
-        regional_means,
-        germany_mean
-    )
+        station_meta,
+        interpolation_grid,
+        run_timestamp,
+        issue_time,
+        created_at
+    ):
+        self.germany = germany
+        self.state_names = state_names
+        self.interpolation_grid = interpolation_grid
+        self.run_timestamp = run_timestamp
+        self.issue_time = issue_time
+        self.created_at = created_at
 
-    fig = plt.figure(figsize=(15, 14), facecolor="white")
-    grid = fig.add_gridspec(
-        2,
-        2,
-        height_ratios=[12, 1.25],
-        width_ratios=[4.7, 2.25],
-        hspace=0.06,
-        wspace=0.005
-    )
+        self.fig = plt.figure(figsize=(15, 14), facecolor="white")
+        grid = self.fig.add_gridspec(
+            2,
+            2,
+            height_ratios=[12, 1.25],
+            width_ratios=[4.7, 2.25],
+            hspace=0.06,
+            wspace=0.005
+        )
+        self.map_ax = self.fig.add_subplot(grid[0, 0])
+        self.summary_ax = self.fig.add_subplot(grid[0, 1])
+        self.legend_ax = self.fig.add_subplot(grid[1, :])
 
-    map_ax = fig.add_subplot(grid[0, 0])
-    summary_ax = fig.add_subplot(grid[0, 1])
-    legend_ax = fig.add_subplot(grid[1, :])
+        log("Zeichne Deutschland-Geometrie einmalig ...")
+        germany.plot(
+            ax=self.map_ax,
+            color="#e2e2e2",
+            edgecolor="#555555",
+            linewidth=0.55,
+            zorder=1
+        )
+        germany.boundary.plot(
+            ax=self.map_ax,
+            color="#555555",
+            linewidth=0.55,
+            zorder=4
+        )
 
-    germany.plot(
-        ax=map_ax,
-        color="#e2e2e2",
-        edgecolor="#555555",
-        linewidth=0.55,
-        zorder=1
-    )
+        xmin, ymin, xmax, ymax = germany.total_bounds
+        padx = (xmax - xmin) * 0.025
+        pady = (ymax - ymin) * 0.025
+        self.map_ax.set_xlim(xmin - padx, xmax + padx)
+        self.map_ax.set_ylim(ymin - pady, ymax + pady)
+        self.map_ax.set_xlabel(
+            "Längengrad (°)", fontsize=11, color="#555555", labelpad=5
+        )
+        self.map_ax.set_ylabel(
+            "Breitengrad (°)", fontsize=11, color="#555555", labelpad=5
+        )
+        self.map_ax.tick_params(axis="both", labelsize=10, colors="#555555")
 
-    xmin, ymin, xmax, ymax = germany.total_bounds
-    padx = (xmax - xmin) * 0.025
-    pady = (ymax - ymin) * 0.025
-    map_ax.set_xlim(xmin - padx, xmax + padx)
-    map_ax.set_ylim(ymin - pady, ymax + pady)
-    map_ax.set_xlabel(
-        "Längengrad (°)",
-        fontsize=11,
-        color="#555555",
-        labelpad=5
-    )
-    map_ax.set_ylabel(
-        "Breitengrad (°)",
-        fontsize=11,
-        color="#555555",
-        labelpad=5
-    )
-    map_ax.tick_params(axis="both", labelsize=10, colors="#555555")
+        self.fig.subplots_adjust(
+            left=0.02, right=0.97, top=0.96, bottom=0.025
+        )
+        draw_legend(self.legend_ax)
 
-    interpolation = interpolate(germany, map_gdf)
-    if interpolation is not None:
-        grid_x, grid_y, values = interpolation
-        map_ax.pcolormesh(
-            grid_x,
-            grid_y,
-            values,
+        # Ein einziges QuadMesh wird für sämtliche Karten wiederverwendet.
+        blank = np.ma.masked_all(
+            (
+                interpolation_grid["grid_y"].shape[0],
+                interpolation_grid["grid_x"].shape[1]
+            ),
+            dtype=float
+        )
+        self.mesh = self.map_ax.pcolormesh(
+            interpolation_grid["grid_x"],
+            interpolation_grid["grid_y"],
+            blank,
             cmap=DEVIATION_CMAP,
             norm=DEVIATION_NORM,
             shading="auto",
@@ -976,94 +1095,154 @@ def plot_map(
             zorder=2
         )
 
-    germany.boundary.plot(
-        ax=map_ax,
-        color="#555555",
-        linewidth=0.55,
-        zorder=4
-    )
+        # Labelpositionen werden auf Basis des vollständigen Stationssatzes
+        # nur einmal berechnet und bleiben in allen Karten identisch.
+        label_data = station_meta.copy()
+        label_data["deviation"] = 0.0
+        label_gdf = create_geodata(label_data)
+        if label_gdf.crs != germany.crs:
+            label_gdf = label_gdf.to_crs(germany.crs)
+        label_positions = calculate_label_positions(self.map_ax, label_gdf)
 
-    valid = map_gdf[map_gdf["deviation"].notna()].copy()
-    label_positions = calculate_label_positions(map_ax, valid)
+        self.label_artists = {}
+        for index, row in label_gdf.iterrows():
+            position = label_positions.get(index)
+            if position is None:
+                position = (row.geometry.x, row.geometry.y)
+            artist = self.map_ax.text(
+                position[0],
+                position[1],
+                "",
+                fontsize=10,
+                fontfamily="DejaVu Sans",
+                fontweight="bold",
+                ha="center",
+                va="center",
+                color="#000000",
+                zorder=10,
+                visible=False
+            )
+            self.label_artists[str(row["station_id"])] = artist
 
-    for index, row in valid.iterrows():
-        if index in label_positions:
-            text_x, text_y = label_positions[index]
-        else:
-            text_x, text_y = row.geometry.x, row.geometry.y
-
-        rgba = DEVIATION_CMAP(DEVIATION_NORM(row["deviation"]))
-        luminance = (
-            0.2126 * rgba[0]
-            + 0.7152 * rgba[1]
-            + 0.0722 * rgba[2]
-        )
-        text_color = "#000000" if luminance > 0.52 else "#ffffff"
-
-        map_ax.text(
-            text_x,
-            text_y,
-            format_value(row["deviation"]),
-            fontsize=10,
-            fontfamily="DejaVu Sans",
+        self.title_artist = self.map_ax.set_title(
+            "",
+            fontsize=18,
             fontweight="bold",
-            ha="center",
-            va="center",
-            color=text_color,
-            zorder=10
+            pad=4
+        )
+        log(
+            f"Kartenfläche initialisiert; {len(self.label_artists)} "
+            "Stationslabels vorbereitet."
         )
 
-    date_label = pd.Timestamp(forecast_date).strftime("%d.%m.%Y")
-    if cumulative_days is None:
-        map_title = (
-            f"GFS: Abweichung der {PARAMETER_NAME}\n"
-            f"{date_label}"
-        )
-        period_label = "Tagesabweichung"
-    else:
-        map_title = (
-            f"GFS: Mittlere Abweichung der {PARAMETER_NAME}\n"
-            f"bis {date_label} (Durchschnitt über {cumulative_days} Tage)"
-        )
-        period_label = (
-            f"Laufender Durchschnitt der Tagesabweichungen über "
-            f"{cumulative_days} Prognosetage"
-        )
-
-    map_ax.set_title(
-        map_title,
-        fontsize=18,
-        fontweight="bold",
-        pad=4
-    )
-
-    draw_summary(
-        summary_ax,
-        state_df,
-        germany_stats,
-        run_timestamp,
-        issue_time,
-        created_at,
-        period_label
-    )
-    draw_legend(legend_ax)
-
-    fig.subplots_adjust(
-        left=0.02,
-        right=0.97,
-        top=0.96,
-        bottom=0.025
-    )
-    fig.savefig(
+    def save(
+        self,
+        gdf,
+        regional_means,
+        germany_mean,
+        forecast_date,
         output_file,
-        dpi=65,
-        facecolor="white",
-        edgecolor="none",
-        format="png"
-    )
-    plt.close(fig)
+        cumulative_days=None
+    ):
+        map_started = time.perf_counter()
+        log(f"Erstelle Karte: {output_file.name}")
 
-    log(f"Fertig: {output_file}")
+        map_gdf = (
+            gdf.copy()
+            if gdf.crs == self.germany.crs
+            else gdf.to_crs(self.germany.crs).copy()
+        )
+        state_df, germany_stats = calculate_statistics(
+            map_gdf,
+            self.state_names,
+            regional_means,
+            germany_mean
+        )
+
+        valid = map_gdf[map_gdf["deviation"].notna()].copy()
+        interpolation_key = tuple(
+            valid["station_id"].astype(str).sort_values(kind="mergesort").tolist()
+        )
+        interpolation = interpolate(
+            map_gdf,
+            self.interpolation_grid,
+            interpolation_key
+        )
+        if interpolation is None:
+            self.mesh.set_array(
+                np.ma.masked_all(
+                    self.interpolation_grid["grid_y"].size,
+                    dtype=float
+                )
+            )
+        else:
+            _, _, values = interpolation
+            self.mesh.set_array(np.ma.asarray(values).ravel())
+
+        # Vorhandene Textobjekte aktualisieren statt bei jeder Karte hunderte
+        # neue Matplotlib-Artists anzulegen.
+        current_values = {
+            str(row["station_id"]): float(row["deviation"])
+            for _, row in valid.iterrows()
+        }
+        for station_id, artist in self.label_artists.items():
+            value = current_values.get(station_id)
+            if value is None or not np.isfinite(value):
+                artist.set_visible(False)
+                continue
+
+            rgba = DEVIATION_CMAP(DEVIATION_NORM(value))
+            luminance = (
+                0.2126 * rgba[0]
+                + 0.7152 * rgba[1]
+                + 0.0722 * rgba[2]
+            )
+            artist.set_text(format_value(value))
+            artist.set_color("#000000" if luminance > 0.52 else "#ffffff")
+            artist.set_visible(True)
+
+        date_label = pd.Timestamp(forecast_date).strftime("%d.%m.%Y")
+        if cumulative_days is None:
+            map_title = (
+                f"GFS: Abweichung der {PARAMETER_NAME}\n"
+                f"{date_label}"
+            )
+            period_label = "Tagesabweichung"
+        else:
+            map_title = (
+                f"GFS: Mittlere Abweichung der {PARAMETER_NAME}\n"
+                f"bis {date_label} (Durchschnitt über {cumulative_days} Tage)"
+            )
+            period_label = (
+                f"Laufender Durchschnitt der Tagesabweichungen über "
+                f"{cumulative_days} Prognosetage"
+            )
+
+        self.title_artist.set_text(map_title)
+        self.summary_ax.clear()
+        draw_summary(
+            self.summary_ax,
+            state_df,
+            germany_stats,
+            self.run_timestamp,
+            self.issue_time,
+            self.created_at,
+            period_label
+        )
+        self.fig.savefig(
+            output_file,
+            dpi=65,
+            facecolor="white",
+            edgecolor="none",
+            format="png"
+        )
+        log(
+            f"Fertig: {output_file.name} "
+            f"({time.perf_counter() - map_started:.1f} s)"
+        )
+
+    def close(self):
+        plt.close(self.fig)
 
 
 # ============================================================
@@ -1072,6 +1251,7 @@ def plot_map(
 
 
 def main():
+    total_started = time.perf_counter()
     log("")
     log("=" * 70)
     log("GFS-ABWEICHUNGSKARTEN GEGEN KLIMAMITTEL")
@@ -1096,6 +1276,12 @@ def main():
 
     log("Lade Deutschland-Geometrie ...")
     germany = load_germany()
+    log("Bereite Interpolationsraster und Deutschland-Maske einmalig vor ...")
+    grid_started = time.perf_counter()
+    interpolation_grid = prepare_interpolation_grid(germany)
+    log(
+        f"Interpolationsraster bereit ({time.perf_counter() - grid_started:.1f} s)."
+    )
 
     state_names = sorted(
         state_normals["bundesland"].astype(str).str.strip().tolist()
@@ -1135,11 +1321,22 @@ def main():
 
     log(f"GFS-Archiv: {archive_file}")
     log(f"Kartenausgabe: {OUTPUT_DIR}")
+    renderer = MapRenderer(
+        germany,
+        state_names,
+        station_meta,
+        interpolation_grid,
+        run_timestamp,
+        issue_time,
+        created_at
+    )
 
     for day_number, forecast_date in enumerate(forecast_dates, start=1):
         date_string = forecast_date.isoformat()
         log("")
-        log(f"PROGNOSETAG {day_number}: {date_string}")
+        log(f"PROGNOSETAG {day_number}/{len(forecast_dates)}: {date_string}")
+        day_started = time.perf_counter()
+        log("Berechne Stations- und Regionalabweichungen ...")
 
         daily_data = calculate_station_deviations(
             station_rows,
@@ -1186,15 +1383,11 @@ def main():
             germany_count += 1
 
         daily_map = OUTPUT_DIR / f"ttt_abweichung_tag{day_number:02d}.png"
-        plot_map(
-            germany,
+        log(f"Tageskarte {day_number}/{len(forecast_dates)} wird erstellt ...")
+        renderer.save(
             daily_gdf,
-            state_names,
             daily_region_means,
             daily_germany_mean,
-            run_timestamp,
-            issue_time,
-            created_at,
             forecast_date,
             daily_map
         )
@@ -1226,20 +1419,22 @@ def main():
         cumulative_map = (
             OUTPUT_DIR / f"ttt_abweichung_bis_tag{day_number:02d}.png"
         )
-        plot_map(
-            germany,
+        log(f"Kumulierte Karte {day_number}/{len(forecast_dates)} wird erstellt ...")
+        renderer.save(
             cumulative_gdf,
-            state_names,
             cumulative_region_means,
             cumulative_germany_mean,
-            run_timestamp,
-            issue_time,
-            created_at,
             forecast_date,
             cumulative_map,
             cumulative_days=day_number
         )
         map_count += 1
+        log(
+            f"Prognosetag {day_number}/{len(forecast_dates)} abgeschlossen "
+            f"({time.perf_counter() - day_started:.1f} s)."
+        )
+
+    renderer.close()
 
     daily_count = len(list(OUTPUT_DIR.glob("ttt_abweichung_tag*.png")))
     cumulative_count_files = len(
@@ -1266,6 +1461,7 @@ def main():
     log(f"Kumulierte Karten: {cumulative_count_files}")
     log(f"Karten insgesamt: {map_count}")
     log(f"Ausgabe: {OUTPUT_DIR}")
+    log(f"Gesamtlaufzeit: {time.perf_counter() - total_started:.1f} s")
     log("=" * 70)
 
 
