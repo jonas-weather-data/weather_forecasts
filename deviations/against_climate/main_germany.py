@@ -1,4 +1,5 @@
 import math
+import re
 import time
 from collections import OrderedDict
 from datetime import datetime
@@ -13,7 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.colors import LinearSegmentedColormap, Normalize
+from matplotlib.colors import LinearSegmentedColormap, Normalize, TwoSlopeNorm
 from pyproj import Transformer
 from scipy.spatial import cKDTree
 from shapely import contains_xy
@@ -77,8 +78,6 @@ TEMPERATURE_DAILY_MIN = -15.0
 TEMPERATURE_DAILY_MAX = 15.0
 TEMPERATURE_CUMULATIVE_MIN = -12.0
 TEMPERATURE_CUMULATIVE_MAX = 12.0
-PERCENT_MIN = 40.0
-PERCENT_MAX = 160.0
 
 # Wiederverwendbare Berechnungen für alle Karten eines Modelllaufs.
 INTERPOLATION_CACHE = OrderedDict()
@@ -135,7 +134,6 @@ SUNSHINE_CMAP = LinearSegmentedColormap.from_list(
 )
 
 
-
 # ============================================================
 # HILFSFUNKTIONEN
 # ============================================================
@@ -161,7 +159,7 @@ def format_value(value, parameter_config):
 
     numeric_value = float(value)
     if parameter_config["kind"] != "temperature":
-        return f"{numeric_value:.0f} %"
+        return f"{numeric_value:,.0f} %".replace(",", ".")
 
     if numeric_value > 0:
         return f"+{numeric_value:.1f}".replace(".", ",")
@@ -174,8 +172,177 @@ def format_timestamp(timestamp):
     return timestamp.strftime("%d.%m.%Y %H:%M:%S UTC")
 
 
+def format_run_label(run_date, issue_time):
+    run_date_value = pd.to_datetime(run_date, errors="coerce")
+    if pd.isna(run_date_value):
+        raise ValueError(f"Ungültiges GFS-Laufdatum: {run_date!r}")
+
+    issue_text = str(issue_time).strip()
+    hour_match = re.search(r"(?:^|[T\s])(\d{1,2})(?::\d{2})?", issue_text)
+    if hour_match is None:
+        compact = re.sub(r"\D", "", issue_text)
+        if len(compact) == 2:
+            hour_text = compact
+        elif len(compact) == 10:
+            hour_text = compact[8:10]
+        else:
+            raise ValueError(f"Ungültige GFS-Zyklusangabe für die Laufanzeige: {issue_time!r}")
+    else:
+        hour_text = hour_match.group(1)
+
+    hour = int(hour_text)
+    if not 0 <= hour <= 23:
+        raise ValueError(f"Ungültige GFS-Laufstunde: {issue_time!r}")
+
+    return f"{run_date_value.strftime('%d.%m.%Y')} {hour:02d}z"
+
+
+def forecast_unit_factor(parameter, unit):
+    """Liefert den Faktor zur Umrechnung in die Einheiten der Klimadatei."""
+    if pd.isna(unit) or not str(unit).strip():
+        raise ValueError(
+            f"Für GFS-{parameter} fehlt die Einheit im GFS-Archiv. "
+            "Einheitenlose Prozentvergleiche werden nicht berechnet."
+        )
+
+    normalized = (
+        str(unit).strip().casefold()
+        .replace("²", "2")
+        .replace("−", "-")
+        .replace("³", "3")
+        .replace("^", "")
+        .replace("{", "")
+        .replace("}", "")
+        .replace("**", "")
+    )
+    compact = re.sub(r"[\s_·]+", "", normalized)
+
+    if parameter == "SunD1":
+        if compact in {"s", "sec", "secs", "second", "seconds", "sek", "sekunde", "sekunden"}:
+            return 1.0 / 3600.0
+        if compact in {"min", "mins", "minute", "minutes", "minuten"}:
+            return 1.0 / 60.0
+        if compact in {"h", "hr", "hrs", "hour", "hours", "std", "stunde", "stunden"}:
+            return 1.0
+        raise ValueError(
+            f"Nicht unterstützte Einheit {unit!r} für SunD1. "
+            "Erwartet werden Sekunden, Minuten oder Stunden; "
+            "das Klimamittel liegt in Stunden pro Tag vor."
+        )
+
+    if parameter == "RR1c":
+        if compact in {
+            "mm", "mm/day", "mm/d", "kg/m2", "kg/m^2", "kgm-2",
+            "kgm^-2", "kgm**-2", "kg/m²", "kg/m2/day"
+        }:
+            # 1 kg/m² Wasser entspricht numerisch 1 mm Niederschlag.
+            return 1.0
+        if compact in {"m", "meter", "metre", "meter/day", "m/day"}:
+            return 1000.0
+        raise ValueError(
+            f"Nicht unterstützte Einheit {unit!r} für RR1c. "
+            "Erwartet werden mm, kg/m² oder m; "
+            "das Klimamittel liegt in mm pro Tag vor."
+        )
+
+    raise ValueError(f"Keine Einheitenumrechnung für Parameter {parameter!r} definiert.")
+
+
+def normalize_forecast_units(latest_run):
+    """Bringt Prognosewerte auf Stunden bzw. mm passend zu mittelwerte.csv."""
+    if "unit" not in latest_run.columns:
+        raise ValueError(
+            "Im GFS-Archiv fehlt die Spalte 'unit'. "
+            "SunD1 und RR1c können damit nicht sicher mit den Klimamitteln verglichen werden."
+        )
+
+    latest_run = latest_run.copy()
+    for parameter in ("SunD1", "RR1c"):
+        parameter_mask = latest_run["parameter"] == parameter
+        parameter_rows = latest_run.loc[parameter_mask]
+        if parameter_rows.empty:
+            continue
+
+        conversions = {}
+        for unit in parameter_rows["unit"].drop_duplicates().tolist():
+            factor = forecast_unit_factor(parameter, unit)
+            conversions[str(unit)] = factor
+            unit_mask = parameter_mask & latest_run["unit"].astype("string").eq(str(unit)).fillna(False)
+            latest_run.loc[unit_mask, "value"] = (
+                to_numeric(latest_run.loc[unit_mask, "value"]) * factor
+            )
+
+        conversion_text = ", ".join(
+            f"{unit!r} × {factor:g}" for unit, factor in conversions.items()
+        )
+        target_unit = "h" if parameter == "SunD1" else "mm"
+        log(
+            f"Einheitenumrechnung {parameter}: {conversion_text}; "
+            f"Zieleinheit {target_unit}."
+        )
+
+    return latest_run
+
+
+def log_climate_data_quality(station_normals):
+    """Meldet auffällige Klimamittel, ohne Werte eigenmächtig zu verändern."""
+    for parameter, warning_limit, unit_name in (
+        ("SunD1", 12.0, "h/Tag"),
+        ("RR1c", 10.0, "mm/Tag")
+    ):
+        columns = [
+            column for column in station_normals.columns
+            if column.startswith(f"{parameter}_")
+        ]
+        if not columns:
+            log(f"Plausibilitätsprüfung {parameter}: keine Tagesmittelspalten gefunden.")
+            continue
+
+        numeric = station_normals[columns].apply(to_numeric)
+        invalid_negative = int((numeric < 0).sum().sum())
+        above_24 = int((numeric > 24).sum().sum()) if parameter == "SunD1" else 0
+        suspicious_mask = numeric > warning_limit
+        suspicious_count = int(suspicious_mask.sum().sum())
+
+        valid_count = int(numeric.notna().sum().sum())
+        log(
+            f"Plausibilitätsprüfung {parameter}: {valid_count:,} gültige Stationsmittel, "
+            f"{invalid_negative} negative Werte."
+        )
+        if above_24:
+            log(
+                f"FEHLERHINWEIS {parameter}: {above_24} Werte über 24 h/Tag. "
+                "Diese Werte sind physikalisch unmöglich und müssen in mittelwerte.csv geprüft werden."
+            )
+
+        if suspicious_count:
+            entries = []
+            row_indices, column_indices = np.where(suspicious_mask.to_numpy())
+            for row_index, column_index in zip(row_indices, column_indices):
+                row = station_normals.iloc[row_index]
+                column = columns[column_index]
+                entries.append((
+                    float(numeric.iloc[row_index, column_index]),
+                    str(row["station_id"]),
+                    str(row["name"]),
+                    str(row["bundesland"]),
+                    column
+                ))
+
+            entries.sort(reverse=True)
+            log(
+                f"Plausibilitätshinweis {parameter}: {suspicious_count} Stationsmittel "
+                f"über {warning_limit:g} {unit_name}; diese Werte werden nicht automatisch verworfen."
+            )
+            for value, station_id, name, state, column in entries[:8]:
+                log(
+                    f"  {station_id} {name} ({state}), {column}: "
+                    f"{value:g} {unit_name}"
+                )
+
+
 # ============================================================
-# KLIMANORMALEN LADEN
+# KLIMAMITTEL LADEN
 # ============================================================
 
 
@@ -186,7 +353,7 @@ def load_climate_normals():
             "mittelwerte.csv muss neben main_germany.py liegen."
         )
 
-    log(f"Lade Klimanormalen: {CLIMATE_FILE}")
+    log(f"Lade Klimamittel: {CLIMATE_FILE}")
 
     climate = pd.read_csv(
         CLIMATE_FILE,
@@ -245,7 +412,7 @@ def load_climate_normals():
             "station_id"
         ].astype(str).unique()
         raise ValueError(
-            "Doppelte station_id in den Klimanormalen: "
+            "Doppelte station_id in den Klimamitteln: "
             f"{list(duplicates[:10])}"
         )
 
@@ -260,9 +427,10 @@ def load_climate_normals():
     germany_normal = germany_normals.iloc[0]
 
     log(
-        f"Klimanormalen geladen: {len(station_normals)} Stationen, "
+        f"Klimamittel geladen: {len(station_normals)} Stationen, "
         f"{len(state_normals)} Bundesländer und Deutschland."
     )
+    log_climate_data_quality(station_normals)
 
     return climate, station_normals, state_normals, germany_normal
 
@@ -298,7 +466,7 @@ def find_latest_gfs_archive():
 
     required_columns = {
         "run_timestamp", "run_date", "issue_time", "forecast_date",
-        "record_type", "parameter", "value", "station_id", "name",
+        "record_type", "parameter", "value", "unit", "station_id", "name",
         "bundesland", "region", "latitude", "longitude"
     }
 
@@ -387,6 +555,7 @@ def find_latest_gfs_archive():
     latest_run["station_id"] = (
         latest_run["station_id"].astype("string").str.strip()
     )
+    latest_run["unit"] = latest_run["unit"].astype("string").str.strip()
     latest_run["forecast_date"] = pd.to_datetime(
         latest_run["forecast_date"],
         errors="coerce"
@@ -397,6 +566,11 @@ def find_latest_gfs_archive():
         latest_run["statistic"] = (
             latest_run["statistic"].astype("string").str.strip().str.lower()
         )
+
+    # SunD1 wird in der Quelldatei je nach Datenquelle in Sekunden,
+    # Minuten oder Stunden geführt. Die Klimamittel stehen in Stunden.
+    # RR1c in kg/m² ist numerisch identisch mit mm Niederschlag.
+    latest_run = normalize_forecast_units(latest_run)
 
     station_rows_by_parameter = {}
     forecast_dates_by_parameter = {}
@@ -454,9 +628,10 @@ def find_latest_gfs_archive():
     issue_time_values = latest_run["issue_time"].dropna().astype(str).unique()
     run_date = run_date_values[0] if len(run_date_values) else "unbekannt"
     issue_time = issue_time_values[0] if len(issue_time_values) else "unbekannt"
+    run_label = format_run_label(run_date, issue_time)
 
-    log(f"GFS-Lauf: {format_timestamp(latest_timestamp)}")
-    log(f"Modelllaufdatum: {run_date}; Ausgabezeit: {issue_time}")
+    log(f"GFS-Lauf: {run_label}")
+    log(f"Archivzeitpunkt: {format_timestamp(latest_timestamp)}")
     log(f"Datensätze des neuesten Laufs: {len(latest_run)}")
 
     return (
@@ -465,8 +640,7 @@ def find_latest_gfs_archive():
         forecast_dates_by_parameter,
         archive_file,
         latest_timestamp,
-        run_date,
-        issue_time
+        run_label
     )
 
 
@@ -486,6 +660,8 @@ def calculate_metric(forecast_value, normal_value, parameter_config):
     if parameter_config["kind"] == "temperature":
         return float(forecast_value) - float(normal_value)
 
+    # Prognosewerte sind vorher auf Stunden (SunD1) bzw. mm (RR1c)
+    # umgerechnet worden. Der Prozentwert wird nicht begrenzt.
     if float(normal_value) <= 0 or float(forecast_value) < 0:
         return np.nan
 
@@ -543,7 +719,7 @@ def calculate_station_deviations(
         log(
             f"Hinweis {date_string} ({parameter}): Für {missing_values} von "
             f"{len(result)} Stationen ist kein gültiger Kartenwert vorhanden "
-            "(fehlende Normale oder bei Prozentwerten Klimamittel <= 0)."
+            "(fehlende Klimamittel oder bei Prozentwerten Klimamittel <= 0)."
         )
     if valid_values == 0:
         log(
@@ -552,6 +728,17 @@ def calculate_station_deviations(
             "Bundeslandwerten interpoliert, sofern diese vorliegen."
         )
 
+    if parameter_config["kind"] != "temperature" and valid_values:
+        largest = result.loc[result["deviation"].idxmax()]
+        if float(largest["deviation"]) >= 1000.0:
+            log(
+                f"Hoher Prozentwert {parameter} {date_string}: "
+                f"{largest['name']} ({largest['station_id']}), "
+                f"Prognose {float(largest['value']):g}, "
+                f"Klimamittel {float(largest['normal_value']):g}, "
+                f"= {float(largest['deviation']):.0f} %."
+            )
+
     result["latitude"] = to_numeric(result["latitude"])
     result["longitude"] = to_numeric(result["longitude"])
     result = result.dropna(subset=["latitude", "longitude"])
@@ -559,45 +746,8 @@ def calculate_station_deviations(
     return result
 
 
-def calculate_regional_values(
-    latest_run,
-    state_normals,
-    germany_normal,
-    forecast_date,
-    parameter,
-    parameter_config,
-    daily_station_data
-):
-    date_string = forecast_date.isoformat()
-    normal_column = get_normal_column(parameter, forecast_date)
-
-    if normal_column not in state_normals.columns:
-        raise ValueError(
-            f"Klimaspalte {normal_column} fehlt in den Bundeslandzeilen."
-        )
-    if normal_column not in germany_normal.index:
-        raise ValueError(
-            f"Klimaspalte {normal_column} fehlt in der Deutschlandzeile."
-        )
-
-    day_rows = latest_run[
-        (latest_run["forecast_date"] == date_string)
-        & (latest_run["parameter"] == parameter)
-    ].copy()
-
-    state_map = {
-        row["_region_key"]: to_numeric(pd.Series([row[normal_column]])).iloc[0]
-        for _, row in state_normals.iterrows()
-    }
-    state_names = {
-        row["_region_key"]: str(row["bundesland"])
-        for _, row in state_normals.iterrows()
-    }
-    forecast_states = day_rows[day_rows["record_type"] == "bundesland"]
-    forecast_state_map = {
-        normalize_text(row["region"]): to_numeric(pd.Series([row["value"]])).iloc[0]
-        for _, row in forecast_states.iterrows()
-    }
+def calculate_regional_values(state_names, parameter_config, daily_station_data):
+    """Berechnet Regionalwerte nur aus Prognose und Klimamittel derselben Stationen."""
 
     def aggregate_station_values(station_data):
         valid = station_data.dropna(subset=["value", "normal_value"])
@@ -606,6 +756,9 @@ def calculate_regional_values(
                 return np.nan, np.nan
             return float(valid["value"].mean()), float(valid["normal_value"].mean())
 
+        # Bei Tageskarten ist ein Klimamittel von 0 keine gültige
+        # Prozent-Bezugsbasis. Für die spätere Mehrtagessumme bleibt ein
+        # Nullwert jedoch ein gültiger Beitrag zum Klimasummen-Nenner.
         valid = valid[
             (valid["value"] >= 0)
             & (valid["normal_value"] >= 0)
@@ -615,34 +768,18 @@ def calculate_regional_values(
         return float(valid["value"].sum()), float(valid["normal_value"].sum())
 
     result = {}
-    for region_key, state_name in state_names.items():
-        forecast_value = forecast_state_map.get(region_key, np.nan)
-        normal_value = state_map.get(region_key, np.nan)
-
-        if pd.isna(forecast_value) or pd.isna(normal_value):
-            state_stations = daily_station_data[
-                daily_station_data["bundesland"].astype("string").str.strip() == state_name
-            ]
-            forecast_value, normal_value = aggregate_station_values(state_stations)
-
+    for state_name in state_names:
+        state_stations = daily_station_data[
+            daily_station_data["bundesland"].astype("string").str.strip() == state_name
+        ]
+        forecast_value, normal_value = aggregate_station_values(state_stations)
         result[state_name] = {
             "forecast": forecast_value,
             "normal": normal_value,
             "metric": calculate_metric(forecast_value, normal_value, parameter_config)
         }
 
-    germany_rows = day_rows[day_rows["record_type"] == "germany"]
-    germany_forecast = (
-        to_numeric(pd.Series([germany_rows.iloc[0]["value"]])).iloc[0]
-        if not germany_rows.empty else np.nan
-    )
-    germany_climate = to_numeric(
-        pd.Series([germany_normal[normal_column]])
-    ).iloc[0]
-
-    if pd.isna(germany_forecast) or pd.isna(germany_climate):
-        germany_forecast, germany_climate = aggregate_station_values(daily_station_data)
-
+    germany_forecast, germany_climate = aggregate_station_values(daily_station_data)
     germany_result = {
         "forecast": germany_forecast,
         "normal": germany_climate,
@@ -902,8 +1039,7 @@ def draw_summary(
     ax,
     state_df,
     germany_stats,
-    run_timestamp,
-    issue_time,
+    run_label,
     created_at,
     period_label,
     parameter_config
@@ -920,14 +1056,14 @@ def draw_summary(
         color="#555555"
     )
     ax.text(
-        0, 0.963, "GFS-Lauf",
+        0, 0.963, "Lauf",
         transform=ax.transAxes,
         fontsize=10.5,
         va="top",
         color="#777777"
     )
     ax.text(
-        1, 0.963, format_timestamp(run_timestamp),
+        1, 0.963, run_label,
         transform=ax.transAxes,
         fontsize=9.5,
         ha="right",
@@ -935,29 +1071,14 @@ def draw_summary(
         color="#333333"
     )
     ax.text(
-        0, 0.925, "Ausgabezeit",
+        0, 0.925, "Erstellt am",
         transform=ax.transAxes,
         fontsize=10.5,
         va="top",
         color="#777777"
     )
     ax.text(
-        1, 0.925, issue_time,
-        transform=ax.transAxes,
-        fontsize=10.5,
-        ha="right",
-        va="top",
-        color="#333333"
-    )
-    ax.text(
-        0, 0.887, "Erstellt am",
-        transform=ax.transAxes,
-        fontsize=10.5,
-        va="top",
-        color="#777777"
-    )
-    ax.text(
-        1, 0.887, created_at.strftime("%d.%m.%Y %H:%M:%S Uhr"),
+        1, 0.925, created_at.strftime("%d.%m.%Y %H:%M:%S Uhr"),
         transform=ax.transAxes,
         fontsize=9.5,
         ha="right",
@@ -965,14 +1086,14 @@ def draw_summary(
         color="#333333"
     )
     ax.text(
-        0, 0.849, "Klimanormal",
+        0, 0.887, "Klimamittel",
         transform=ax.transAxes,
         fontsize=10.5,
         va="top",
         color="#777777"
     )
     ax.text(
-        1, 0.849, CLIMATE_PERIOD,
+        1, 0.887, CLIMATE_PERIOD,
         transform=ax.transAxes,
         fontsize=10.5,
         ha="right",
@@ -981,7 +1102,7 @@ def draw_summary(
     )
 
     ax.plot(
-        [0, 1], [0.810, 0.810],
+        [0, 1], [0.849, 0.849],
         transform=ax.transAxes,
         color="#bdbdbd",
         linewidth=0.8,
@@ -990,7 +1111,7 @@ def draw_summary(
 
     columns = [(0.68, "MAX"), (0.84, "Ø"), (0.98, "MIN")]
     ax.text(
-        0, 0.780, "Bundesland",
+        0, 0.819, "Bundesland",
         transform=ax.transAxes,
         fontsize=11,
         fontweight="bold",
@@ -1000,7 +1121,7 @@ def draw_summary(
 
     for x, label in columns:
         ax.text(
-            x, 0.780, label,
+            x, 0.819, label,
             transform=ax.transAxes,
             fontsize=10.5,
             fontweight="bold",
@@ -1010,14 +1131,14 @@ def draw_summary(
         )
 
     ax.plot(
-        [0, 1], [0.740, 0.740],
+        [0, 1], [0.779, 0.779],
         transform=ax.transAxes,
         color="#bdbdbd",
         linewidth=0.8,
         clip_on=False
     )
 
-    y = 0.713
+    y = 0.752
     for _, row in state_df.iterrows():
         ax.text(
             0, y, row["bundesland"],
@@ -1083,7 +1204,31 @@ def draw_summary(
     )
 
 
-def get_scale(parameter_config, cumulative):
+def percent_color_transform(values):
+    """Logarithmische Farbtransformation mit 100 % als neutralem Mittelpunkt."""
+    values = np.ma.asarray(values, dtype=float)
+    return np.sign(values - 100.0) * np.log1p(np.abs(values - 100.0) / 100.0)
+
+
+def get_percent_ticks(maximum):
+    if maximum <= 200:
+        return [
+            float(tick)
+            for tick in (0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200)
+            if tick <= maximum
+        ]
+
+    # Oberhalb 200 % liegen die Ticks in gleichmäßigen Abständen auf der
+    # logarithmisch transformierten Farbskala. So bleiben auch mehrere Tausend
+    # Prozent lesbar, ohne die Werte abzuschneiden oder Ticks am Rand zu stapeln.
+    transformed_maximum = math.log1p((maximum - 100.0) / 100.0)
+    upper_ticks = [
+        100.0 + 100.0 * math.expm1(transformed_maximum * fraction)
+        for fraction in (0.2, 0.4, 0.6, 0.8, 1.0)
+    ]
+    return [0.0, 20.0, 40.0, 60.0, 80.0, 100.0] + upper_ticks
+
+def get_scale(parameter_config, cumulative, percent_values=None):
     if parameter_config["kind"] == "temperature":
         if cumulative:
             minimum = TEMPERATURE_CUMULATIVE_MIN
@@ -1093,13 +1238,26 @@ def get_scale(parameter_config, cumulative):
             minimum = TEMPERATURE_DAILY_MIN
             maximum = TEMPERATURE_DAILY_MAX
             ticks = [-15, -10, -5, 0, 5, 10, 15]
+        norm = Normalize(vmin=minimum, vmax=maximum, clip=False)
     else:
-        minimum = PERCENT_MIN
-        maximum = PERCENT_MAX
-        ticks = [40, 60, 80, 100, 120, 140, 160]
+        values = np.asarray(
+            [] if percent_values is None else percent_values,
+            dtype=float
+        )
+        values = values[np.isfinite(values)]
+        maximum = max(200.0, float(values.max())) if values.size else 200.0
+        minimum = 0.0
+        ticks = get_percent_ticks(maximum)
+        norm = TwoSlopeNorm(
+            vmin=float(percent_color_transform(0.0)),
+            vcenter=0.0,
+            vmax=float(percent_color_transform(maximum))
+        )
 
-    return Normalize(vmin=minimum, vmax=maximum, clip=True), minimum, maximum, ticks
-
+    # Prozentwerte werden weder bei der Berechnung noch bei der Farbzuordnung
+    # begrenzt. Die logarithmische Farbtransformation hält 100 % in der Mitte
+    # und lässt auch sehr große Abweichungen unterscheidbar.
+    return norm, minimum, maximum, ticks
 
 def get_colormap(parameter_config):
     if parameter_config["kind"] == "temperature":
@@ -1109,13 +1267,17 @@ def get_colormap(parameter_config):
     return SUNSHINE_CMAP
 
 
-def draw_legend(ax, parameter_config, cumulative):
+def draw_legend(ax, parameter_config, cumulative, percent_values=None):
     ax.clear()
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     ax.axis("off")
 
-    norm, minimum, maximum, ticks = get_scale(parameter_config, cumulative)
+    norm, minimum, maximum, ticks = get_scale(
+        parameter_config,
+        cumulative,
+        percent_values
+    )
     cmap = get_colormap(parameter_config)
 
     if parameter_config["kind"] == "temperature":
@@ -1150,7 +1312,11 @@ def draw_legend(ax, parameter_config, cumulative):
     )
 
     for value in ticks:
-        x = 0.08 + ((value - minimum) / (maximum - minimum)) * 0.84
+        if parameter_config["kind"] == "temperature":
+            normalized_position = (value - minimum) / (maximum - minimum)
+        else:
+            normalized_position = float(norm(percent_color_transform(value)))
+        x = 0.08 + normalized_position * 0.84
         ax.plot(
             [x, x], [0.44, 0.48],
             transform=ax.transAxes,
@@ -1160,7 +1326,7 @@ def draw_legend(ax, parameter_config, cumulative):
         if parameter_config["kind"] == "temperature":
             label = f"{value:+d}" if value else "0"
         else:
-            label = f"{value} %"
+            label = f"{value:,.0f} %".replace(",", ".")
         ax.text(
             x, 0.34, label,
             transform=ax.transAxes,
@@ -1186,6 +1352,15 @@ def draw_legend(ax, parameter_config, cumulative):
         fontsize=9,
         color="#333333"
     )
+    if parameter_config["kind"] != "temperature":
+        ax.text(
+            0.5, 0.015, "Logarithmische Farbabstufung um 100 %",
+            transform=ax.transAxes,
+            ha="center",
+            va="bottom",
+            fontsize=8,
+            color="#777777"
+        )
 
 
 class MapRenderer:
@@ -1197,15 +1372,13 @@ class MapRenderer:
         state_names,
         station_meta,
         interpolation_grid,
-        run_timestamp,
-        issue_time,
+        run_label,
         created_at
     ):
         self.germany = germany
         self.state_names = state_names
         self.interpolation_grid = interpolation_grid
-        self.run_timestamp = run_timestamp
-        self.issue_time = issue_time
+        self.run_label = run_label
         self.created_at = created_at
 
         self.fig = plt.figure(figsize=(15, 14), facecolor="white")
@@ -1358,8 +1531,8 @@ class MapRenderer:
                 })
 
         # Auch bei null passenden Bundesländern bleibt die GeoDataFrame-Struktur
-        # vollständig. Ein leerer DataFrame darf nicht an GeoPandas ohne
-        # vorhandene geometry-Spalte übergeben werden.
+        # vollständig. Ein leerer DataFrame darf nicht ohne geometry-Spalte
+        # an GeoPandas übergeben werden.
         fallback = gpd.GeoDataFrame(
             rows,
             columns=columns,
@@ -1472,11 +1645,36 @@ class MapRenderer:
             )
 
         _, _, values = interpolation
-        self.mesh.set_array(np.ma.asarray(values).ravel())
         cmap = get_colormap(parameter_config)
-        norm, _, _, _ = get_scale(parameter_config, cumulative)
+
+        percent_values = None
+        if parameter_config["kind"] != "temperature":
+            scale_parts = [
+                interpolation_valid["deviation"].to_numpy(dtype=float),
+                np.asarray(
+                    [value for value in regional_means.values() if pd.notna(value)],
+                    dtype=float
+                ),
+                np.asarray(
+                    [germany_mean] if pd.notna(germany_mean) else [],
+                    dtype=float
+                )
+            ]
+            percent_values = np.concatenate(scale_parts)
+
+        norm, _, _, _ = get_scale(
+            parameter_config,
+            cumulative,
+            percent_values
+        )
+        if parameter_config["kind"] == "temperature":
+            color_values = values
+        else:
+            color_values = percent_color_transform(values)
+        self.mesh.set_array(np.ma.asarray(color_values).ravel())
         self.mesh.set_cmap(cmap)
         self.mesh.set_norm(norm)
+
         for station_id, artist in self.label_artists.items():
             value = current_values.get(station_id)
             if value is None or not np.isfinite(value):
@@ -1485,7 +1683,7 @@ class MapRenderer:
 
             artist.set_text(format_value(value, parameter_config))
             if parameter_config["kind"] == "sunshine":
-                rgba = cmap(norm(value))
+                rgba = cmap(norm(percent_color_transform(value)))
                 luminance = (
                     0.2126 * rgba[0]
                     + 0.7152 * rgba[1]
@@ -1536,13 +1734,17 @@ class MapRenderer:
             self.summary_ax,
             state_df,
             germany_stats,
-            self.run_timestamp,
-            self.issue_time,
+            self.run_label,
             self.created_at,
             period_label,
             parameter_config
         )
-        draw_legend(self.legend_ax, parameter_config, cumulative)
+        draw_legend(
+            self.legend_ax,
+            parameter_config,
+            cumulative,
+            percent_values
+        )
         self.fig.savefig(
             output_file,
             dpi=65,
@@ -1584,9 +1786,8 @@ def main():
         station_rows_by_parameter,
         forecast_dates_by_parameter,
         archive_file,
-        run_timestamp,
-        run_date,
-        issue_time
+        latest_timestamp,
+        run_label
     ) = find_latest_gfs_archive()
 
     log("Lade Deutschland-Geometrie ...")
@@ -1630,14 +1831,15 @@ def main():
     parameter_map_counts = {}
 
     log(f"GFS-Archiv: {archive_file}")
+    log(f"Modelllauf: {run_label}")
+    log(f"Archivzeitpunkt: {format_timestamp(latest_timestamp)}")
     log(f"Kartenausgabe: {OUTPUT_DIR}")
     renderer = MapRenderer(
         germany,
         state_names,
         station_meta,
         interpolation_grid,
-        run_timestamp,
-        issue_time,
+        run_label,
         created_at
     )
 
@@ -1700,15 +1902,14 @@ def main():
                 cumulative_normal = pd.Series(
                     0.0, index=parameter_station_ids, dtype=float
                 )
+                cumulative_count = pd.Series(
+                    0, index=parameter_station_ids, dtype="int64"
+                )
 
             regional_temperature_sum = {state: 0.0 for state in state_names}
             regional_temperature_count = {state: 0 for state in state_names}
-            regional_forecast_sum = {state: 0.0 for state in state_names}
-            regional_normal_sum = {state: 0.0 for state in state_names}
             germany_temperature_sum = 0.0
             germany_temperature_count = 0
-            germany_forecast_sum = 0.0
-            germany_normal_sum = 0.0
 
             parameter_map_counts[parameter] = 0
 
@@ -1731,11 +1932,7 @@ def main():
                 daily_gdf = create_geodata(daily_data)
 
                 regional_daily, germany_daily = calculate_regional_values(
-                    latest_run,
-                    state_normals,
-                    germany_normal,
-                    forecast_date,
-                    parameter,
+                    state_names,
                     parameter_config,
                     daily_data
                 )
@@ -1770,28 +1967,8 @@ def main():
                     )
                     cumulative_forecast.loc[valid_daily] += daily_forecast.loc[valid_daily]
                     cumulative_normal.loc[valid_daily] += daily_normal.loc[valid_daily]
+                    cumulative_count.loc[valid_daily] += 1
 
-                    for state in state_names:
-                        region = regional_daily[state]
-                        forecast_value = region["forecast"]
-                        normal_value = region["normal"]
-                        if (
-                            pd.notna(forecast_value)
-                            and pd.notna(normal_value)
-                            and forecast_value >= 0
-                            and normal_value >= 0
-                        ):
-                            regional_forecast_sum[state] += float(forecast_value)
-                            regional_normal_sum[state] += float(normal_value)
-
-                    if (
-                        pd.notna(germany_daily["forecast"])
-                        and pd.notna(germany_daily["normal"])
-                        and germany_daily["forecast"] >= 0
-                        and germany_daily["normal"] >= 0
-                    ):
-                        germany_forecast_sum += float(germany_daily["forecast"])
-                        germany_normal_sum += float(germany_daily["normal"])
 
                 daily_region_means = {
                     state: regional_daily[state]["metric"]
@@ -1836,26 +2013,39 @@ def main():
                         if germany_temperature_count > 0 else np.nan
                     )
                 else:
+                    # Eine kumulierte Karte darf nur Stationen enthalten,
+                    # für die Prognose und Klimamittel an allen Tagen des
+                    # dargestellten Zeitraums vorhanden sind. Andernfalls
+                    # würde eine Teilperiode als 16-Tage-Summe erscheinen.
+                    complete_period = cumulative_count.to_numpy() == day_number
+                    period_forecast = cumulative_forecast.to_numpy()
+                    period_normal = cumulative_normal.to_numpy()
+                    valid_period = complete_period & (period_normal > 0)
+
                     cumulative_data["deviation"] = np.where(
-                        cumulative_normal.to_numpy() > 0,
-                        cumulative_forecast.to_numpy()
-                        / np.maximum(cumulative_normal.to_numpy(), 1e-12)
-                        * 100.0,
+                        valid_period,
+                        period_forecast / np.maximum(period_normal, 1e-12) * 100.0,
                         np.nan
                     )
-                    cumulative_region_means = {
-                        state: (
-                            regional_forecast_sum[state]
-                            / regional_normal_sum[state]
-                            * 100.0
-                            if regional_normal_sum[state] > 0
-                            else np.nan
+
+                    region_series = parameter_station_meta[
+                        "bundesland"
+                    ].astype("string").str.strip().to_numpy()
+                    cumulative_region_means = {}
+                    for state in state_names:
+                        state_mask = complete_period & (region_series == state)
+                        state_forecast = float(period_forecast[state_mask].sum())
+                        state_normal = float(period_normal[state_mask].sum())
+                        cumulative_region_means[state] = (
+                            state_forecast / state_normal * 100.0
+                            if state_normal > 0 else np.nan
                         )
-                        for state in state_names
-                    }
+
+                    germany_forecast_total = float(period_forecast[complete_period].sum())
+                    germany_normal_total = float(period_normal[complete_period].sum())
                     cumulative_germany_mean = (
-                        germany_forecast_sum / germany_normal_sum * 100.0
-                        if germany_normal_sum > 0 else np.nan
+                        germany_forecast_total / germany_normal_total * 100.0
+                        if germany_normal_total > 0 else np.nan
                     )
 
                 cumulative_gdf = create_geodata(cumulative_data)
@@ -1902,7 +2092,7 @@ def main():
     log("")
     log("=" * 70)
     log("GFS-ABWEICHUNGSKARTEN ERFOLGREICH ERSTELLT")
-    log(f"Modelllauf: {format_timestamp(run_timestamp)}")
+    log(f"Modelllauf: {run_label}")
     for parameter, count in parameter_map_counts.items():
         log(f"{parameter}: {count} Karten")
     log(f"Karten insgesamt: {map_count}")
