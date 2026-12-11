@@ -93,7 +93,7 @@ jobs:
 
       - name: IFS-Abweichungskarten gegen Klimamittel erstellen
         run: |
-          python -u deviations/against_climate/ifs/main_germany.py
+          python -u deviations/against_climate/ifs/main_germany_ifs.py
 
       # ------------------------------------------------------
       # 6. ERZEUGTE KARTEN PRÜFEN
