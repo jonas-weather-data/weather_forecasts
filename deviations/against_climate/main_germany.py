@@ -1310,24 +1310,18 @@ class MapRenderer:
             "Stationslabels vorbereitet."
         )
 
-    def create_regional_interpolation_points(self, regional_means):
-        """Erzeugt Stützpunkte aus Bundeslandwerten als Fallback ohne Stationen."""
+    def create_regional_interpolation_points(self, regional_means, germany_mean):
+        """Erzeugt regionale oder notfalls einen nationalen Interpolationsstützpunkt."""
+        columns = [
+            "station_id", "name", "bundesland", "latitude", "longitude",
+            "deviation", "geometry"
+        ]
         name_columns = [
             column for column in (
                 "NAME_1", "VARNAME_1", "NL_NAME_1", "name", "NAME_1_DE"
             )
             if column in self.germany.columns
         ]
-        if not name_columns:
-            log(
-                "Keine Stationswerte und keine bekannte Bundesland-Namensspalte "
-                "in der Deutschland-Geometrie für die Ersatzinterpolation gefunden."
-            )
-            return gpd.GeoDataFrame(
-                columns=["station_id", "name", "bundesland", "latitude", "longitude", "deviation", "geometry"],
-                geometry="geometry",
-                crs=self.germany.crs
-            )
 
         targets = {
             normalize_text(state): float(value)
@@ -1335,41 +1329,71 @@ class MapRenderer:
             if pd.notna(value) and np.isfinite(float(value))
         }
         rows = []
-        for _, state_row in self.germany.iterrows():
-            aliases = set()
-            for column in name_columns:
-                raw_name = state_row.get(column)
-                if pd.isna(raw_name):
+        if name_columns:
+            for _, state_row in self.germany.iterrows():
+                aliases = set()
+                for column in name_columns:
+                    raw_name = state_row.get(column)
+                    if pd.isna(raw_name):
+                        continue
+                    for alias in str(raw_name).replace("|", ";").split(";"):
+                        aliases.add(normalize_text(alias))
+
+                matching_state = next(
+                    (state for state in targets if state in aliases),
+                    None
+                )
+                if matching_state is None:
                     continue
-                for alias in str(raw_name).replace("|", ";").split(";"):
-                    aliases.add(normalize_text(alias))
 
-            matching_state = next(
-                (state for state in targets if state in aliases),
-                None
-            )
-            if matching_state is None:
-                continue
+                point = state_row.geometry.representative_point()
+                rows.append({
+                    "station_id": f"regional:{matching_state}",
+                    "name": matching_state,
+                    "bundesland": matching_state,
+                    "latitude": point.y,
+                    "longitude": point.x,
+                    "deviation": targets[matching_state],
+                    "geometry": point
+                })
 
-            point = state_row.geometry.representative_point()
-            rows.append({
-                "station_id": f"regional:{matching_state}",
-                "name": matching_state,
-                "bundesland": matching_state,
-                "latitude": point.y,
-                "longitude": point.x,
-                "deviation": targets[matching_state],
-                "geometry": point
-            })
-
+        # Auch bei null passenden Bundesländern bleibt die GeoDataFrame-Struktur
+        # vollständig. Ein leerer DataFrame darf nicht an GeoPandas ohne
+        # vorhandene geometry-Spalte übergeben werden.
         fallback = gpd.GeoDataFrame(
             rows,
+            columns=columns,
             geometry="geometry",
             crs=self.germany.crs
         )
+
+        # Sind keine Bundeslandwerte verfügbar, kann ein gültiger Deutschlandwert
+        # als einzelner Stützpunkt eine flächige, konstante Interpolation liefern.
+        if fallback.empty and pd.notna(germany_mean) and np.isfinite(float(germany_mean)):
+            country_geometry = unary_union(self.germany.geometry)
+            point = country_geometry.representative_point()
+            fallback = gpd.GeoDataFrame(
+                [{
+                    "station_id": "regional:deutschland",
+                    "name": "Deutschland",
+                    "bundesland": "Deutschland",
+                    "latitude": point.y,
+                    "longitude": point.x,
+                    "deviation": float(germany_mean),
+                    "geometry": point
+                }],
+                columns=columns,
+                geometry="geometry",
+                crs=self.germany.crs
+            )
+            log(
+                "Keine verwendbaren Bundeslandwerte; verwende den "
+                "Deutschlandwert als Interpolationsstützpunkt."
+            )
+
         log(
             f"Regionale Ersatzinterpolation: {len(fallback)} "
-            "Bundesland-Stützpunkte mit gültigen Werten."
+            "Stützpunkte mit gültigen Werten."
         )
         return fallback
 
@@ -1409,15 +1433,18 @@ class MapRenderer:
 
         if valid.empty:
             interpolation_gdf = self.create_regional_interpolation_points(
-                regional_means
+                regional_means,
+                germany_mean
             )
             current_values = {}
             if interpolation_gdf.empty:
-                raise ValueError(
-                    f"Für {parameter_config['name']} am {forecast_date} gibt es "
-                    "weder gültige Stationswerte noch verwendbare Bundeslandwerte "
-                    "für eine flächendeckende Interpolation."
+                log(
+                    f"Karte wird übersprungen: Für {parameter_config['name']} "
+                    f"am {forecast_date} gibt es weder gültige Stations-, "
+                    "Bundesland- noch Deutschlandwerte. Eine belastbare "
+                    "Interpolation ist damit nicht möglich."
                 )
+                return False
         elif len(valid) < 3:
             log(
                 f"Hinweis: Für {parameter_config['name']} am {forecast_date} "
@@ -1527,6 +1554,7 @@ class MapRenderer:
             f"Fertig: {output_file.name} "
             f"({time.perf_counter() - map_started:.1f} s)"
         )
+        return True
 
     def close(self):
         plt.close(self.fig)
@@ -1774,7 +1802,7 @@ def main():
                 daily_map = OUTPUT_DIR / (
                     f"{parameter_config['prefix']}_abweichung_tag{day_number:02d}.png"
                 )
-                renderer.save(
+                daily_saved = renderer.save(
                     daily_gdf,
                     daily_region_means,
                     daily_germany_mean,
@@ -1782,8 +1810,9 @@ def main():
                     daily_map,
                     parameter_config
                 )
-                map_count += 1
-                parameter_map_counts[parameter] += 1
+                if daily_saved:
+                    map_count += 1
+                    parameter_map_counts[parameter] += 1
 
                 cumulative_data = parameter_station_meta.copy()
                 if parameter_config["kind"] == "temperature":
@@ -1833,7 +1862,7 @@ def main():
                 cumulative_map = OUTPUT_DIR / (
                     f"{parameter_config['prefix']}_abweichung_bis_tag{day_number:02d}.png"
                 )
-                renderer.save(
+                cumulative_saved = renderer.save(
                     cumulative_gdf,
                     cumulative_region_means,
                     cumulative_germany_mean,
@@ -1842,8 +1871,9 @@ def main():
                     parameter_config,
                     cumulative_days=day_number
                 )
-                map_count += 1
-                parameter_map_counts[parameter] += 1
+                if cumulative_saved:
+                    map_count += 1
+                    parameter_map_counts[parameter] += 1
 
                 log(
                     f"{parameter} – Prognosetag {day_number}/{len(forecast_dates)} "
