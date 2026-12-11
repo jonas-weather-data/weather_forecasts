@@ -2195,12 +2195,13 @@ def main():
                         if germany_temperature_count > 0 else np.nan
                     )
                 else:
-                    # Stationswerte werden nur dann auf der kumulierten Karte
-                    # gezeigt, wenn für jeden Tag Prognose und Klimamittel vorliegen.
-                    complete_period = cumulative_count.to_numpy() == day_number
+                    # Jeder vorhandene Tag mit Prognose und Klimamittel geht
+                    # in die kumulierte Summe ein. Fehlende Einzeltage dürfen
+                    # nicht die gesamte Station für den Zeitraum ausschließen.
+                    available_period = cumulative_count.to_numpy() > 0
                     period_forecast = cumulative_forecast.to_numpy()
                     period_normal = cumulative_normal.to_numpy()
-                    valid_period = complete_period & (period_normal > 0)
+                    valid_period = available_period & (period_normal > 0)
 
                     cumulative_data["deviation"] = np.where(
                         valid_period,
@@ -2208,16 +2209,16 @@ def main():
                         np.nan
                     )
 
-                    # Die Bundesland-/Deutschlandkarten werden unabhängig von
-                    # der Stationsvollständigkeit aus den regionalen Tageswerten
-                    # aufgebaut. Das verhindert, dass eine fehlende Station an
-                    # nur einem Tag sämtliche kumulierten Karten unterbindet.
+                    # Die Bundesland-/Deutschlandwerte verwenden ebenfalls
+                    # alle vorhandenen gültigen Tagesvergleiche. Fehlende Tage
+                    # werden ausgelassen, nicht als Grund zum Verwerfen des
+                    # gesamten bisherigen Zeitraums behandelt.
                     cumulative_region_means = {
                         state: (
                             regional_forecast_sum[state]
                             / regional_normal_sum[state] * 100.0
                             if (
-                                regional_period_count[state] == day_number
+                                regional_period_count[state] > 0
                                 and regional_normal_sum[state] > 0
                             )
                             else np.nan
@@ -2227,7 +2228,7 @@ def main():
                     cumulative_germany_mean = (
                         germany_forecast_sum / germany_normal_sum * 100.0
                         if (
-                            germany_period_count == day_number
+                            germany_period_count > 0
                             and germany_normal_sum > 0
                         )
                         else np.nan
