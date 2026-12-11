@@ -576,48 +576,57 @@ def find_latest_gfs_archive():
     forecast_dates_by_parameter = {}
 
     for parameter in PARAMETERS:
-        station_rows = latest_run[
-            (latest_run["record_type"] == "station")
-            & (latest_run["parameter"] == parameter)
+        parameter_rows = latest_run[
+            latest_run["parameter"] == parameter
         ].copy()
+        if "statistic" in parameter_rows.columns:
+            parameter_rows = parameter_rows[
+                parameter_rows["statistic"] == "value"
+            ]
 
-        if "statistic" in station_rows.columns:
-            station_rows = station_rows[station_rows["statistic"] == "value"]
-
+        station_rows = parameter_rows[
+            parameter_rows["record_type"] == "station"
+        ].copy()
         station_rows = station_rows.dropna(
             subset=["forecast_date", "station_id"]
         )
 
-        if station_rows.empty:
-            log(f"Hinweis: Im neuesten GFS-Lauf sind keine Stationswerte für {parameter} vorhanden.")
-            station_rows_by_parameter[parameter] = station_rows
-            forecast_dates_by_parameter[parameter] = []
-            continue
-
-        duplicates = station_rows.duplicated(
-            subset=["forecast_date", "station_id"],
-            keep=False
-        )
-        if duplicates.any():
-            examples = station_rows.loc[
-                duplicates,
-                ["forecast_date", "station_id"]
-            ].head(10)
-            raise ValueError(
-                f"Doppelte GFS-{parameter}-Stationswerte im neuesten Lauf:\n"
-                f"{examples.to_string(index=False)}"
+        if not station_rows.empty:
+            duplicates = station_rows.duplicated(
+                subset=["forecast_date", "station_id"],
+                keep=False
             )
+            if duplicates.any():
+                examples = station_rows.loc[
+                    duplicates,
+                    ["forecast_date", "station_id"]
+                ].head(10)
+                raise ValueError(
+                    f"Doppelte GFS-{parameter}-Stationswerte im neuesten Lauf:\n"
+                    f"{examples.to_string(index=False)}"
+                )
 
+        # Die Prognosetage werden aus sämtlichen GFS-Datensatztypen ermittelt.
+        # Damit bleiben Tage vorhanden, an denen nur Bundesland-/Deutschland-
+        # werte, aber keine gültigen Stationswerte geliefert werden.
         forecast_dates = sorted(
-            pd.to_datetime(station_rows["forecast_date"]).dt.date.unique()
+            pd.to_datetime(parameter_rows["forecast_date"], errors="coerce")
+            .dropna().dt.date.unique()
         )
         station_rows_by_parameter[parameter] = station_rows
         forecast_dates_by_parameter[parameter] = forecast_dates
 
         log(
             f"{parameter}: {len(forecast_dates)} Prognosetage, "
-            f"{len(station_rows)} Stationswerte."
+            f"{len(station_rows)} Stationswerte, "
+            f"{len(parameter_rows) - len(station_rows)} regionale Datensätze."
         )
+        if station_rows.empty:
+            log(
+                f"Hinweis: Für {parameter} liegen im neuesten Lauf keine "
+                "Stationswerte vor; die Karten werden aus regionalen Werten "
+                "erstellt, sofern verfügbar."
+            )
 
     if station_rows_by_parameter["TTT"].empty:
         raise ValueError(
@@ -688,9 +697,14 @@ def calculate_station_deviations(
     ].copy()
 
     if forecast_day.empty:
-        raise ValueError(
-            f"Keine GFS-{parameter}-Stationswerte für {date_string} vorhanden."
+        log(
+            f"Hinweis {date_string} ({parameter}): Keine Stationsprognosen; "
+            "es werden die regionalen GFS-Werte verwendet."
         )
+        empty = station_rows.iloc[0:0].copy()
+        empty["normal_value"] = pd.Series(dtype=float)
+        empty["deviation"] = pd.Series(dtype=float)
+        return empty
 
     normal_values = station_normals[
         ["station_id", normal_column]
@@ -746,8 +760,48 @@ def calculate_station_deviations(
     return result
 
 
-def calculate_regional_values(state_names, parameter_config, daily_station_data):
-    """Berechnet Regionalwerte nur aus Prognose und Klimamittel derselben Stationen."""
+def calculate_regional_values(
+    latest_run,
+    state_normals,
+    germany_normal,
+    state_names,
+    parameter,
+    parameter_config,
+    forecast_date,
+    daily_station_data
+):
+    """Vergleicht GFS-Bundesland-/Deutschlandwerte mit den passenden Klimamitteln.
+
+    Fehlen regionale GFS-Werte, wird ersatzweise aus Stationen aggregiert,
+    für die Prognose und Klimamittel desselben Tages vorhanden sind.
+    """
+    date_string = forecast_date.isoformat()
+    normal_column = get_normal_column(parameter, forecast_date)
+
+    day_rows = latest_run[
+        (latest_run["forecast_date"] == date_string)
+        & (latest_run["parameter"] == parameter)
+    ].copy()
+    if "statistic" in day_rows.columns:
+        day_rows = day_rows[day_rows["statistic"] == "value"]
+
+    state_normal_map = {}
+    for _, row in state_normals.iterrows():
+        state_normal_map[normalize_text(row["bundesland"])] = to_numeric(
+            pd.Series([row[normal_column]])
+        ).iloc[0]
+
+    forecast_state_map = {}
+    forecast_states = day_rows[day_rows["record_type"] == "bundesland"]
+    for _, row in forecast_states.iterrows():
+        region_value = row.get("region")
+        if pd.isna(region_value) or not str(region_value).strip():
+            region_value = row.get("bundesland")
+        region_key = normalize_text(region_value)
+        if region_key:
+            forecast_state_map[region_key] = to_numeric(
+                pd.Series([row["value"]])
+            ).iloc[0]
 
     def aggregate_station_values(station_data):
         valid = station_data.dropna(subset=["value", "normal_value"])
@@ -756,9 +810,6 @@ def calculate_regional_values(state_names, parameter_config, daily_station_data)
                 return np.nan, np.nan
             return float(valid["value"].mean()), float(valid["normal_value"].mean())
 
-        # Bei Tageskarten ist ein Klimamittel von 0 keine gültige
-        # Prozent-Bezugsbasis. Für die spätere Mehrtagessumme bleibt ein
-        # Nullwert jedoch ein gültiger Beitrag zum Klimasummen-Nenner.
         valid = valid[
             (valid["value"] >= 0)
             & (valid["normal_value"] >= 0)
@@ -769,17 +820,49 @@ def calculate_regional_values(state_names, parameter_config, daily_station_data)
 
     result = {}
     for state_name in state_names:
-        state_stations = daily_station_data[
-            daily_station_data["bundesland"].astype("string").str.strip() == state_name
-        ]
-        forecast_value, normal_value = aggregate_station_values(state_stations)
+        region_key = normalize_text(state_name)
+        forecast_value = forecast_state_map.get(region_key, np.nan)
+        normal_value = state_normal_map.get(region_key, np.nan)
+
+        # Regionale GFS-Prognose und regionales Klimamittel gehören zusammen.
+        # Nur wenn eine Seite fehlt, wird auf denselben Stationssatz zurückgefallen.
+        if pd.isna(forecast_value) or pd.isna(normal_value):
+            state_stations = daily_station_data[
+                daily_station_data["bundesland"].astype("string").str.strip()
+                == state_name
+            ]
+            fallback_forecast, fallback_normal = aggregate_station_values(state_stations)
+            if pd.notna(fallback_forecast) and pd.notna(fallback_normal):
+                forecast_value = fallback_forecast
+                normal_value = fallback_normal
+
         result[state_name] = {
             "forecast": forecast_value,
             "normal": normal_value,
-            "metric": calculate_metric(forecast_value, normal_value, parameter_config)
+            "metric": calculate_metric(
+                forecast_value,
+                normal_value,
+                parameter_config
+            )
         }
 
-    germany_forecast, germany_climate = aggregate_station_values(daily_station_data)
+    germany_rows = day_rows[
+        day_rows["record_type"].isin(["germany", "deutschland"])
+    ]
+    germany_forecast = (
+        to_numeric(pd.Series([germany_rows.iloc[0]["value"]])).iloc[0]
+        if not germany_rows.empty else np.nan
+    )
+    germany_climate = to_numeric(
+        pd.Series([germany_normal[normal_column]])
+    ).iloc[0]
+
+    if pd.isna(germany_forecast) or pd.isna(germany_climate):
+        fallback_forecast, fallback_normal = aggregate_station_values(daily_station_data)
+        if pd.notna(fallback_forecast) and pd.notna(fallback_normal):
+            germany_forecast = fallback_forecast
+            germany_climate = fallback_normal
+
     germany_result = {
         "forecast": germany_forecast,
         "normal": germany_climate,
@@ -1478,6 +1561,20 @@ class MapRenderer:
             fontweight="bold",
             pad=4
         )
+        self.no_data_artist = self.map_ax.text(
+            0.5,
+            0.5,
+            "Keine gültigen Vergleichswerte verfügbar",
+            transform=self.map_ax.transAxes,
+            ha="center",
+            va="center",
+            fontsize=13,
+            fontweight="bold",
+            color="#555555",
+            bbox={"facecolor": "white", "edgecolor": "#999999", "alpha": 0.9, "pad": 8},
+            zorder=20,
+            visible=False
+        )
         log(
             f"Kartenfläche initialisiert; {len(self.label_artists)} "
             "Stationslabels vorbereitet."
@@ -1582,6 +1679,7 @@ class MapRenderer:
     ):
         map_started = time.perf_counter()
         cumulative = cumulative_days is not None
+        self.no_data_artist.set_visible(False)
         log(f"Erstelle Karte: {output_file.name}")
 
         map_gdf = (
@@ -1612,12 +1710,11 @@ class MapRenderer:
             current_values = {}
             if interpolation_gdf.empty:
                 log(
-                    f"Karte wird übersprungen: Für {parameter_config['name']} "
-                    f"am {forecast_date} gibt es weder gültige Stations-, "
-                    "Bundesland- noch Deutschlandwerte. Eine belastbare "
-                    "Interpolation ist damit nicht möglich."
+                    f"WARNUNG: Für {parameter_config['name']} am {forecast_date} "
+                    "liegen weder gültige Stations- noch Regionalwerte vor. "
+                    "Die Karte wird trotzdem mit einem eindeutigen Hinweis gespeichert."
                 )
-                return False
+                self.no_data_artist.set_visible(True)
         elif len(valid) < 3:
             log(
                 f"Hinweis: Für {parameter_config['name']} am {forecast_date} "
@@ -1640,11 +1737,13 @@ class MapRenderer:
             interpolation_key
         )
         if interpolation is None:
-            raise RuntimeError(
-                f"Interpolation für {parameter_config['name']} fehlgeschlagen."
+            values = np.ma.masked_all(
+                self.interpolation_grid["grid_y"].shape,
+                dtype=float
             )
-
-        _, _, values = interpolation
+            self.no_data_artist.set_visible(True)
+        else:
+            _, _, values = interpolation
         cmap = get_colormap(parameter_config)
 
         percent_values = None
@@ -1848,15 +1947,20 @@ def main():
 
         for parameter, parameter_config in PARAMETERS.items():
             station_rows = station_rows_by_parameter[parameter]
-            forecast_dates = forecast_dates_by_parameter[parameter]
+            available_dates = forecast_dates_by_parameter[parameter]
+            forecast_dates = reference_dates
             if station_rows.empty:
-                log(f"Überspringe {parameter}: keine Stationswerte im neuesten GFS-Lauf.")
-                continue
-
-            if forecast_dates != reference_dates:
-                raise ValueError(
-                    f"Die Prognosetage von {parameter} stimmen nicht mit TTT überein. "
-                    f"TTT: {len(reference_dates)} Tage, {parameter}: {len(forecast_dates)} Tage."
+                log(
+                    f"Hinweis: {parameter} hat keine Stationswerte; "
+                    "es werden für alle TTT-Prognosetage regionale Werte gesucht."
+                )
+            if available_dates != reference_dates:
+                missing_dates = sorted(set(reference_dates) - set(available_dates))
+                extra_dates = sorted(set(available_dates) - set(reference_dates))
+                log(
+                    f"Hinweis {parameter}: Abweichende Datumsabdeckung im Archiv. "
+                    f"Fehlend: {missing_dates}; zusätzlich: {extra_dates}. "
+                    "Es werden trotzdem alle TTT-Prognosetage als Karten ausgegeben."
                 )
 
             log("")
@@ -1911,6 +2015,13 @@ def main():
             germany_temperature_sum = 0.0
             germany_temperature_count = 0
 
+            regional_forecast_sum = {state: 0.0 for state in state_names}
+            regional_normal_sum = {state: 0.0 for state in state_names}
+            regional_period_count = {state: 0 for state in state_names}
+            germany_forecast_sum = 0.0
+            germany_normal_sum = 0.0
+            germany_period_count = 0
+
             parameter_map_counts[parameter] = 0
 
             for day_number, forecast_date in enumerate(forecast_dates, start=1):
@@ -1932,8 +2043,13 @@ def main():
                 daily_gdf = create_geodata(daily_data)
 
                 regional_daily, germany_daily = calculate_regional_values(
+                    latest_run,
+                    state_normals,
+                    germany_normal,
                     state_names,
+                    parameter,
                     parameter_config,
+                    forecast_date,
                     daily_data
                 )
 
@@ -1969,6 +2085,29 @@ def main():
                     cumulative_normal.loc[valid_daily] += daily_normal.loc[valid_daily]
                     cumulative_count.loc[valid_daily] += 1
 
+                    for state in state_names:
+                        regional = regional_daily[state]
+                        forecast_value = regional["forecast"]
+                        normal_value = regional["normal"]
+                        if (
+                            pd.notna(forecast_value)
+                            and pd.notna(normal_value)
+                            and forecast_value >= 0
+                            and normal_value >= 0
+                        ):
+                            regional_forecast_sum[state] += float(forecast_value)
+                            regional_normal_sum[state] += float(normal_value)
+                            regional_period_count[state] += 1
+
+                    if (
+                        pd.notna(germany_daily["forecast"])
+                        and pd.notna(germany_daily["normal"])
+                        and germany_daily["forecast"] >= 0
+                        and germany_daily["normal"] >= 0
+                    ):
+                        germany_forecast_sum += float(germany_daily["forecast"])
+                        germany_normal_sum += float(germany_daily["normal"])
+                        germany_period_count += 1
 
                 daily_region_means = {
                     state: regional_daily[state]["metric"]
@@ -2013,10 +2152,8 @@ def main():
                         if germany_temperature_count > 0 else np.nan
                     )
                 else:
-                    # Eine kumulierte Karte darf nur Stationen enthalten,
-                    # für die Prognose und Klimamittel an allen Tagen des
-                    # dargestellten Zeitraums vorhanden sind. Andernfalls
-                    # würde eine Teilperiode als 16-Tage-Summe erscheinen.
+                    # Stationswerte werden nur dann auf der kumulierten Karte
+                    # gezeigt, wenn für jeden Tag Prognose und Klimamittel vorliegen.
                     complete_period = cumulative_count.to_numpy() == day_number
                     period_forecast = cumulative_forecast.to_numpy()
                     period_normal = cumulative_normal.to_numpy()
@@ -2028,24 +2165,29 @@ def main():
                         np.nan
                     )
 
-                    region_series = parameter_station_meta[
-                        "bundesland"
-                    ].astype("string").str.strip().to_numpy()
-                    cumulative_region_means = {}
-                    for state in state_names:
-                        state_mask = complete_period & (region_series == state)
-                        state_forecast = float(period_forecast[state_mask].sum())
-                        state_normal = float(period_normal[state_mask].sum())
-                        cumulative_region_means[state] = (
-                            state_forecast / state_normal * 100.0
-                            if state_normal > 0 else np.nan
+                    # Die Bundesland-/Deutschlandkarten werden unabhängig von
+                    # der Stationsvollständigkeit aus den regionalen Tageswerten
+                    # aufgebaut. Das verhindert, dass eine fehlende Station an
+                    # nur einem Tag sämtliche kumulierten Karten unterbindet.
+                    cumulative_region_means = {
+                        state: (
+                            regional_forecast_sum[state]
+                            / regional_normal_sum[state] * 100.0
+                            if (
+                                regional_period_count[state] == day_number
+                                and regional_normal_sum[state] > 0
+                            )
+                            else np.nan
                         )
-
-                    germany_forecast_total = float(period_forecast[complete_period].sum())
-                    germany_normal_total = float(period_normal[complete_period].sum())
+                        for state in state_names
+                    }
                     cumulative_germany_mean = (
-                        germany_forecast_total / germany_normal_total * 100.0
-                        if germany_normal_total > 0 else np.nan
+                        germany_forecast_sum / germany_normal_sum * 100.0
+                        if (
+                            germany_period_count == day_number
+                            and germany_normal_sum > 0
+                        )
+                        else np.nan
                     )
 
                 cumulative_gdf = create_geodata(cumulative_data)
@@ -2070,21 +2212,19 @@ def main():
                     f"abgeschlossen ({time.perf_counter() - day_started:.1f} s)."
                 )
 
-        ttt_daily_count = len(list(OUTPUT_DIR.glob("ttt_abweichung_tag*.png")))
-        ttt_cumulative_count = len(
-            list(OUTPUT_DIR.glob("ttt_abweichung_bis_tag*.png"))
-        )
-
-        if ttt_daily_count != len(reference_dates):
-            raise RuntimeError(
-                f"Erwartet wurden {len(reference_dates)} TTT-Tageskarten, "
-                f"erzeugt wurden {ttt_daily_count}."
+        for parameter, parameter_config in PARAMETERS.items():
+            prefix = parameter_config["prefix"]
+            daily_count = len(list(OUTPUT_DIR.glob(f"{prefix}_abweichung_tag*.png")))
+            cumulative_count_files = len(
+                list(OUTPUT_DIR.glob(f"{prefix}_abweichung_bis_tag*.png"))
             )
-        if ttt_cumulative_count != len(reference_dates):
-            raise RuntimeError(
-                f"Erwartet wurden {len(reference_dates)} kumulierte TTT-Karten, "
-                f"erzeugt wurden {ttt_cumulative_count}."
-            )
+            expected_count = len(reference_dates)
+            if daily_count != expected_count or cumulative_count_files != expected_count:
+                raise RuntimeError(
+                    f"{parameter}: Erwartet wurden jeweils {expected_count} "
+                    f"Tages- und kumulierte Karten; vorhanden sind "
+                    f"{daily_count} Tageskarten und {cumulative_count_files} kumulierte Karten."
+                )
 
     finally:
         renderer.close()
