@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-print("Initialisiere IFS-Abweichungskarten ...", flush=True)
+print("Initialisiere ICON-Global-Abweichungskarten ...", flush=True)
 print("Lade Geo-, Plot- und Interpolationsbibliotheken ...", flush=True)
 
 import geopandas as gpd
@@ -32,11 +32,11 @@ BASE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BASE_DIR.parents[2]
 
 CLIMATE_FILE = BASE_DIR.parent / "mittelwerte.csv"
-IFS_ARCHIVE_DIR = REPO_ROOT / "ifs" / "code" / "ifs_archive"
-SHAPEFILE = REPO_ROOT / "ifs" / "code" / "gadm41_DEU_1.json"
+ICON_ARCHIVE_DIR = REPO_ROOT / "icon" / "code" / "icon_archive"
+SHAPEFILE = REPO_ROOT / "icon" / "code" / "gadm41_DEU_1.json"
 
-# Bewusst getrennt von ifs/code/ifs_maps.
-OUTPUT_DIR = BASE_DIR / "ifs_maps"
+# Bewusst getrennt von icon/code/icon_maps.
+OUTPUT_DIR = BASE_DIR / "icon_maps"
 
 CLIMATE_PERIOD = "1991–2020"
 
@@ -250,7 +250,7 @@ def format_timestamp(timestamp):
 def format_run_label(run_date, issue_time):
     run_date_value = pd.to_datetime(run_date, errors="coerce")
     if pd.isna(run_date_value):
-        raise ValueError(f"Ungültiges IFS-Laufdatum: {run_date!r}")
+        raise ValueError(f"Ungültiges ICON-Global-Laufdatum: {run_date!r}")
 
     issue_text = str(issue_time).strip()
     hour_match = re.search(r"(?:^|[T\s])(\d{1,2})(?::\d{2})?", issue_text)
@@ -261,13 +261,13 @@ def format_run_label(run_date, issue_time):
         elif len(compact) == 10:
             hour_text = compact[8:10]
         else:
-            raise ValueError(f"Ungültige IFS-Zyklusangabe für die Laufanzeige: {issue_time!r}")
+            raise ValueError(f"Ungültige ICON-Global-Zyklusangabe für die Laufanzeige: {issue_time!r}")
     else:
         hour_text = hour_match.group(1)
 
     hour = int(hour_text)
     if not 0 <= hour <= 23:
-        raise ValueError(f"Ungültige IFS-Laufstunde: {issue_time!r}")
+        raise ValueError(f"Ungültige ICON-Global-Laufstunde: {issue_time!r}")
 
     return f"{run_date_value.strftime('%d.%m.%Y')} {hour:02d}z"
 
@@ -276,7 +276,7 @@ def forecast_unit_factor(parameter, unit):
     """Liefert den Faktor zur Umrechnung in die Einheiten der Klimadatei."""
     if pd.isna(unit) or not str(unit).strip():
         raise ValueError(
-            f"Für IFS-{parameter} fehlt die Einheit im IFS-Archiv. "
+            f"Für ICON-Global-{parameter} fehlt die Einheit im ICON-Global-Archiv. "
             "Einheitenlose Prozentvergleiche werden nicht berechnet."
         )
 
@@ -327,7 +327,7 @@ def normalize_forecast_units(latest_run):
     """Bringt Prognosewerte auf Stunden bzw. mm passend zu mittelwerte.csv."""
     if "unit" not in latest_run.columns:
         raise ValueError(
-            "Im IFS-Archiv fehlt die Spalte 'unit'. "
+            "Im ICON-Global-Archiv fehlt die Spalte 'unit'. "
             "SunD1 und RR1c können damit nicht sicher mit den Klimamitteln verglichen werden."
         )
 
@@ -511,29 +511,29 @@ def load_climate_normals():
 
 
 # ============================================================
-# AKTUELLSTES IFS-ARCHIV LADEN
+# AKTUELLSTES ICON-Global-ARCHIV LADEN
 # ============================================================
 
 
-def find_latest_ifs_archive():
-    if not IFS_ARCHIVE_DIR.exists():
+def find_latest_icon_archive():
+    if not ICON_ARCHIVE_DIR.exists():
         raise FileNotFoundError(
-            f"IFS-Archivverzeichnis fehlt: {IFS_ARCHIVE_DIR}"
+            f"ICON-Global-Archivverzeichnis fehlt: {ICON_ARCHIVE_DIR}"
         )
 
     archive_files = sorted(
-        IFS_ARCHIVE_DIR.glob("ifs_????-??.csv.gz"),
+        ICON_ARCHIVE_DIR.glob("icon_????-??.csv.gz"),
         key=lambda path: path.name
     )
     if not archive_files:
         raise FileNotFoundError(
-            f"Kein IFS-Monatsarchiv in {IFS_ARCHIVE_DIR} gefunden."
+            f"Kein ICON-Global-Monatsarchiv in {ICON_ARCHIVE_DIR} gefunden."
         )
     archive_file = archive_files[-1]
 
     archive_size_mb = archive_file.stat().st_size / (1024 * 1024)
     log(
-        f"Lese vorhandenes IFS-Monatsarchiv: {archive_file} "
+        f"Lese vorhandenes ICON-Global-Monatsarchiv: {archive_file} "
         f"({archive_size_mb:.1f} MB komprimiert). "
         "Es werden ausschließlich der neueste Lauf und die benötigten "
         "Parameter ausgewertet."
@@ -555,7 +555,7 @@ def find_latest_ifs_archive():
     missing_columns = required_columns - available_columns
     if missing_columns:
         raise ValueError(
-            f"Fehlende Spalten im IFS-Archiv: {sorted(missing_columns)}"
+            f"Fehlende Spalten im ICON-Global-Archiv: {sorted(missing_columns)}"
         )
 
     use_columns = sorted(
@@ -600,13 +600,13 @@ def find_latest_ifs_archive():
                     latest_run_parts.append(latest_rows)
 
         log(
-            f"IFS-Archiv: {rows_read:,} Datensätze geprüft "
+            f"ICON-Global-Archiv: {rows_read:,} Datensätze geprüft "
             f"(Block {chunk_number}); neuester Lauf: "
             f"{latest_timestamp_text if latest_timestamp_text is not None else 'noch nicht erkannt'}"
         )
 
     if latest_timestamp_text is None:
-        raise ValueError("Im IFS-Archiv steht kein gültiger run_timestamp.")
+        raise ValueError("Im ICON-Global-Archiv steht kein gültiger run_timestamp.")
 
     latest_timestamp = pd.to_datetime(
         latest_timestamp_text,
@@ -614,10 +614,10 @@ def find_latest_ifs_archive():
         errors="coerce"
     )
     if pd.isna(latest_timestamp):
-        raise ValueError("Der neueste run_timestamp im IFS-Archiv ist ungültig.")
+        raise ValueError("Der neueste run_timestamp im ICON-Global-Archiv ist ungültig.")
     if not latest_run_parts:
         raise ValueError(
-            "Der neueste IFS-Lauf enthält keine Datensätze für die benötigten Parameter."
+            "Der neueste ICON-Global-Lauf enthält keine Datensätze für die benötigten Parameter."
         )
 
     latest_run = pd.concat(latest_run_parts, ignore_index=True)
@@ -639,7 +639,7 @@ def find_latest_ifs_archive():
         latest_run["statistic"] = (
             latest_run["statistic"].astype("string").str.strip().str.casefold()
         )
-        log("Statistikkennungen im neuesten IFS-Lauf:")
+        log("Statistikkennungen im neuesten ICON-Global-Lauf:")
         statistic_counts = (
             latest_run.groupby(["parameter", "record_type", "statistic"], dropna=False)
             .size()
@@ -683,11 +683,11 @@ def find_latest_ifs_archive():
                     ["forecast_date", "station_id"]
                 ].head(10)
                 raise ValueError(
-                    f"Doppelte IFS-{parameter}-Stationswerte im neuesten Lauf:\n"
+                    f"Doppelte ICON-Global-{parameter}-Stationswerte im neuesten Lauf:\n"
                     f"{examples.to_string(index=False)}"
                 )
 
-        # Die Prognosetage werden aus sämtlichen IFS-Datensatztypen ermittelt.
+        # Die Prognosetage werden aus sämtlichen ICON-Global-Datensatztypen ermittelt.
         # Damit bleiben Tage vorhanden, an denen nur Bundesland-/Deutschland-
         # werte, aber keine gültigen Stationswerte geliefert werden.
         forecast_dates = sorted(
@@ -711,7 +711,7 @@ def find_latest_ifs_archive():
 
     if station_rows_by_parameter["TTT"].empty:
         raise ValueError(
-            "Der neueste IFS-Lauf enthält keine Stationswerte für TTT."
+            "Der neueste ICON-Global-Lauf enthält keine Stationswerte für TTT."
         )
 
     run_date_values = latest_run["run_date"].dropna().astype(str).unique()
@@ -720,7 +720,7 @@ def find_latest_ifs_archive():
     issue_time = issue_time_values[0] if len(issue_time_values) else "unbekannt"
     run_label = format_run_label(run_date, issue_time)
 
-    log(f"IFS-Lauf: {run_label}")
+    log(f"ICON-Global-Lauf: {run_label}")
     log(f"Archivzeitpunkt: {format_timestamp(latest_timestamp)}")
     log(f"Datensätze des neuesten Laufs: {len(latest_run)}")
 
@@ -780,7 +780,7 @@ def calculate_station_deviations(
     if forecast_day.empty:
         log(
             f"Hinweis {date_string} ({parameter}): Keine Stationsprognosen; "
-            "es werden die regionalen IFS-Werte verwendet."
+            "es werden die regionalen ICON-Global-Werte verwendet."
         )
         empty = station_rows.iloc[0:0].copy()
         empty["normal_value"] = pd.Series(dtype=float)
@@ -803,7 +803,7 @@ def calculate_station_deviations(
     matched_normals = int(result["normal_value"].notna().sum())
     positive_normals = int((result["normal_value"] > 0).sum())
     log(
-        f"{parameter} {date_string}: {len(result)} IFS-Stationswerte, "
+        f"{parameter} {date_string}: {len(result)} ICON-Global-Stationswerte, "
         f"{matched_normals} passende Klimamittel, "
         f"{positive_normals} positive Klimamittel."
     )
@@ -1179,7 +1179,7 @@ def draw_summary(
     accent = "#a50026"
 
     ax.text(
-        0, 0.995, "IFS-Klimavergleich",
+        0, 0.995, "ICON-Global-Klimavergleich",
         transform=ax.transAxes,
         fontsize=11,
         fontweight="bold",
@@ -1845,7 +1845,7 @@ class MapRenderer:
         if parameter_config["kind"] == "temperature":
             if cumulative:
                 map_title = (
-                    f"IFS: Mittlere Abweichung der {parameter_config['name']}\n"
+                    f"ICON-Global: Mittlere Abweichung der {parameter_config['name']}\n"
                     f"bis {date_label} (Durchschnitt über {cumulative_days} Tage)"
                 )
                 period_label = (
@@ -1854,14 +1854,14 @@ class MapRenderer:
                 )
             else:
                 map_title = (
-                    f"IFS: Abweichung der {parameter_config['name']}\n"
+                    f"ICON-Global: Abweichung der {parameter_config['name']}\n"
                     f"{date_label}"
                 )
                 period_label = "Tagesabweichung"
         else:
             if cumulative:
                 map_title = (
-                    f"IFS: {parameter_config['name']} in % des Klimamittels\n"
+                    f"ICON-Global: {parameter_config['name']} in % des Klimamittels\n"
                     f"bis {date_label} (Summe über {cumulative_days} Tage)"
                 )
                 period_label = (
@@ -1870,7 +1870,7 @@ class MapRenderer:
                 )
             else:
                 map_title = (
-                    f"IFS: {parameter_config['name']} in % des Klimamittels\n"
+                    f"ICON-Global: {parameter_config['name']} in % des Klimamittels\n"
                     f"{date_label}"
                 )
                 period_label = "Tageswert im Verhältnis zum Klimamittel"
@@ -1918,7 +1918,7 @@ def main():
     total_started = time.perf_counter()
     log("")
     log("=" * 70)
-    log("IFS-ABWEICHUNGSKARTEN GEGEN KLIMAMITTEL")
+    log("ICON-Global-ABWEICHUNGSKARTEN GEGEN KLIMAMITTEL")
     log("=" * 70)
 
     (
@@ -1935,7 +1935,7 @@ def main():
         archive_file,
         latest_timestamp,
         run_label
-    ) = find_latest_ifs_archive()
+    ) = find_latest_icon_archive()
 
     log("Lade Deutschland-Geometrie ...")
     germany = load_germany()
@@ -1960,7 +1960,7 @@ def main():
         rows for rows in station_rows_by_parameter.values() if not rows.empty
     ]
     if not all_station_rows:
-        raise ValueError("Der neueste IFS-Lauf enthält keine Stationswerte.")
+        raise ValueError("Der neueste ICON-Global-Lauf enthält keine Stationswerte.")
 
     station_meta = (
         pd.concat(all_station_rows, ignore_index=True)
@@ -1977,7 +1977,7 @@ def main():
     map_count = 0
     parameter_map_counts = {}
 
-    log(f"IFS-Archiv: {archive_file}")
+    log(f"ICON-Global-Archiv: {archive_file}")
     log(f"Modelllauf: {run_label}")
     log(f"Archivzeitpunkt: {format_timestamp(latest_timestamp)}")
     log(f"Kartenausgabe: {OUTPUT_DIR}")
@@ -2275,7 +2275,7 @@ def main():
 
     log("")
     log("=" * 70)
-    log("IFS-ABWEICHUNGSKARTEN ERFOLGREICH ERSTELLT")
+    log("ICON-Global-ABWEICHUNGSKARTEN ERFOLGREICH ERSTELLT")
     log(f"Modelllauf: {run_label}")
     for parameter, count in parameter_map_counts.items():
         log(f"{parameter}: {count} Karten")
