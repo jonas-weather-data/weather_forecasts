@@ -4,6 +4,7 @@ import time
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 print("Initialisiere GFS-Abweichungskarten ...", flush=True)
 print("Lade Geo-, Plot- und Interpolationsbibliotheken ...", flush=True)
@@ -848,52 +849,32 @@ def calculate_station_deviations(
 
 
 def calculate_regional_values(
-    latest_run,
-    state_normals,
-    germany_normal,
     state_names,
-    parameter,
     parameter_config,
-    forecast_date,
     daily_station_data
 ):
-    """Vergleicht GFS-Bundesland-/Deutschlandwerte mit den passenden Klimamitteln.
-
-    Fehlen regionale GFS-Werte, wird ersatzweise aus Stationen aggregiert,
-    für die Prognose und Klimamittel desselben Tages vorhanden sind.
-    """
-    date_string = forecast_date.isoformat()
-    normal_column = get_normal_column(parameter, forecast_date)
-
-    day_rows = latest_run[
-        (latest_run["forecast_date"] == date_string)
-        & (latest_run["parameter"] == parameter)
-    ].copy()
-
-    state_normal_map = {}
-    for _, row in state_normals.iterrows():
-        state_normal_map[normalize_text(row["bundesland"])] = to_numeric(
-            pd.Series([row[normal_column]])
-        ).iloc[0]
-
-    forecast_state_map = {}
-    forecast_states = day_rows[day_rows["record_type"] == "bundesland"]
-    for _, row in forecast_states.iterrows():
-        region_value = row.get("region")
-        if pd.isna(region_value) or not str(region_value).strip():
-            region_value = row.get("bundesland")
-        region_key = normalize_text(region_value)
-        if region_key:
-            forecast_state_map[region_key] = to_numeric(
-                pd.Series([row["value"]])
-            ).iloc[0]
+    """Berechnet Regionalwerte aus identischen Prognose-/Klimastationen."""
 
     def aggregate_station_values(station_data):
-        valid = station_data.dropna(subset=["value", "normal_value"])
+        if station_data.empty:
+            return np.nan, np.nan
+
+        valid = station_data.copy()
+        valid["value"] = to_numeric(valid["value"])
+        valid["normal_value"] = to_numeric(valid["normal_value"])
+        valid = valid.dropna(subset=["value", "normal_value"])
+        valid = valid[
+            np.isfinite(valid["value"])
+            & np.isfinite(valid["normal_value"])
+        ]
+
         if parameter_config["kind"] == "temperature":
             if valid.empty:
                 return np.nan, np.nan
-            return float(valid["value"].mean()), float(valid["normal_value"].mean())
+            return (
+                float(valid["value"].mean()),
+                float(valid["normal_value"].mean())
+            )
 
         valid = valid[
             (valid["value"] >= 0)
@@ -901,26 +882,24 @@ def calculate_regional_values(
         ]
         if valid.empty:
             return np.nan, np.nan
-        return float(valid["value"].sum()), float(valid["normal_value"].sum())
+
+        return (
+            float(valid["value"].sum()),
+            float(valid["normal_value"].sum())
+        )
+
+    station_data = daily_station_data.copy()
+    if station_data.empty:
+        station_data["_region_key"] = pd.Series(dtype="string")
+    else:
+        station_data["_region_key"] = station_data["bundesland"].map(normalize_text)
 
     result = {}
     for state_name in state_names:
-        region_key = normalize_text(state_name)
-        forecast_value = forecast_state_map.get(region_key, np.nan)
-        normal_value = state_normal_map.get(region_key, np.nan)
-
-        # Regionale GFS-Prognose und regionales Klimamittel gehören zusammen.
-        # Nur wenn eine Seite fehlt, wird auf denselben Stationssatz zurückgefallen.
-        if pd.isna(forecast_value) or pd.isna(normal_value):
-            state_stations = daily_station_data[
-                daily_station_data["bundesland"].astype("string").str.strip()
-                == state_name
-            ]
-            fallback_forecast, fallback_normal = aggregate_station_values(state_stations)
-            if pd.notna(fallback_forecast) and pd.notna(fallback_normal):
-                forecast_value = fallback_forecast
-                normal_value = fallback_normal
-
+        state_stations = station_data[
+            station_data["_region_key"] == normalize_text(state_name)
+        ]
+        forecast_value, normal_value = aggregate_station_values(state_stations)
         result[state_name] = {
             "forecast": forecast_value,
             "normal": normal_value,
@@ -931,23 +910,7 @@ def calculate_regional_values(
             )
         }
 
-    germany_rows = day_rows[
-        day_rows["record_type"].isin(["germany", "deutschland"])
-    ]
-    germany_forecast = (
-        to_numeric(pd.Series([germany_rows.iloc[0]["value"]])).iloc[0]
-        if not germany_rows.empty else np.nan
-    )
-    germany_climate = to_numeric(
-        pd.Series([germany_normal[normal_column]])
-    ).iloc[0]
-
-    if pd.isna(germany_forecast) or pd.isna(germany_climate):
-        fallback_forecast, fallback_normal = aggregate_station_values(daily_station_data)
-        if pd.notna(fallback_forecast) and pd.notna(fallback_normal):
-            germany_forecast = fallback_forecast
-            germany_climate = fallback_normal
-
+    germany_forecast, germany_climate = aggregate_station_values(station_data)
     germany_result = {
         "forecast": germany_forecast,
         "normal": germany_climate,
@@ -2010,7 +1973,7 @@ def main():
     station_meta["station_id"] = station_meta["station_id"].astype(str)
     station_meta = station_meta.reset_index(drop=True)
 
-    created_at = datetime.now()
+    created_at = datetime.now(ZoneInfo("Europe/Berlin"))
     map_count = 0
     parameter_map_counts = {}
 
@@ -2128,13 +2091,8 @@ def main():
                 daily_gdf = create_geodata(daily_data)
 
                 regional_daily, germany_daily = calculate_regional_values(
-                    latest_run,
-                    state_normals,
-                    germany_normal,
                     state_names,
-                    parameter,
                     parameter_config,
-                    forecast_date,
                     daily_data
                 )
 
