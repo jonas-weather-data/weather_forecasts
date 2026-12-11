@@ -538,18 +538,18 @@ def calculate_station_deviations(
     ]
 
     valid_values = int(result["deviation"].notna().sum())
-    if valid_values == 0:
-        raise ValueError(
-            f"Für {date_string} gibt es bei {parameter} keine Stationen "
-            "mit gültigem Klimavergleich."
-        )
-
     missing_values = len(result) - valid_values
     if missing_values:
         log(
             f"Hinweis {date_string} ({parameter}): Für {missing_values} von "
             f"{len(result)} Stationen ist kein gültiger Kartenwert vorhanden "
             "(fehlende Normale oder bei Prozentwerten Klimamittel <= 0)."
+        )
+    if valid_values == 0:
+        log(
+            f"Hinweis {date_string} ({parameter}): Keine gültigen "
+            "Stationsvergleiche; die Karte wird ersatzweise aus den "
+            "Bundeslandwerten interpoliert, sofern diese vorliegen."
         )
 
     result["latitude"] = to_numeric(result["latitude"])
@@ -732,7 +732,7 @@ def prepare_interpolation_grid(germany, resolution_x=400, resolution_y=500):
 
 def interpolate(gdf, interpolation_grid, cache_key):
     valid = gdf[gdf["deviation"].notna()].copy()
-    if len(valid) < 3:
+    if valid.empty:
         return None
 
     # Stabile Reihenfolge: derselbe Stationssatz erzeugt denselben Cache-Schlüssel.
@@ -1310,6 +1310,69 @@ class MapRenderer:
             "Stationslabels vorbereitet."
         )
 
+    def create_regional_interpolation_points(self, regional_means):
+        """Erzeugt Stützpunkte aus Bundeslandwerten als Fallback ohne Stationen."""
+        name_columns = [
+            column for column in (
+                "NAME_1", "VARNAME_1", "NL_NAME_1", "name", "NAME_1_DE"
+            )
+            if column in self.germany.columns
+        ]
+        if not name_columns:
+            log(
+                "Keine Stationswerte und keine bekannte Bundesland-Namensspalte "
+                "in der Deutschland-Geometrie für die Ersatzinterpolation gefunden."
+            )
+            return gpd.GeoDataFrame(
+                columns=["station_id", "name", "bundesland", "latitude", "longitude", "deviation", "geometry"],
+                geometry="geometry",
+                crs=self.germany.crs
+            )
+
+        targets = {
+            normalize_text(state): float(value)
+            for state, value in regional_means.items()
+            if pd.notna(value) and np.isfinite(float(value))
+        }
+        rows = []
+        for _, state_row in self.germany.iterrows():
+            aliases = set()
+            for column in name_columns:
+                raw_name = state_row.get(column)
+                if pd.isna(raw_name):
+                    continue
+                for alias in str(raw_name).replace("|", ";").split(";"):
+                    aliases.add(normalize_text(alias))
+
+            matching_state = next(
+                (state for state in targets if state in aliases),
+                None
+            )
+            if matching_state is None:
+                continue
+
+            point = state_row.geometry.representative_point()
+            rows.append({
+                "station_id": f"regional:{matching_state}",
+                "name": matching_state,
+                "bundesland": matching_state,
+                "latitude": point.y,
+                "longitude": point.x,
+                "deviation": targets[matching_state],
+                "geometry": point
+            })
+
+        fallback = gpd.GeoDataFrame(
+            rows,
+            geometry="geometry",
+            crs=self.germany.crs
+        )
+        log(
+            f"Regionale Ersatzinterpolation: {len(fallback)} "
+            "Bundesland-Stützpunkte mit gültigen Werten."
+        )
+        return fallback
+
     def save(
         self,
         gdf,
@@ -1338,17 +1401,41 @@ class MapRenderer:
         )
 
         valid = map_gdf[map_gdf["deviation"].notna()].copy()
-        if len(valid) < 3:
-            raise ValueError(
-                f"Für {parameter_config['name']} am {forecast_date} stehen "
-                f"nur {len(valid)} gültige Stationswerte zur Interpolation bereit."
+        interpolation_gdf = map_gdf
+        current_values = {
+            str(row["station_id"]): float(row["deviation"])
+            for _, row in valid.iterrows()
+        }
+
+        if valid.empty:
+            interpolation_gdf = self.create_regional_interpolation_points(
+                regional_means
+            )
+            current_values = {}
+            if interpolation_gdf.empty:
+                raise ValueError(
+                    f"Für {parameter_config['name']} am {forecast_date} gibt es "
+                    "weder gültige Stationswerte noch verwendbare Bundeslandwerte "
+                    "für eine flächendeckende Interpolation."
+                )
+        elif len(valid) < 3:
+            log(
+                f"Hinweis: Für {parameter_config['name']} am {forecast_date} "
+                f"stehen nur {len(valid)} gültige Stationswerte bereit; "
+                "die Interpolation wird trotzdem durchgeführt."
             )
 
+        interpolation_valid = interpolation_gdf[
+            interpolation_gdf["deviation"].notna()
+        ]
         interpolation_key = tuple(
-            valid["station_id"].astype(str).sort_values(kind="mergesort").tolist()
+            interpolation_valid["station_id"]
+            .astype(str)
+            .sort_values(kind="mergesort")
+            .tolist()
         )
         interpolation = interpolate(
-            map_gdf,
+            interpolation_gdf,
             self.interpolation_grid,
             interpolation_key
         )
@@ -1363,11 +1450,6 @@ class MapRenderer:
         norm, _, _, _ = get_scale(parameter_config, cumulative)
         self.mesh.set_cmap(cmap)
         self.mesh.set_norm(norm)
-
-        current_values = {
-            str(row["station_id"]): float(row["deviation"])
-            for _, row in valid.iterrows()
-        }
         for station_id, artist in self.label_artists.items():
             value = current_values.get(station_id)
             if value is None or not np.isfinite(value):
