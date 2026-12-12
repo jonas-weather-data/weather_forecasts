@@ -45,15 +45,14 @@ jobs:
 
           find_recent_run_id() {
             local workflow_id="$1"
-            local event_name="$2"
-            local since="$3"
+            local since="$2"
             local response run_id attempt
 
-            for attempt in $(seq 1 60); do
+            for attempt in $(seq 1 120); do
               response=$(gh api \
-                "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=${event_name}&per_page=50")
+                "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=100")
               run_id=$(jq -r --arg since "$since" \
-                '[.workflow_runs[] | select(.created_at >= $since)] | sort_by(.created_at) | first | .id // empty' \
+                '[.workflow_runs[] | select(.created_at >= $since)] | sort_by(.created_at) | last | .id // empty' \
                 <<< "$response")
 
               if [[ -n "$run_id" ]]; then
@@ -71,7 +70,6 @@ jobs:
             local run_id="$1"
             local label="$2"
             local response status conclusion attempt
-            RUN_UPDATED_AT=""
 
             echo "Warte auf Abschluss: ${label} (Run ${run_id})"
             for attempt in $(seq 1 720); do
@@ -80,10 +78,13 @@ jobs:
               conclusion=$(jq -r '.conclusion // empty' <<< "$response")
 
               if [[ "$status" == "completed" ]]; then
-                RUN_UPDATED_AT=$(jq -r '.updated_at' <<< "$response")
                 echo "${label}: ${conclusion}"
-                [[ "$conclusion" == "success" ]]
-                return $?
+                if [[ "$conclusion" == "success" ]]; then
+                  return 0
+                fi
+                echo "Fehlerhafter Workflow-Run: https://github.com/${GH_REPO}/actions/runs/${run_id}"
+                gh run view "$run_id" --repo "$GH_REPO" --log-failed || true
+                return 1
               fi
 
               if (( attempt % 6 == 0 )); then
@@ -93,7 +94,28 @@ jobs:
             done
 
             echo "Zeitüberschreitung beim Warten auf ${label}."
+            echo "Run: https://github.com/${GH_REPO}/actions/runs/${run_id}"
             return 124
+          }
+
+          dispatch_and_wait() {
+            local workflow_id="$1"
+            local label="$2"
+            local dispatch_started run_id
+
+            dispatch_started=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+            echo "Starte ${label} (Workflow-ID ${workflow_id}) ..."
+
+            gh api --method POST \
+              "repos/${GH_REPO}/actions/workflows/${workflow_id}/dispatches" \
+              -f ref=main >/dev/null
+
+            if ! run_id=$(find_recent_run_id "$workflow_id" "$dispatch_started"); then
+              echo "Kein gestarteter Run gefunden: ${label}"
+              return 1
+            fi
+
+            wait_for_run "$run_id" "$label"
           }
 
           models=(
@@ -143,37 +165,14 @@ jobs:
               continue
             fi
 
-            dispatch_started=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-            echo "Starte Prognose-Workflow (ID ${forecast_id}) ..."
-
-            if ! gh api --method POST \
-              "repos/${GH_REPO}/actions/workflows/${forecast_id}/dispatches" \
-              -f ref=main >/dev/null; then
-              echo "Start fehlgeschlagen: ${forecast_name}"
-              failures+=("${forecast_name}: Start fehlgeschlagen")
-              continue
-            fi
-
-            if ! forecast_run_id=$(find_recent_run_id "$forecast_id" "workflow_dispatch" "$dispatch_started"); then
-              echo "Kein gestarteter Prognose-Run gefunden: ${forecast_name}"
-              failures+=("${forecast_name}: Run nicht gefunden")
-              continue
-            fi
-
-            if ! wait_for_run "$forecast_run_id" "$forecast_name"; then
+            if ! dispatch_and_wait "$forecast_id" "$forecast_name"; then
               failures+=("${forecast_name}: nicht erfolgreich abgeschlossen")
               continue
             fi
 
-            echo "Prognose erfolgreich. Warte auf automatisch ausgelöste Abweichungskarten ..."
+            echo "Prognose erfolgreich. Starte jetzt die passende Abweichungs-Action direkt per workflow_dispatch."
 
-            if ! deviation_run_id=$(find_recent_run_id "$deviation_id" "workflow_run" "$RUN_UPDATED_AT"); then
-              echo "Kein automatisch gestarteter Abweichungs-Run gefunden: ${deviation_name}"
-              failures+=("${deviation_name}: workflow_run nicht gefunden")
-              continue
-            fi
-
-            if ! wait_for_run "$deviation_run_id" "$deviation_name"; then
+            if ! dispatch_and_wait "$deviation_id" "$deviation_name"; then
               failures+=("${deviation_name}: nicht erfolgreich abgeschlossen")
               continue
             fi
