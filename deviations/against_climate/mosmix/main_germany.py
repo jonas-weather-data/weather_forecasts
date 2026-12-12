@@ -166,24 +166,16 @@ def normalize_station_ids(values):
 
 
 def select_run_statistics(latest_run):
-    """Wählt je Parameter und Datensatztyp die tatsächliche Tagesstatistik.
+    """Wählt die zur jeweiligen MOSMIX-Datensatzart passende Statistik.
 
-    Das Archiv kann bei Tagesaggregaten (insbesondere SunD1) statt 'value'
-    beispielsweise 'sum' oder 'total' führen. Ein hartes Filtern auf 'value'
-    würde dann sämtliche Stations- und Regionalwerte verwerfen.
+    MOSMIX speichert Stationswerte mit statistic='station'. Für Bundesländer
+    und Deutschland existieren dagegen jeweils max, mean und min. Für den
+    Vergleich mit den Klimamitteln wird bei diesen Regionaldatensätzen
+    ausschließlich statistic='mean' verwendet.
     """
     if "statistic" not in latest_run.columns:
         return latest_run
 
-    preferred = (
-        "value",
-        "sum",
-        "total",
-        "daily_sum",
-        "daily_total",
-        "accumulation",
-        "accumulated"
-    )
     selected_groups = []
 
     for (parameter, record_type), group in latest_run.groupby(
@@ -206,23 +198,36 @@ def select_run_statistics(latest_run):
             )
             continue
 
-        selected = next((name for name in preferred if name in available), None)
+        if record_type == "station":
+            preferred = ("station", "value")
+        elif record_type in ("bundesland", "germany", "deutschland"):
+            preferred = ("mean",)
+        else:
+            preferred = ()
+
+        selected = next(
+            (name for name in preferred if name in available),
+            None
+        )
         if selected is None and len(available) == 1:
             selected = next(iter(available))
         if selected is None:
             raise ValueError(
-                f"Mehrere nicht eindeutige Statistikkennungen für "
+                f"Keine eindeutige passende Statistik für "
                 f"{parameter}/{record_type}: {sorted(available)}. "
-                "Die Daten werden nicht stillschweigend verworfen."
+                "Für Bundesland- und Deutschlandwerte wird 'mean' erwartet; "
+                "Stationswerte verwenden 'station'."
             )
 
         selected_group = group[
             group["statistic"].astype("string").str.strip().str.casefold() == selected
         ].copy()
         selected_groups.append(selected_group)
+        ignored = sorted(available - {selected})
         log(
             f"Statistik ausgewählt {parameter}/{record_type}: {selected} "
-            f"({len(selected_group)} Datensätze; vorhanden: {sorted(available)})."
+            f"({len(selected_group)} Datensätze; vorhanden: {sorted(available)}; "
+            f"ignoriert: {ignored})."
         )
 
     if not selected_groups:
