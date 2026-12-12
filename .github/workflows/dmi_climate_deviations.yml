@@ -1,0 +1,141 @@
+name: DMI HARMONIE Climate Deviation Maps
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+
+  repository_dispatch:
+    types:
+      - dmi-update
+
+  workflow_run:
+    workflows:
+      - DMI HARMONIE DINI Forecast Maps
+    types:
+      - completed
+    branches:
+      - main
+
+concurrency:
+  group: dmi-harmonie-climate-deviations
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'repository_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Python-Abhängigkeiten installieren
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Quelldateien prüfen
+        run: |
+          set -euo pipefail
+
+          CLIMATE_FILE="deviations/against_climate/mittelwerte.csv"
+          ARCHIVE_DIR="dmi/code/dmi_archive"
+          SHAPEFILE="dmi/code/gadm41_DEU_1.json"
+
+          if [ ! -f "$CLIMATE_FILE" ]; then
+            echo "Klimadatei fehlt: $CLIMATE_FILE"
+            exit 1
+          fi
+
+          if [ ! -d "$ARCHIVE_DIR" ] || ! find "$ARCHIVE_DIR" -maxdepth 1 -type f -name 'dmi_????-??.csv.gz' | grep -q .; then
+            echo "Kein DMI-Monatsarchiv in $ARCHIVE_DIR vorhanden."
+            exit 1
+          fi
+
+          if [ ! -f "$SHAPEFILE" ]; then
+            echo "Deutschland-Geometrie fehlt: $SHAPEFILE"
+            exit 1
+          fi
+
+          echo "Klimadatei, DMI-Archiv und Deutschland-Geometrie gefunden."
+
+      - name: DMI-HARMONIE-Abweichungskarten gegen Klimamittel erstellen
+        run: |
+          python -u deviations/against_climate/dmi-harmonie/main_germany.py
+
+      - name: Erzeugte Karten prüfen
+        run: |
+          set -euo pipefail
+
+          OUTPUT_DIR="deviations/against_climate/dmi-harmonie/dmi_maps"
+
+          if [ ! -d "$OUTPUT_DIR" ]; then
+            echo "Ausgabeverzeichnis fehlt: $OUTPUT_DIR"
+            exit 1
+          fi
+
+          map_count=$(find "$OUTPUT_DIR" -maxdepth 1 -type f -name '*.png' | wc -l)
+          if [ "$map_count" -eq 0 ]; then
+            echo "Keine Abweichungskarten erzeugt."
+            exit 1
+          fi
+
+          echo "$map_count Abweichungskarten erfolgreich erzeugt."
+          ls -lh "$OUTPUT_DIR"
+
+      - name: Git konfigurieren
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Abweichungskarten committen und pushen
+        run: |
+          set -euo pipefail
+
+          git add -f -A -- deviations/against_climate/dmi-harmonie/dmi_maps/
+
+          if git diff --cached --quiet; then
+            echo "Keine Änderungen an den DMI-Abweichungskarten."
+            exit 0
+          fi
+
+          git commit -m "DMI HARMONIE Klimamittel-Abweichungskarten aktualisieren"
+          branch="${GITHUB_REF_NAME}"
+
+          for attempt in 1 2 3 4 5; do
+            echo "Push-Versuch ${attempt}/5 ..."
+            git fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+
+            if ! git rebase -X theirs "refs/remotes/origin/${branch}"; then
+              echo "Rebase fehlgeschlagen. Abbruch statt Änderungen zu überschreiben."
+              git rebase --abort || true
+              exit 1
+            fi
+
+            if git push origin "HEAD:refs/heads/${branch}"; then
+              echo "DMI-Abweichungskarten erfolgreich auf GitHub übertragen."
+              exit 0
+            fi
+
+            echo "Push abgelehnt; aktueller Remote-Stand wird erneut integriert."
+            sleep $((attempt * 2))
+          done
+
+          echo "Push nach fünf Versuchen fehlgeschlagen."
+          exit 1
