@@ -1,0 +1,78 @@
+name: Wettermodell-Steuerung
+
+on:
+  repository_dispatch:
+    types:
+      - weather-schedule-tick
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Passenden Modell-Workflow starten
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          hour=$(TZ=Europe/Berlin date +%H)
+          minute=$(TZ=Europe/Berlin date +%M)
+
+          if (( minute >= 10 && minute <= 29 )); then
+            slot_minute="10"
+          elif (( minute >= 40 && minute <= 59 )); then
+            slot_minute="40"
+          else
+            echo "Kein gültiges Startfenster: ${hour}:${minute}."
+            exit 0
+          fi
+
+          slot="${hour}:${slot_minute}"
+
+          case "$slot" in
+            05:10) workflow_names=("DWD ICON-D2 Forecast Maps") ;;
+            05:40) workflow_names=("DWD MOSMIX Forecast Maps" "MOSMIX Forecast Maps") ;;
+            06:10) workflow_names=("DMI HARMONIE DINI Forecast Maps") ;;
+            06:40) workflow_names=("ALADIN Forecast Maps") ;;
+            07:10) workflow_names=("DWD ICON-EU Forecast Maps") ;;
+            07:40) workflow_names=("DWD ICON Global Forecast Maps") ;;
+            08:10) workflow_names=("GEM Forecast Maps") ;;
+            08:40) workflow_names=("GFS Forecast Maps") ;;
+            09:10) workflow_names=("ECMWF AIFS Forecast Maps") ;;
+            09:40) workflow_names=("UKMO Forecast Maps") ;;
+            10:10) workflow_names=("ECMWF IFS Forecast Maps") ;;
+            *)
+              echo "Für ${slot} ist kein Modell-Workflow vorgesehen."
+              exit 0
+              ;;
+          esac
+
+          workflow_id=""
+
+          for workflow_name in "${workflow_names[@]}"; do
+            workflow_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows" \
+              --paginate \
+              --jq ".workflows[] | select(.name == \"${workflow_name}\" and .state == \"active\") | .id" \
+              | head -n 1)
+
+            if [[ -n "$workflow_id" ]]; then
+              break
+            fi
+          done
+
+          if [[ -z "$workflow_id" ]]; then
+            echo "Kein aktiver passender Workflow gefunden: ${workflow_names[*]}"
+            exit 1
+          fi
+
+          echo "Starte ${workflow_name} für ${slot} MEZ/MESZ (Workflow-ID ${workflow_id})."
+
+          gh api --method POST \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow_id}/dispatches" \
+            -f ref=main
+
+          echo "Workflow erfolgreich zum Start angefordert."
