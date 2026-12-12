@@ -1,0 +1,195 @@
+name: Wettermodelle – kompletter Testlauf
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: weather-model-test-run
+  cancel-in-progress: false
+
+jobs:
+  run-all-models:
+    name: Alle 11 Modelle samt Abweichungskarten nacheinander
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Alle Modell-Workflows nacheinander ausführen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          echo "Lade die aktiven GitHub-Workflows ..."
+          workflow_list=$(gh api --paginate "repos/${GH_REPO}/actions/workflows?per_page=100" \
+            --jq '.workflows[] | [.id, .name, .state] | @tsv')
+
+          find_workflow_id() {
+            local candidate id
+            for candidate in "$@"; do
+              id=$(awk -F '\t' -v wanted="$candidate" \
+                '$2 == wanted && $3 == "active" { print $1; exit }' <<< "$workflow_list")
+              if [[ -n "$id" ]]; then
+                printf '%s\n' "$id"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          find_recent_run_id() {
+            local workflow_id="$1"
+            local event_name="$2"
+            local since="$3"
+            local response run_id attempt
+
+            for attempt in $(seq 1 60); do
+              response=$(gh api \
+                "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=${event_name}&per_page=50")
+              run_id=$(jq -r --arg since "$since" \
+                '[.workflow_runs[] | select(.created_at >= $since)] | sort_by(.created_at) | first | .id // empty' \
+                <<< "$response")
+
+              if [[ -n "$run_id" ]]; then
+                printf '%s\n' "$run_id"
+                return 0
+              fi
+
+              sleep 5
+            done
+
+            return 1
+          }
+
+          wait_for_run() {
+            local run_id="$1"
+            local label="$2"
+            local response status conclusion attempt
+            RUN_UPDATED_AT=""
+
+            echo "Warte auf Abschluss: ${label} (Run ${run_id})"
+            for attempt in $(seq 1 720); do
+              response=$(gh api "repos/${GH_REPO}/actions/runs/${run_id}")
+              status=$(jq -r '.status' <<< "$response")
+              conclusion=$(jq -r '.conclusion // empty' <<< "$response")
+
+              if [[ "$status" == "completed" ]]; then
+                RUN_UPDATED_AT=$(jq -r '.updated_at' <<< "$response")
+                echo "${label}: ${conclusion}"
+                [[ "$conclusion" == "success" ]]
+                return $?
+              fi
+
+              if (( attempt % 6 == 0 )); then
+                echo "${label}: noch ${status} ..."
+              fi
+              sleep 10
+            done
+
+            echo "Zeitüberschreitung beim Warten auf ${label}."
+            return 124
+          }
+
+          models=(
+            "DWD ICON-D2 Forecast Maps|DWD ICON-D2 Climate Deviation Maps"
+            "DWD MOSMIX Forecast Maps|MOSMIX Climate Deviation Maps"
+            "DMI HARMONIE DINI Forecast Maps|DMI HARMONIE Climate Deviation Maps"
+            "ALADIN Forecast Maps|ALADIN Climate Deviation Maps"
+            "DWD ICON-EU Forecast Maps|DWD ICON-EU Climate Deviation Maps"
+            "DWD ICON Global Forecast Maps|DWD ICON Global Climate Deviation Maps"
+            "GEM Forecast Maps|GEM Climate Deviation Maps"
+            "GFS Forecast Maps|GFS Climate Deviation Maps"
+            "ECMWF AIFS Forecast Maps|ECMWF AIFS Climate Deviation Maps"
+            "UKMO Forecast Maps|UKMO Climate Deviation Maps"
+            "ECMWF IFS Forecast Maps|ECMWF IFS Climate Deviation Maps"
+          )
+
+          failures=()
+          model_number=0
+
+          for model in "${models[@]}"; do
+            model_number=$((model_number + 1))
+            IFS='|' read -r forecast_name deviation_name <<< "$model"
+
+            echo
+            echo "============================================================"
+            echo "Modell ${model_number}/11: ${forecast_name}"
+            echo "============================================================"
+
+            if [[ "$forecast_name" == "DWD MOSMIX Forecast Maps" ]]; then
+              if ! forecast_id=$(find_workflow_id \
+                "DWD MOSMIX Forecast Maps" "MOSMIX Forecast Maps"); then
+                echo "Prognose-Workflow nicht gefunden: MOSMIX"
+                failures+=("MOSMIX: Prognose-Workflow nicht gefunden")
+                continue
+              fi
+            else
+              if ! forecast_id=$(find_workflow_id "$forecast_name"); then
+                echo "Prognose-Workflow nicht gefunden: ${forecast_name}"
+                failures+=("${forecast_name}: Workflow nicht gefunden")
+                continue
+              fi
+            fi
+
+            if ! deviation_id=$(find_workflow_id "$deviation_name"); then
+              echo "Abweichungs-Workflow nicht gefunden: ${deviation_name}"
+              failures+=("${deviation_name}: Workflow nicht gefunden")
+              continue
+            fi
+
+            dispatch_started=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+            echo "Starte Prognose-Workflow (ID ${forecast_id}) ..."
+
+            if ! gh api --method POST \
+              "repos/${GH_REPO}/actions/workflows/${forecast_id}/dispatches" \
+              -f ref=main >/dev/null; then
+              echo "Start fehlgeschlagen: ${forecast_name}"
+              failures+=("${forecast_name}: Start fehlgeschlagen")
+              continue
+            fi
+
+            if ! forecast_run_id=$(find_recent_run_id "$forecast_id" "workflow_dispatch" "$dispatch_started"); then
+              echo "Kein gestarteter Prognose-Run gefunden: ${forecast_name}"
+              failures+=("${forecast_name}: Run nicht gefunden")
+              continue
+            fi
+
+            if ! wait_for_run "$forecast_run_id" "$forecast_name"; then
+              failures+=("${forecast_name}: nicht erfolgreich abgeschlossen")
+              continue
+            fi
+
+            echo "Prognose erfolgreich. Warte auf automatisch ausgelöste Abweichungskarten ..."
+
+            if ! deviation_run_id=$(find_recent_run_id "$deviation_id" "workflow_run" "$RUN_UPDATED_AT"); then
+              echo "Kein automatisch gestarteter Abweichungs-Run gefunden: ${deviation_name}"
+              failures+=("${deviation_name}: workflow_run nicht gefunden")
+              continue
+            fi
+
+            if ! wait_for_run "$deviation_run_id" "$deviation_name"; then
+              failures+=("${deviation_name}: nicht erfolgreich abgeschlossen")
+              continue
+            fi
+
+            echo "Modell ${model_number}/11 vollständig erfolgreich: ${forecast_name} + ${deviation_name}"
+          done
+
+          echo
+          echo "============================================================"
+          echo "TESTLAUF BEENDET"
+          echo "============================================================"
+
+          if (( ${#failures[@]} > 0 )); then
+            echo "Folgende Schritte waren nicht erfolgreich:"
+            printf ' - %s\n' "${failures[@]}"
+            exit 1
+          fi
+
+          echo "Alle 11 Prognose-Workflows und alle 11 Abweichungs-Workflows waren erfolgreich."
