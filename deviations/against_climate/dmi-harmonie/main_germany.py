@@ -32,10 +32,10 @@ BASE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BASE_DIR.parents[2]
 
 CLIMATE_FILE = BASE_DIR.parent / "mittelwerte.csv"
-DMI_ARCHIVE_DIR = REPO_ROOT / "dmi" / "code" / "dmi_archive"
-SHAPEFILE = REPO_ROOT / "dmi" / "code" / "gadm41_DEU_1.json"
+DMI_ARCHIVE_DIR = REPO_ROOT / "dmi-harmonie" / "code" / "dmi_archive"
+SHAPEFILE = REPO_ROOT / "dmi-harmonie" / "code" / "gadm41_DEU_1.json"
 
-# Bewusst getrennt von dmi/code/dmi_maps.
+# Bewusst getrennt von dmi-harmonie/code/dmi_maps.
 OUTPUT_DIR = BASE_DIR / "dmi_maps"
 
 CLIMATE_PERIOD = "1991–2020"
