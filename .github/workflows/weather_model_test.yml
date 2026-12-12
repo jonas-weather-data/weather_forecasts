@@ -32,27 +32,38 @@ jobs:
 
           find_workflow_id() {
             local candidate id
+
             for candidate in "$@"; do
               id=$(awk -F '\t' -v wanted="$candidate" \
                 '$2 == wanted && $3 == "active" { print $1; exit }' <<< "$workflow_list")
+
               if [[ -n "$id" ]]; then
                 printf '%s\n' "$id"
                 return 0
               fi
             done
+
             return 1
           }
 
-          find_recent_run_id() {
+          get_latest_run_id() {
             local workflow_id="$1"
-            local since="$2"
+
+            gh api \
+              "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=1" \
+              --jq '.workflow_runs[0].id // 0'
+          }
+
+          wait_for_new_run() {
+            local workflow_id="$1"
+            local previous_run_id="$2"
             local response run_id attempt
 
             for attempt in $(seq 1 120); do
               response=$(gh api \
                 "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=100")
-              run_id=$(jq -r --arg since "$since" \
-                '[.workflow_runs[] | select(.created_at >= $since)] | sort_by(.created_at) | last | .id // empty' \
+              run_id=$(jq -r --argjson previous "$previous_run_id" \
+                '[.workflow_runs[] | select(.id > $previous)] | first | .id // empty' \
                 <<< "$response")
 
               if [[ -n "$run_id" ]]; then
@@ -63,6 +74,7 @@ jobs:
               sleep 5
             done
 
+            echo "Kein neuer Run für Workflow-ID ${workflow_id} gefunden."
             return 1
           }
 
@@ -72,6 +84,7 @@ jobs:
             local response status conclusion attempt
 
             echo "Warte auf Abschluss: ${label} (Run ${run_id})"
+
             for attempt in $(seq 1 720); do
               response=$(gh api "repos/${GH_REPO}/actions/runs/${run_id}")
               status=$(jq -r '.status' <<< "$response")
@@ -79,42 +92,40 @@ jobs:
 
               if [[ "$status" == "completed" ]]; then
                 echo "${label}: ${conclusion}"
+
                 if [[ "$conclusion" == "success" ]]; then
                   return 0
                 fi
-                echo "Fehlerhafter Workflow-Run: https://github.com/${GH_REPO}/actions/runs/${run_id}"
-                gh run view "$run_id" --repo "$GH_REPO" --log-failed || true
+
+                echo "Workflow fehlgeschlagen: https://github.com/${GH_REPO}/actions/runs/${run_id}"
                 return 1
               fi
 
               if (( attempt % 6 == 0 )); then
                 echo "${label}: noch ${status} ..."
               fi
-              sleep 10
+
+              sleep 5
             done
 
             echo "Zeitüberschreitung beim Warten auf ${label}."
             echo "Run: https://github.com/${GH_REPO}/actions/runs/${run_id}"
-            return 124
+            return 1
           }
 
-          dispatch_and_wait() {
+          run_workflow() {
             local workflow_id="$1"
             local label="$2"
-            local dispatch_started run_id
+            local previous_run_id run_id
 
-            dispatch_started=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+            previous_run_id=$(get_latest_run_id "$workflow_id")
+
             echo "Starte ${label} (Workflow-ID ${workflow_id}) ..."
-
             gh api --method POST \
               "repos/${GH_REPO}/actions/workflows/${workflow_id}/dispatches" \
               -f ref=main >/dev/null
 
-            if ! run_id=$(find_recent_run_id "$workflow_id" "$dispatch_started"); then
-              echo "Kein gestarteter Run gefunden: ${label}"
-              return 1
-            fi
-
+            run_id=$(wait_for_new_run "$workflow_id" "$previous_run_id") || return 1
             wait_for_run "$run_id" "$label"
           }
 
@@ -145,39 +156,39 @@ jobs:
             echo "============================================================"
 
             if [[ "$forecast_name" == "DWD MOSMIX Forecast Maps" ]]; then
-              if ! forecast_id=$(find_workflow_id \
-                "DWD MOSMIX Forecast Maps" "MOSMIX Forecast Maps"); then
+              forecast_id=$(find_workflow_id \
+                "DWD MOSMIX Forecast Maps" "MOSMIX Forecast Maps") || {
                 echo "Prognose-Workflow nicht gefunden: MOSMIX"
                 failures+=("MOSMIX: Prognose-Workflow nicht gefunden")
                 continue
-              fi
+              }
             else
-              if ! forecast_id=$(find_workflow_id "$forecast_name"); then
+              forecast_id=$(find_workflow_id "$forecast_name") || {
                 echo "Prognose-Workflow nicht gefunden: ${forecast_name}"
                 failures+=("${forecast_name}: Workflow nicht gefunden")
                 continue
-              fi
+              }
             fi
 
-            if ! deviation_id=$(find_workflow_id "$deviation_name"); then
+            deviation_id=$(find_workflow_id "$deviation_name") || {
               echo "Abweichungs-Workflow nicht gefunden: ${deviation_name}"
               failures+=("${deviation_name}: Workflow nicht gefunden")
               continue
-            fi
+            }
 
-            if ! dispatch_and_wait "$forecast_id" "$forecast_name"; then
+            if ! run_workflow "$forecast_id" "$forecast_name"; then
               failures+=("${forecast_name}: nicht erfolgreich abgeschlossen")
               continue
             fi
 
-            echo "Prognose erfolgreich. Starte jetzt die passende Abweichungs-Action direkt per workflow_dispatch."
+            echo "Prognose erfolgreich. Starte die passenden Abweichungskarten."
 
-            if ! dispatch_and_wait "$deviation_id" "$deviation_name"; then
+            if ! run_workflow "$deviation_id" "$deviation_name"; then
               failures+=("${deviation_name}: nicht erfolgreich abgeschlossen")
               continue
             fi
 
-            echo "Modell ${model_number}/11 vollständig erfolgreich: ${forecast_name} + ${deviation_name}"
+            echo "Modell ${model_number}/11 vollständig abgeschlossen."
           done
 
           echo
