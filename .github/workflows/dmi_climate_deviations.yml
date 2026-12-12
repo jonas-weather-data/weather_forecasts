@@ -55,8 +55,8 @@ jobs:
           set -euo pipefail
 
           CLIMATE_FILE="deviations/against_climate/mittelwerte.csv"
-          ARCHIVE_DIR="dmi/code/dmi_archive"
-          SHAPEFILE="dmi/code/gadm41_DEU_1.json"
+          ARCHIVE_DIR="dmi-harmonie/code/dmi_archive"
+          SHAPEFILE="dmi-harmonie/code/gadm41_DEU_1.json"
 
           if [ ! -f "$CLIMATE_FILE" ]; then
             echo "Klimadatei fehlt: $CLIMATE_FILE"
