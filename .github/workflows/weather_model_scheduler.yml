@@ -2,13 +2,18 @@ name: Wettermodelle – täglicher Gesamtablauf
 
 on:
   workflow_dispatch:
+    inputs:
+      cycle:
+        description: Optional morgen oder abend (sonst Erkennung anhand der Berliner Uhrzeit)
+        required: false
+        type: string
   repository_dispatch:
     types:
       - weather-schedule-tick
 
 permissions:
   actions: write
-  contents: read
+  contents: write
 
 concurrency:
   group: weather-model-daily-sequence
@@ -21,13 +26,44 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Git konfigurieren
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
       - name: Alle 22 Modell-Workflows mit mindestens 15 Minuten Startabstand ausführen
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          CYCLE_INPUT: ${{ github.event.client_payload.cycle || github.event.inputs.cycle || '' }}
         shell: bash
         run: |
           set -Eeuo pipefail
+
+          if [[ -n "$CYCLE_INPUT" ]]; then
+            cycle="$CYCLE_INPUT"
+          else
+            local_hour=$(TZ=Europe/Berlin date +%H)
+            if (( 10#$local_hour < 12 )); then
+              cycle="morgen"
+            else
+              cycle="abend"
+            fi
+          fi
+
+          if [[ "$cycle" != "morgen" && "$cycle" != "abend" ]]; then
+            echo "Ungültiger Tageslauf: $cycle (erlaubt: morgen oder abend)."
+            exit 1
+          fi
+
+          echo "Ausgewählter Tageslauf: ${cycle}"
 
           echo "Lade die aktiven GitHub-Workflows ..."
           workflow_list=$(gh api --paginate "repos/${GH_REPO}/actions/workflows?per_page=100" \
@@ -49,22 +85,160 @@ jobs:
             return 1
           }
 
+          git_sync_main() {
+            git fetch origin main || return 1
+            git reset --hard origin/main || return 1
+          }
+
+          commit_paths() {
+            local message="$1"
+            shift
+            local attempt
+
+            git add -f -A -- "$@" || return 1
+
+            if git diff --cached --quiet; then
+              echo "Keine Änderungen für diesen Sicherungsschritt."
+              return 0
+            fi
+
+            git commit -m "$message" || return 1
+
+            for attempt in 1 2 3 4 5; do
+              echo "Push-Versuch ${attempt}/5 ..."
+              git fetch origin main || return 1
+
+              if ! git rebase -X theirs origin/main; then
+                echo "Rebase fehlgeschlagen."
+                git rebase --abort || true
+                return 1
+              fi
+
+              if git push origin HEAD:main; then
+                echo "Sicherung erfolgreich auf GitHub übertragen."
+                return 0
+              fi
+
+              echo "Push abgelehnt; aktueller Remote-Stand wird erneut integriert."
+              sleep $((attempt * 2))
+            done
+
+            echo "Push nach fünf Versuchen fehlgeschlagen."
+            return 1
+          }
+
+          restore_cycle_archive() {
+            local archive_dir="$1"
+            local cycle_dir="${archive_dir}/${cycle}"
+            local root_file cycle_file
+
+            if [[ ! -d "$archive_dir" ]]; then
+              echo "Archivverzeichnis fehlt: $archive_dir"
+              return 1
+            fi
+
+            mkdir -p "$cycle_dir" || return 1
+
+            while IFS= read -r -d '' root_file; do
+              cycle_file="${cycle_dir}/$(basename "$root_file")"
+
+              if [[ -f "$cycle_file" ]]; then
+                cp -f "$cycle_file" "$root_file" || return 1
+              else
+                cp -f "$root_file" "$cycle_file" || return 1
+              fi
+            done < <(
+              find "$archive_dir" -maxdepth 1 -type f \
+                \( -name '*.csv.gz' -o -name '*.csv' \) -print0 | sort -z
+            )
+          }
+
+          save_cycle_archive() {
+            local archive_dir="$1"
+            local cycle_dir="${archive_dir}/${cycle}"
+            local archive_file
+            local archive_files=()
+
+            mapfile -d '' archive_files < <(
+              find "$archive_dir" -maxdepth 1 -type f \
+                \( -name '*.csv.gz' -o -name '*.csv' \) -print0 | sort -z
+            )
+
+            if (( ${#archive_files[@]} == 0 )); then
+              echo "Keine CSV-Archivdateien nach dem Prognoselauf gefunden: $archive_dir"
+              return 1
+            fi
+
+            mkdir -p "$cycle_dir" || return 1
+            find "$cycle_dir" -maxdepth 1 -type f \
+              \( -name '*.csv.gz' -o -name '*.csv' \) -delete || return 1
+
+            for archive_file in "${archive_files[@]}"; do
+              cp -f "$archive_file" "$cycle_dir/" || return 1
+            done
+          }
+
+          snapshot_png_dirs() {
+            local search_root="$1"
+            local description="$2"
+            local map_dir cycle_dir
+            local map_dirs=()
+            local png_files=()
+
+            if [[ ! -d "$search_root" ]]; then
+              echo "Ausgabeverzeichnis fehlt (${description}): $search_root"
+              return 1
+            fi
+
+            mapfile -t map_dirs < <(
+              find "$search_root" -type f -name '*.png' \
+                ! -path '*/morgen/*' ! -path '*/abend/*' \
+                -printf '%h\n' | sort -u
+            )
+
+            if (( ${#map_dirs[@]} == 0 )); then
+              echo "Keine PNG-Karten für die Sicherung gefunden (${description}): $search_root"
+              return 1
+            fi
+
+            for map_dir in "${map_dirs[@]}"; do
+              cycle_dir="${map_dir}/${cycle}"
+              mkdir -p "$cycle_dir" || return 1
+              find "$cycle_dir" -maxdepth 1 -type f -name '*.png' -delete || return 1
+
+              mapfile -t png_files < <(
+                find "$map_dir" -maxdepth 1 -type f -name '*.png' -print | sort
+              )
+
+              if (( ${#png_files[@]} == 0 )); then
+                echo "Keine PNG-Karten im Ausgabeverzeichnis: $map_dir"
+                return 1
+              fi
+
+              cp -f "${png_files[@]}" "$cycle_dir/" || return 1
+              snapshot_paths+=("${cycle_dir}/")
+              echo "${#png_files[@]} ${description}-Karte(n) gesichert: ${cycle_dir}"
+            done
+          }
+
           get_latest_run_id() {
             local workflow_id="$1"
+            local event_name="$2"
 
             gh api \
-              "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=1" \
+              "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=${event_name}&per_page=1" \
               --jq '.workflow_runs[0].id // 0'
           }
 
           wait_for_new_run() {
             local workflow_id="$1"
             local previous_run_id="$2"
+            local event_name="$3"
             local response run_id attempt
 
             for attempt in $(seq 1 120); do
               response=$(gh api \
-                "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=100")
+                "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=${event_name}&per_page=100")
               run_id=$(jq -r --argjson previous "$previous_run_id" \
                 '[.workflow_runs[] | select(.id > $previous)] | sort_by(.id) | first | .id // empty' \
                 <<< "$response")
@@ -77,7 +251,7 @@ jobs:
               sleep 5
             done
 
-            echo "Kein neuer Run für Workflow-ID ${workflow_id} gefunden."
+            echo "Kein neuer Run für Workflow-ID ${workflow_id} gefunden (Event: ${event_name})."
             return 1
           }
 
@@ -140,7 +314,7 @@ jobs:
             local label="$2"
             local previous_run_id run_id
 
-            previous_run_id=$(get_latest_run_id "$workflow_id") || return 1
+            previous_run_id=$(get_latest_run_id "$workflow_id" "workflow_dispatch") || return 1
 
             last_dispatch_epoch=$(date +%s)
             echo "Starte ${label} (Workflow-ID ${workflow_id}) ..."
@@ -152,26 +326,26 @@ jobs:
               return 1
             fi
 
-            if ! run_id=$(wait_for_new_run "$workflow_id" "$previous_run_id"); then
+            if ! run_id=$(wait_for_new_run "$workflow_id" "$previous_run_id" "workflow_dispatch"); then
               echo "Kein gestarteter Run gefunden: ${label}"
               return 1
             fi
 
-            wait_for_run "$run_id" "$label"
+            wait_for_run "$run_id" "$label" || return 1
           }
 
           models=(
-            "DWD ICON-D2 Forecast Maps|DWD ICON-D2 Climate Deviation Maps"
-            "DWD MOSMIX Forecast Maps|MOSMIX Climate Deviation Maps"
-            "DMI HARMONIE DINI Forecast Maps|DMI HARMONIE Climate Deviation Maps"
-            "ALADIN Forecast Maps|ALADIN Climate Deviation Maps"
-            "DWD ICON-EU Forecast Maps|DWD ICON-EU Climate Deviation Maps"
-            "DWD ICON Global Forecast Maps|DWD ICON Global Climate Deviation Maps"
-            "GEM Forecast Maps|GEM Climate Deviation Maps"
-            "GFS Forecast Maps|GFS Climate Deviation Maps"
-            "ECMWF AIFS Forecast Maps|ECMWF AIFS Climate Deviation Maps"
-            "UKMO Forecast Maps|UKMO Climate Deviation Maps"
-            "ECMWF IFS Forecast Maps|ECMWF IFS Climate Deviation Maps"
+            "DWD ICON-D2 Forecast Maps|DWD ICON-D2 Climate Deviation Maps|icon-d2|icon-d2/code/icon_d2_archive|deviations/against_climate/icon-d2"
+            "DWD MOSMIX Forecast Maps|MOSMIX Climate Deviation Maps|mosmix|mosmix/output/germany/forecast_values|deviations/against_climate/mosmix"
+            "DMI HARMONIE DINI Forecast Maps|DMI HARMONIE Climate Deviation Maps|dmi-harmonie|dmi-harmonie/code/dmi_archive|deviations/against_climate/dmi-harmonie"
+            "ALADIN Forecast Maps|ALADIN Climate Deviation Maps|aladin|aladin/code/aladin_archive|deviations/against_climate/aladin"
+            "DWD ICON-EU Forecast Maps|DWD ICON-EU Climate Deviation Maps|icon-eu|icon-eu/code/icon_eu_archive|deviations/against_climate/icon-eu"
+            "DWD ICON Global Forecast Maps|DWD ICON Global Climate Deviation Maps|icon|icon/code/icon_archive|deviations/against_climate/icon"
+            "GEM Forecast Maps|GEM Climate Deviation Maps|gem|gem/code/gem_archive|deviations/against_climate/gem"
+            "GFS Forecast Maps|GFS Climate Deviation Maps|gfs|gfs/code/gfs_archive|deviations/against_climate/gfs"
+            "ECMWF AIFS Forecast Maps|ECMWF AIFS Climate Deviation Maps|aifs|aifs/code/aifs_archive|deviations/against_climate/aifs"
+            "UKMO Forecast Maps|UKMO Climate Deviation Maps|ukmo|ukmo/code/ukmo_archive|deviations/against_climate/ukmo"
+            "ECMWF IFS Forecast Maps|ECMWF IFS Climate Deviation Maps|ifs|ifs/code/ifs_archive|deviations/against_climate/ifs"
           )
 
           failures=()
@@ -179,16 +353,16 @@ jobs:
 
           for model in "${models[@]}"; do
             model_number=$((model_number + 1))
-            IFS='|' read -r forecast_name deviation_name <<< "$model"
+            IFS='|' read -r forecast_name deviation_name model_root archive_dir deviation_root <<< "$model"
 
             echo
             echo "============================================================"
             echo "Modell ${model_number}/11: ${forecast_name}"
+            echo "Tageslauf: ${cycle}"
             echo "============================================================"
 
             if [[ "$forecast_name" == "DWD MOSMIX Forecast Maps" ]]; then
-              forecast_id=$(find_workflow_id \
-                "DWD MOSMIX Forecast Maps" "MOSMIX Forecast Maps") || {
+              forecast_id=$(find_workflow_id "DWD MOSMIX Forecast Maps" "MOSMIX Forecast Maps") || {
                 echo "Prognose-Workflow nicht gefunden: MOSMIX"
                 failures+=("MOSMIX: Prognose-Workflow nicht gefunden")
                 continue
@@ -207,6 +381,21 @@ jobs:
               continue
             }
 
+            if ! git_sync_main; then
+              echo "Aktueller main-Stand konnte nicht geladen werden."
+              exit 1
+            fi
+
+            if ! restore_cycle_archive "$archive_dir"; then
+              failures+=("${forecast_name}: passendes ${cycle}-Archiv konnte nicht bereitgestellt werden")
+              continue
+            fi
+
+            if ! commit_paths "${cycle}-Archiv für ${forecast_name} bereitstellen" "${archive_dir}/"; then
+              failures+=("${forecast_name}: ${cycle}-Archiv konnte nicht bereitgestellt werden")
+              continue
+            fi
+
             wait_for_start_interval
             if ! run_workflow "$forecast_id" "$forecast_name"; then
               failures+=("${forecast_name}: nicht erfolgreich abgeschlossen")
@@ -218,15 +407,60 @@ jobs:
             wait_for_start_interval
             if ! run_workflow "$deviation_id" "$deviation_name"; then
               failures+=("${deviation_name}: nicht erfolgreich abgeschlossen")
+              deviation_success=false
+            else
+              echo "Abweichungskarten erfolgreich abgeschlossen."
+              deviation_success=true
+            fi
+
+            if ! git_sync_main; then
+              echo "Aktueller main-Stand konnte nach dem Modelllauf nicht geladen werden."
+              failures+=("${forecast_name}: Sicherung der ${cycle}-Dateien fehlgeschlagen")
               continue
             fi
 
-            echo "Modell ${model_number}/11 vollständig abgeschlossen."
+            snapshot_paths=()
+
+            if ! save_cycle_archive "$archive_dir"; then
+              failures+=("${forecast_name}: ${cycle}-Archiv konnte nicht gesichert werden")
+              continue
+            fi
+            snapshot_paths+=("${archive_dir}/${cycle}/")
+
+            if ! snapshot_png_dirs "$model_root" "Prognose"; then
+              failures+=("${forecast_name}: Prognosekarten konnten nicht nach ${cycle} kopiert werden")
+              continue
+            fi
+
+            if ! commit_paths "${cycle}-Prognose und Archiv für ${forecast_name} sichern" "${archive_dir}/" "${snapshot_paths[@]}"; then
+              failures+=("${forecast_name}: ${cycle}-Prognosedateien konnten nicht committet werden")
+              continue
+            fi
+
+            if [[ "$deviation_success" == true ]]; then
+              if ! git_sync_main; then
+                failures+=("${deviation_name}: aktueller main-Stand konnte vor der Sicherung nicht geladen werden")
+                continue
+              fi
+
+              snapshot_paths=()
+              if ! snapshot_png_dirs "$deviation_root" "Abweichungs"; then
+                failures+=("${deviation_name}: Abweichungskarten konnten nicht nach ${cycle} kopiert werden")
+                continue
+              fi
+
+              if ! commit_paths "${cycle}-Abweichungskarten für ${deviation_name} sichern" "${snapshot_paths[@]}"; then
+                failures+=("${deviation_name}: ${cycle}-Abweichungskarten konnten nicht committet werden")
+                continue
+              fi
+            fi
+
+            echo "Modell ${model_number}/11 vollständig verarbeitet."
           done
 
           echo
           echo "============================================================"
-          echo "TÄGLICHER MODELLABLAUF BEENDET"
+          echo "TÄGLICHER MODELLABLAUF BEENDET (${cycle})"
           echo "============================================================"
 
           if (( ${#failures[@]} > 0 )); then
@@ -235,4 +469,5 @@ jobs:
             exit 1
           fi
 
-          echo "Alle 11 Prognose-Workflows und alle 11 Abweichungs-Workflows waren erfolgreich."
+          echo "Alle 11 Prognose-Workflows und Abweichungs-Workflows wurden erfolgreich ausgeführt."
+          echo "Die CSV-Archive und PNG-Karten wurden zusätzlich unter morgen/abend gesichert."
