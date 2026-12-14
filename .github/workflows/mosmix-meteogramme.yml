@@ -1,88 +1,134 @@
-name: MOSMIX-Meteogramme
-
-on:
-  workflow_dispatch:
-  schedule:
-    # Täglich 05:35 MEZ im Winter (GitHub Actions verwendet UTC).
-    - cron: "35 4 * * *"
+name: MOSMIX Meteogramme
 
 permissions:
   contents: write
+
+on:
+  workflow_dispatch:
+
+  repository_dispatch:
+    types:
+      - mosmix-meteogramme-update
 
 concurrency:
   group: mosmix-meteogramme
   cancel-in-progress: false
 
 jobs:
-  create-meteograms:
+  generate:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
 
     steps:
+
+      # ------------------------------------------------------
+      # 1. REPOSITORY AUSCHECKEN
+      # ------------------------------------------------------
+
       - name: Repository auschecken
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: true
 
+      # ------------------------------------------------------
+      # 2. PYTHON EINRICHTEN
+      # ------------------------------------------------------
+
       - name: Python einrichten
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+          cache: "pip"
+          cache-dependency-path: requirements.txt
 
-      - name: Abhängigkeiten installieren
+      # ------------------------------------------------------
+      # 3. ABHÄNGIGKEITEN INSTALLIEREN
+      # ------------------------------------------------------
+
+      - name: Python-Abhängigkeiten installieren
         run: |
           python -m pip install --upgrade pip
-          python -m pip install requests pandas numpy matplotlib
+          python -m pip install -r requirements.txt
 
-      - name: Alte Meteogramme entfernen
-        run: |
-          mkdir -p mosmix/output/meteogramme
-          rm -f mosmix/output/meteogramme/*.png
+      # ------------------------------------------------------
+      # 4. MOSMIX-METEOGRAMME ERSTELLEN
+      # ------------------------------------------------------
 
       - name: MOSMIX-Meteogramme erstellen
-        run: python mosmix/code/mosmix_meteogramme.py
-
-      - name: Erzeugte Meteogramme prüfen
         run: |
-          count=$(find mosmix/output/meteogramme -maxdepth 1 -type f -name '*.png' | wc -l)
-          echo "Erzeugte Meteogramme: ${count}"
-          if [ "$count" -eq 0 ]; then
-            echo "Keine Meteogramme erzeugt."
+          python mosmix/code/mosmix_meteogramme.py
+
+      # ------------------------------------------------------
+      # 5. ERZEUGTE DATEIEN PRÜFEN
+      # ------------------------------------------------------
+
+      - name: Erzeugte Dateien prüfen
+        run: |
+          set -euo pipefail
+
+          OUTPUT_DIR="mosmix/output/meteogramme"
+
+          if [ ! -d "$OUTPUT_DIR" ]; then
+            echo "Meteogramm-Ordner fehlt."
             exit 1
           fi
 
-      - name: Meteogramme committen und pushen
-        shell: bash
+          image_count=$(find "$OUTPUT_DIR" -maxdepth 1 -type f -name '*.png' | wc -l)
+
+          if [ "$image_count" -eq 0 ]; then
+            echo "Keine MOSMIX-Meteogramme erzeugt."
+            exit 1
+          fi
+
+          echo "$image_count MOSMIX-Meteogramm(e) erfolgreich erzeugt."
+          ls -lh "$OUTPUT_DIR"
+
+      # ------------------------------------------------------
+      # 6. GITHUB IDENTITÄT KONFIGURIEREN
+      # ------------------------------------------------------
+
+      - name: Git konfigurieren
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add mosmix/output/meteogramme/
+      # ------------------------------------------------------
+      # 7. METEOGRAMME COMMITTEN UND PUSHEN
+      # ------------------------------------------------------
+
+      - name: Meteogramme committen und pushen
+        run: |
+          set -euo pipefail
+
+          git add -f -A -- mosmix/output/meteogramme/
 
           if git diff --cached --quiet; then
-            echo "Keine Änderungen an den Meteogrammen."
+            echo "Keine Änderungen an den MOSMIX-Meteogrammen."
             exit 0
           fi
 
-          git commit -m "DWD MOSMIX-Meteogramme aktualisieren"
+          git commit -m "MOSMIX-Meteogramme aktualisieren"
+
+          branch="${GITHUB_REF_NAME}"
 
           for attempt in 1 2 3 4 5; do
-            git fetch origin main
+            echo "Push-Versuch ${attempt}/5 ..."
 
-            if ! git rebase origin/main; then
+            git fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+
+            if ! git rebase -X theirs "refs/remotes/origin/${branch}"; then
+              echo "Rebase fehlgeschlagen. Abbruch statt Änderungen zu überschreiben."
               git rebase --abort || true
-              echo "Rebase fehlgeschlagen; Remote-Änderungen werden nicht überschrieben."
               exit 1
             fi
 
-            if git push origin HEAD:main; then
-              echo "Meteogramme erfolgreich nach main übertragen."
+            if git push origin "HEAD:refs/heads/${branch}"; then
+              echo "MOSMIX-Meteogramme erfolgreich auf GitHub übertragen."
               exit 0
             fi
 
-            echo "Push-Versuch ${attempt}/5 fehlgeschlagen; neuer Versuch nach Rebase."
+            echo "Push abgelehnt; aktueller Remote-Stand wird erneut integriert."
+            sleep $((attempt * 2))
           done
 
           echo "Push nach fünf Versuchen fehlgeschlagen."
