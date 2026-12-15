@@ -1,4 +1,3 @@
-
 name: DWD ICON-D2 Forecast Maps
 
 permissions:
@@ -28,7 +27,7 @@ jobs:
       - name: Repository auschecken
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       # ------------------------------------------------------
       # 2. PYTHON EINRICHTEN
@@ -119,6 +118,7 @@ jobs:
       # ------------------------------------------------------
 
       - name: Archiv und Karten committen und pushen
+        shell: bash
         run: |
 
           git add icon-d2/code/icon_d2_archive/
@@ -132,8 +132,27 @@ jobs:
 
             git commit -m "DWD ICON-D2-Prognose und Karten aktualisieren"
 
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+            for attempt in {1..10}; do
 
-            echo "Archiv und Prognosekarten erfolgreich übertragen."
+              echo "Synchronisierung mit dem Remote-Branch (Versuch $attempt/10)."
+
+              git fetch origin \
+                "+refs/heads/${GITHUB_REF_NAME}:refs/remotes/origin/${GITHUB_REF_NAME}"
+
+              git rebase "origin/${GITHUB_REF_NAME}"
+
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+
+                echo "Archiv und Prognosekarten erfolgreich übertragen."
+                exit 0
+
+              fi
+
+              echo "Push fehlgeschlagen, erneuter Synchronisierungsversuch."
+
+            done
+
+            echo "Push nach 10 Versuchen weiterhin fehlgeschlagen."
+            exit 1
 
           fi
