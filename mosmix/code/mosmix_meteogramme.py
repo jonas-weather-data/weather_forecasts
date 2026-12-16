@@ -2,13 +2,13 @@
 # -*- coding: utf-8 -*-
 
 """
-MOSMIX-Meteogramme für alle Stationen aus stationsdaten.csv.
+MOSMIX-L-Meteogramme für alle Stationen aus stationsdaten.csv.
 
 Ausgabegröße:
     1046 x 714 Pixel
 
 Darstellung:
-1. Temperatur mit Klimamittel sowie separater Tagesübersicht TX / TN / TG
+1. Temperatur mit Klimamittel sowie separater Tagesübersicht TX / TN / TT
 2. Niederschlag: Tagessummen und kumulierter Verlauf
 3. Sonnenschein: Tagessummen und kumulierter Verlauf
 4. Wind, Böen und Windrichtung
@@ -60,11 +60,11 @@ from matplotlib.offsetbox import AnchoredOffsetbox, HPacker, TextArea
 
 MOSMIX_DIRECTORY_URL = (
     "https://opendata.dwd.de/weather/local_forecasts/"
-    "mos/MOSMIX_S/all_stations/kml/"
+    "mos/MOSMIX_L/all_stations/kml/"
 )
 
 MOSMIX_RUN_PATTERN = re.compile(
-    r"MOSMIX_S_(\d{10})_240\.kmz",
+    r"MOSMIX_L_(\d{10})\.kmz",
     re.IGNORECASE,
 )
 
@@ -106,7 +106,7 @@ PARAMETERS = {
     "FF",
     "FX1",
     "RR1c",
-    "SunD1",
+    "SunD",
 }
 
 
@@ -120,7 +120,7 @@ COLORS = {
     "normal": "#263f5b",
     "tx": "#c43d35",
     "tn": "#267eaa",
-    "tg": "#374b60",
+    "tt": "#374b60",
     "wind": "#397b70",
     "gust": "#b45d75",
     "direction": "#697887",
@@ -167,7 +167,7 @@ ISSUETIME_TAG = DWD_NS + "IssueTime"
 
 HTTP = requests.Session()
 HTTP.headers.update({
-    "User-Agent": "MOSMIX-Meteogramm/13.0"
+    "User-Agent": "MOSMIX-Meteogramm/14.0"
 })
 
 
@@ -219,8 +219,8 @@ def parse_forecast_values(value_text: str | None) -> list:
 # ============================================================
 
 def find_latest_mosmix_files() -> list[str]:
-    """Liefert die verfügbaren MOSMIX-S-Läufe absteigend sortiert."""
-    log("Prüfe das DWD-Verzeichnis auf den neuesten MOSMIX-S-Lauf ...")
+    """Liefert die verfügbaren MOSMIX-L-Läufe absteigend sortiert."""
+    log("Prüfe das DWD-Verzeichnis auf den neuesten MOSMIX-L-Lauf ...")
 
     response = get(MOSMIX_DIRECTORY_URL)
     run_stamps = sorted(
@@ -230,19 +230,19 @@ def find_latest_mosmix_files() -> list[str]:
 
     if not run_stamps:
         raise RuntimeError(
-            "Im DWD-Verzeichnis wurden keine datierten MOSMIX-S-Dateien gefunden. "
+            "Im DWD-Verzeichnis wurden keine datierten MOSMIX-L-Dateien gefunden. "
             "Der LATEST-Alias wird bewusst nicht als Ersatz verwendet, "
             "damit kein möglicherweise veralteter Lauf unbemerkt geladen wird."
         )
 
     return [
-        f"MOSMIX_S_{stamp}_240.kmz"
+        f"MOSMIX_L_{stamp}.kmz"
         for stamp in run_stamps
     ]
 
 
 def download_mosmix() -> tuple[bytes, str]:
-    """Lädt den neuesten vollständig verfügbaren, datierten MOSMIX-S-Lauf."""
+    """Lädt den neuesten vollständig verfügbaren, datierten MOSMIX-L-Lauf."""
     filenames = find_latest_mosmix_files()
 
     for filename in filenames:
@@ -621,7 +621,6 @@ CLIMATE_PARAMETERS = (
     "TTT",
     "TX",
     "TN",
-    "TGK",
     "SunD1",
     "RR1c",
     "FX1",
@@ -892,7 +891,7 @@ def build_climate_temperature_curve(
 
 
 # ============================================================
-# TAGESWERTE TX / TN / TG
+# TAGESWERTE TX / TN / TT
 # ============================================================
 
 def build_daily_temperature(
@@ -904,15 +903,15 @@ def build_daily_temperature(
         "center",
         "tx",
         "tn",
-        "tg",
+        "tt",
         "tx_time",
         "tn_time",
         "tx_normal",
         "tn_normal",
-        "tg_normal",
+        "tt_normal",
         "tx_normal_period",
         "tn_normal_period",
-        "tg_normal_period",
+        "tt_normal_period",
     ]
 
     if df.empty or "TTT" not in df:
@@ -976,22 +975,19 @@ def build_daily_temperature(
                     else ttt_selected.idxmin()
                 )
 
-        tg = (
-            tx - tn
-            if np.isfinite(tx) and np.isfinite(tn)
-            else np.nan
-        )
+        # Tagesmittel aus allen verfügbaren stündlichen TTT-Werten des UTC-Tages.
+        tt = float(ttt_selected.mean())
 
-        # Stationsklimatologie je Parameter. TX und TN stehen in Kelvin,
-        # TGK ist bereits eine Temperaturspanne und wird nicht verschoben.
+        # Stationsklimatologie je Parameter. TX und TN stehen in Kelvin;
+        # TTT ist bereits in °C und wird unverändert übernommen.
         tx_normal_raw = climate_value(
             climate_row, "TX", day_start.date()
         )
         tn_normal_raw = climate_value(
             climate_row, "TN", day_start.date()
         )
-        tg_normal = climate_value(
-            climate_row, "TGK", day_start.date()
+        tt_normal = climate_value(
+            climate_row, "TTT", day_start.date()
         )
 
         tx_normal = (
@@ -1005,12 +1001,14 @@ def build_daily_temperature(
             else np.nan
         )
 
-        has_forecast_extreme = np.isfinite(tx) or np.isfinite(tn)
-        has_climate_extreme = any(
-            np.isfinite(value)
-            for value in (tx_normal, tn_normal, tg_normal)
+        has_forecast_value = any(
+            np.isfinite(value) for value in (tx, tn, tt)
         )
-        if not (has_forecast_extreme or has_climate_extreme):
+        has_climate_value = any(
+            np.isfinite(value)
+            for value in (tx_normal, tn_normal, tt_normal)
+        )
+        if not (has_forecast_value or has_climate_value):
             continue
 
         records.append({
@@ -1018,15 +1016,15 @@ def build_daily_temperature(
             "center": day_start + pd.Timedelta(hours=12),
             "tx": tx,
             "tn": tn,
-            "tg": tg,
+            "tt": tt,
             "tx_time": tx_time,
             "tn_time": tn_time,
             "tx_normal": tx_normal,
             "tn_normal": tn_normal,
-            "tg_normal": tg_normal,
+            "tt_normal": tt_normal,
             "tx_normal_period": climate_period(climate_row, "TX") or "",
             "tn_normal_period": climate_period(climate_row, "TN") or "",
-            "tg_normal_period": climate_period(climate_row, "TGK") or "",
+            "tt_normal_period": climate_period(climate_row, "TTT") or "",
         })
 
     return pd.DataFrame(records, columns=columns)
@@ -1078,10 +1076,6 @@ def build_daily_totals(
 
         total = float(values.sum())
 
-        if parameter == "SunD1":
-            # Sekunden je Stunde -> Stunden je Tag
-            total /= 3600.0
-
         normal = climate_value(
             climate_row,
             parameter,
@@ -1095,6 +1089,65 @@ def build_daily_totals(
             "forecast": total,
             "normal": normal,
             "normal_period": climate_period(climate_row, parameter) or "",
+        })
+
+    return pd.DataFrame(records, columns=columns)
+
+
+def build_daily_sunshine(
+    df: pd.DataFrame,
+    climate_row: pd.Series,
+) -> pd.DataFrame:
+    """Liefert Tageswerte aus SunD (Sekunden des Vortages, ausgegeben um 06 UTC)."""
+    columns = [
+        "day_start",
+        "day_end",
+        "center",
+        "forecast",
+        "normal",
+        "normal_period",
+    ]
+
+    if "SunD" not in df:
+        return pd.DataFrame(columns=columns)
+
+    days = pd.date_range(
+        start=df.index.min().floor("D"),
+        end=df.index.max().floor("D"),
+        freq="D",
+    )
+
+    series = df["SunD"]
+    records = []
+
+    for day_start in days:
+        # SunD ist die gesamte Sonnenscheindauer des Vortages.
+        # Der Tageswert für D wird deshalb am Folgetag um 06 UTC ausgegeben.
+        valid_time = day_start + pd.Timedelta(days=1, hours=6)
+
+        if valid_time not in series.index:
+            continue
+
+        value = series.at[valid_time]
+        if pd.isna(value) or not np.isfinite(float(value)):
+            continue
+
+        # MOSMIX SunD liefert Sekunden; die Klimamittel stammen weiterhin
+        # aus den täglichen SunD1-Summen und liegen bereits in Stunden vor.
+        total = max(0.0, float(value)) / 3600.0
+        normal = climate_value(
+            climate_row,
+            "SunD1",
+            day_start.date(),
+        )
+
+        records.append({
+            "day_start": day_start,
+            "day_end": day_start + pd.Timedelta(days=1),
+            "center": day_start + pd.Timedelta(hours=12),
+            "forecast": total,
+            "normal": normal,
+            "normal_period": climate_period(climate_row, "SunD1") or "",
         })
 
     return pd.DataFrame(records, columns=columns)
@@ -1236,50 +1289,29 @@ def add_inline_summary(
     ax.add_artist(summary)
 
 
-def calculate_time_weighted_temperature_means(
-    index: pd.DatetimeIndex,
+def calculate_temperature_means(
     forecast_values: np.ndarray,
     normal_values: np.ndarray,
 ) -> tuple[float, float]:
-    """Zeitgewichtete Mittelwerte über dieselben gültigen Zeitintervalle."""
+    """Einfache Mittelwerte aller verfügbaren stündlichen Temperaturwerte."""
     forecast = np.asarray(forecast_values, dtype=float)
     normal = np.asarray(normal_values, dtype=float)
 
-    if len(index) < 2 or len(forecast) != len(index) or len(normal) != len(index):
-        return np.nan, np.nan
+    forecast_valid = forecast[np.isfinite(forecast)]
+    normal_valid = normal[np.isfinite(normal)]
 
-    seconds = index.asi8.astype(float) / 1_000_000_000.0
-    durations = np.diff(seconds)
-
-    valid_intervals = (
-        (durations > 0)
-        & np.isfinite(forecast[:-1])
-        & np.isfinite(forecast[1:])
-        & np.isfinite(normal[:-1])
-        & np.isfinite(normal[1:])
+    forecast_mean = (
+        float(forecast_valid.mean())
+        if len(forecast_valid)
+        else np.nan
+    )
+    normal_mean = (
+        float(normal_valid.mean())
+        if len(normal_valid)
+        else np.nan
     )
 
-    if not valid_intervals.any():
-        return np.nan, np.nan
-
-    weights = durations[valid_intervals]
-    forecast_integrals = (
-        (forecast[:-1][valid_intervals] + forecast[1:][valid_intervals])
-        / 2.0
-    ) * weights
-    normal_integrals = (
-        (normal[:-1][valid_intervals] + normal[1:][valid_intervals])
-        / 2.0
-    ) * weights
-
-    total_duration = float(weights.sum())
-    if total_duration <= 0:
-        return np.nan, np.nan
-
-    return (
-        float(forecast_integrals.sum() / total_duration),
-        float(normal_integrals.sum() / total_duration),
-    )
+    return forecast_mean, normal_mean
 
 
 # ============================================================
@@ -1388,7 +1420,7 @@ def add_date_header(
 
 
 # ============================================================
-# TEMPERATUR UND SEPARATE TX-/TN-/TG-TAGESÜBERSICHT
+# TEMPERATUR UND SEPARATE TX-/TN-/TT-TAGESÜBERSICHT
 # ============================================================
 
 def format_temperature(value: float) -> str:
@@ -1402,7 +1434,7 @@ def add_temperature_cell(
     forecast_text: str | None,
     forecast_color: str,
 ) -> None:
-    # In der TX-/TN-/TG-Tagesübersicht stehen ausschließlich die
+    # In der TX-/TN-/TT-Tagesübersicht stehen ausschließlich die
     # prognostizierten Tageswerte. Klimazahlen gehören nicht in diesen Bereich.
     if not forecast_text:
         return
@@ -1585,12 +1617,9 @@ def plot_temperature(
         columns=len(handles),
     )
 
-    # Kumuliertes Temperaturmittel. Bei teilweise vorhandenen
-    # Klimawerten basiert der Vergleich nur auf zusammenhängenden,
-    # tatsächlich verfügbaren Zeitintervallen.
+    # Einfache Mittelwerte aller verfügbaren stündlichen Temperaturwerte.
     if has_normal and normal_label:
-        forecast_mean, normal_mean = calculate_time_weighted_temperature_means(
-            df.index,
+        forecast_mean, normal_mean = calculate_temperature_means(
             temperature,
             normal,
         )
@@ -1609,7 +1638,7 @@ def plot_temperature(
                 y=0.985,
             )
 
-    # Separate Tagesübersicht TX / TN / TG bleibt unverändert.
+    # Separate Tagesübersicht TX / TN / TT.
     values_ax.set_ylim(0, 1)
     values_ax.set_yticks([])
     values_ax.tick_params(
@@ -1629,7 +1658,7 @@ def plot_temperature(
         values_ax.text(
             0.5,
             0.5,
-            "Keine TX-/TN-Tageswerte verfügbar",
+            "Keine TX-/TN-/TT-Tageswerte verfügbar",
             transform=values_ax.transAxes,
             ha="center",
             va="center",
@@ -1659,8 +1688,8 @@ def plot_temperature(
             values_ax,
             center,
             0.17,
-            f"TG {format_temperature(row.tg)}°" if np.isfinite(row.tg) else None,
-            COLORS["tg"],
+            f"TT {format_temperature(row.tt)}°" if np.isfinite(row.tt) else None,
+            COLORS["tt"],
         )
 
 
@@ -2271,7 +2300,7 @@ def create_meteogram(
 
     daily_temperature = build_daily_temperature(df, climate_row)
     daily_rain = build_daily_totals(df, climate_row, "RR1c")
-    daily_sun = build_daily_totals(df, climate_row, "SunD1")
+    daily_sun = build_daily_sunshine(df, climate_row)
 
     start_local = df.index.min().tz_convert(LOCAL_TZ)
     end_local = df.index.max().tz_convert(LOCAL_TZ)
@@ -2430,7 +2459,7 @@ def create_meteogram(
         for value_column, period_column in (
             ("tx_normal", "tx_normal_period"),
             ("tn_normal", "tn_normal_period"),
-            ("tg_normal", "tg_normal_period"),
+            ("tt_normal", "tt_normal_period"),
         ):
             available = np.isfinite(
                 daily_temperature[value_column].to_numpy(dtype=float)
