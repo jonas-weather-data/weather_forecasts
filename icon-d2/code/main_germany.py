@@ -1,7 +1,9 @@
 
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote
 
 import numpy as np
 import pandas as pd
@@ -22,6 +24,36 @@ OUTPUT_DIR = os.path.join(BASE_DIR, "icon_d2_archive")
 EXPECTED_GRID_POINTS = 542040
 TIMEOUT = 120
 MAX_RETRIES = 3
+MAX_RUN_AGE = timedelta(hours=6)
+
+DWD_BASE_URL = "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p"
+RUN_INDEX_URL = f"{DWD_BASE_URL}/T_2M/r/"
+RUN_REQUIRED_FILES = {
+    "T_2M": {
+        f"PT{step:03d}H00M.grib2"
+        for step in range(1, 49)
+    },
+    "TMAX_2M": {
+        f"PT{step:03d}H00M.grib2"
+        for step in range(6, 49, 6)
+    },
+    "TMIN_2M": {
+        f"PT{step:03d}H00M.grib2"
+        for step in range(6, 49, 6)
+    },
+    "TOT_PREC": {
+        "PT024H00M.grib2",
+        "PT048H00M.grib2"
+    },
+    "VMAX_10M": {
+        f"PT{step:03d}H00M.grib2"
+        for step in range(1, 49)
+    },
+    "ASWDIR_S": {
+        f"PT{minutes // 60:03d}H{minutes % 60:02d}M.grib2"
+        for minutes in range(15, 2881, 15)
+    }
+}
 
 SUNSHINE_THRESHOLD_LOW = 60.0
 SUNSHINE_THRESHOLD_HIGH = 180.0
@@ -37,16 +69,122 @@ PARAMETERS = {
 }
 
 
-def get_run_date():
-    return datetime.now(timezone.utc).date()
+def format_run_directory(run_datetime):
+    return f"{run_datetime.strftime('%Y-%m-%dT%H')}%3A00"
 
 
-def get_grib_url(parameter, step, run_date, minute=0):
-    run_directory = f"{run_date.isoformat()}T00%3A00"
+def list_run_files(parameter, run_datetime):
+    run_directory = format_run_directory(run_datetime)
+    url = (
+        f"{DWD_BASE_URL}/{parameter}/r/{run_directory}/s/"
+    )
+
+    response = requests.get(url, timeout=TIMEOUT)
+
+    if response.status_code == 404:
+        return set()
+
+    response.raise_for_status()
+
+    files = set()
+
+    for href in re.findall(
+        r'href=["\']([^"\']+)["\']',
+        response.text,
+        flags=re.IGNORECASE
+    ):
+        filename = unquote(href.rstrip("/").rsplit("/", 1)[-1])
+
+        if filename.endswith(".grib2"):
+            files.add(filename)
+
+    return files
+
+
+def is_run_complete(run_datetime):
+    missing = []
+
+    for parameter, required_files in RUN_REQUIRED_FILES.items():
+        try:
+            available_files = list_run_files(parameter, run_datetime)
+        except requests.RequestException as error:
+            print(
+                f"Verfügbarkeit von {parameter} für "
+                f"{run_datetime:%Y-%m-%d %H:%M} UTC "
+                f"nicht prüfbar: {error}",
+                flush=True
+            )
+            return False
+
+        parameter_missing = required_files - available_files
+
+        if parameter_missing:
+            missing.append(
+                f"{parameter}: {len(parameter_missing)} Datei(en) fehlen"
+            )
+
+    if missing:
+        print(
+            f"Lauf {run_datetime:%Y-%m-%d %H:%M} UTC noch nicht vollständig: "
+            + "; ".join(missing),
+            flush=True
+        )
+        return False
+
+    return True
+
+
+def get_latest_complete_run():
+    response = requests.get(RUN_INDEX_URL, timeout=TIMEOUT)
+    response.raise_for_status()
+
+    run_candidates = set()
+
+    for href in re.findall(
+        r'href=["\']([^"\']+)["\']',
+        response.text,
+        flags=re.IGNORECASE
+    ):
+        folder = unquote(href.strip().rstrip("/").rsplit("/", 1)[-1])
+
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:00", folder):
+            continue
+
+        run_datetime = datetime.strptime(
+            folder,
+            "%Y-%m-%dT%H:%M"
+        ).replace(tzinfo=timezone.utc)
+
+        now = datetime.now(timezone.utc)
+
+        if now - MAX_RUN_AGE <= run_datetime <= now:
+            run_candidates.add(run_datetime)
+
+    for run_datetime in sorted(run_candidates, reverse=True):
+        print(
+            f"Prüfe ICON-D2-Lauf {run_datetime:%Y-%m-%d %H:%M} UTC ...",
+            flush=True
+        )
+
+        if is_run_complete(run_datetime):
+            print(
+                f"Verwende neuesten vollständigen ICON-D2-Lauf: "
+                f"{run_datetime:%Y-%m-%d %H:%M} UTC",
+                flush=True
+            )
+            return run_datetime
+
+    raise RuntimeError(
+        "Kein vollständig verfügbarer ICON-D2-Lauf gefunden. "
+        "Es wurde bewusst kein älterer oder unvollständiger Datensatz verwendet."
+    )
+
+
+def get_grib_url(parameter, step, run_datetime, minute=0):
+    run_directory = format_run_directory(run_datetime)
 
     return (
-        "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p/"
-        f"{parameter}/r/{run_directory}/s/"
+        f"{DWD_BASE_URL}/{parameter}/r/{run_directory}/s/"
         f"PT{step:03d}H{minute:02d}M.grib2"
     )
 
@@ -104,8 +242,8 @@ def validate_grib_metadata(parameter, step, start, end, step_type):
 
 
 
-def read_grib_field(parameter, step, run_date, grid_indices):
-    url = get_grib_url(parameter, step, run_date)
+def read_grib_field(parameter, step, run_datetime, grid_indices):
+    url = get_grib_url(parameter, step, run_datetime)
     content = download_grib(url)
 
     gid = codes_new_from_message(content)
@@ -319,7 +457,7 @@ def load_station_data():
     return merged.reset_index(drop=True), grid_indices
 
 
-def load_forecast_fields(run_date, grid_indices):
+def load_forecast_fields(run_datetime, grid_indices):
     fields = {}
     requests_to_load = []
 
@@ -343,7 +481,7 @@ def load_forecast_fields(run_date, grid_indices):
             fields[(parameter, step)] = read_grib_field(
                 parameter,
                 step,
-                run_date,
+                run_datetime,
                 grid_indices
             )
 
@@ -361,14 +499,14 @@ def load_forecast_fields(run_date, grid_indices):
     return fields
 
 
-def read_sunshine_field(step_minutes, run_date, grid_indices):
+def read_sunshine_field(step_minutes, run_datetime, grid_indices):
     hours = step_minutes // 60
     minutes = step_minutes % 60
 
     url = get_grib_url(
         "ASWDIR_S",
         hours,
-        run_date,
+        run_datetime,
         minutes
     )
 
@@ -634,7 +772,7 @@ def calculate_sunshine_interval(
     return result
 
 
-def calculate_daily_sunshine(run_date, stations, grid_indices):
+def calculate_daily_sunshine(run_datetime, stations, grid_indices):
     latitude = stations["latitude"].to_numpy(dtype=float)
     longitude = stations["longitude"].to_numpy(dtype=float)
 
@@ -644,14 +782,7 @@ def calculate_daily_sunshine(run_date, stations, grid_indices):
     previous_step = 0
     previous_values = np.zeros(len(stations), dtype=np.float64)
 
-    run_start = datetime(
-        run_date.year,
-        run_date.month,
-        run_date.day,
-        0,
-        0,
-        tzinfo=timezone.utc
-    )
+    run_start = run_datetime
 
     total_steps = 192
 
@@ -670,7 +801,7 @@ def calculate_daily_sunshine(run_date, stations, grid_indices):
         try:
             current_values = read_sunshine_field(
                 step_minutes,
-                run_date,
+                run_datetime,
                 grid_indices
             )
 
@@ -1263,7 +1394,7 @@ def draw_summary(ax, state_df, germany_stats, created_at, run_date):
         va="top", color="#777777"
     )
     ax.text(
-        1, 0.963, f"{run_date} 00z",
+        1, 0.963, run_date,
         transform=ax.transAxes, fontsize=10.5,
         ha="right", va="top", color="#333333"
     )
@@ -1400,7 +1531,8 @@ def draw_legend(ax, parameter, number_of_days=None):
 
 
 def plot_map(germany, gdf, parameter, forecast_date, run_date,
-             created_at, output_file, number_of_days=None):
+             created_at, output_file, number_of_days=None,
+             forecast_start=None):
     log(f"Erstelle {os.path.basename(output_file)} ...")
 
     value_column = "value"
@@ -1471,11 +1603,23 @@ def plot_map(germany, gdf, parameter, forecast_date, run_date,
         )
 
     title = MAP_PARAMETERS[parameter][0]
+    if forecast_start is None:
+        forecast_start = pd.Timestamp(forecast_date)
+    else:
+        forecast_start = pd.Timestamp(forecast_start)
+
+    valid_days = number_of_days or 1
+    forecast_end = forecast_start + pd.Timedelta(days=valid_days)
+    valid_period = (
+        f"{forecast_start.strftime('%d.%m.%Y %H:%M')} – "
+        f"{forecast_end.strftime('%d.%m.%Y %H:%M')} UTC"
+    )
+
     if number_of_days is None:
-        map_title = f"{title}\n{pd.Timestamp(forecast_date).strftime('%d.%m.%Y')}"
+        map_title = f"{title}\n{valid_period}"
     else:
         map_title = (
-            f"{title}\n bis {pd.Timestamp(forecast_date).strftime('%d.%m.%Y')} "
+            f"{title}\n{valid_period} "
             f"(Summe über {number_of_days} Tage)"
         )
     ax.set_title(map_title, fontsize=18, fontweight="bold", pad=4)
@@ -1497,7 +1641,9 @@ def plot_map(germany, gdf, parameter, forecast_date, run_date,
 
 
 def main():
-    run_date = get_run_date()
+    run_datetime = get_latest_complete_run()
+    run_date = run_datetime.date()
+    run_label = run_datetime.strftime("%d.%m.%Y %H:%M UTC")
     run_timestamp = datetime.now(timezone.utc).isoformat()
 
     print("Lade Stationsdaten ...")
@@ -1505,11 +1651,11 @@ def main():
     print(f"{len(stations)} Stationen geladen.")
 
     print("Lade ICON-D2-Vorhersagedaten ...")
-    fields = load_forecast_fields(run_date, grid_indices)
+    fields = load_forecast_fields(run_datetime, grid_indices)
 
     print("Berechne tägliche Sonnenscheindauer ...")
     daily_sunshine = calculate_daily_sunshine(
-        run_date, stations, grid_indices
+        run_datetime, stations, grid_indices
     )
 
     all_results = []
@@ -1526,7 +1672,7 @@ def main():
     result_df = pd.DataFrame(all_results)
     result_df.insert(0, "run_date", run_date.isoformat())
     result_df.insert(1, "run_timestamp", run_timestamp)
-    result_df.insert(2, "issue_time", "00:00 UTC")
+    result_df.insert(2, "issue_time", run_datetime.strftime("%H:%M UTC"))
 
     output_file, record_count = save_archive(result_df, run_date)
     print("\nVorhersage erfolgreich gespeichert:")
@@ -1545,7 +1691,7 @@ def main():
     station_rows = result_df[result_df["record_type"] == "station"].copy()
     created_at = datetime.now()
 
-    print(f"\nPrognoselauf: {run_date.isoformat()}")
+    print(f"\nPrognoselauf: {run_label}")
     print(f"Prognosetage: {', '.join(forecast_dates)}")
     print(f"Kartenausgabe: {MAP_OUTPUT_DIR}")
 
@@ -1560,9 +1706,11 @@ def main():
                 MAP_OUTPUT_DIR,
                 f"{MAP_NAMES[parameter]}_tag{day_number}.png"
             )
+            forecast_start = run_datetime + timedelta(days=day_number - 1)
             plot_map(
                 germany, gdf, parameter, forecast_date,
-                run_date.isoformat(), created_at, output_map
+                run_label, created_at, output_map,
+                forecast_start=forecast_start
             )
 
     if len(forecast_dates) >= 2:
@@ -1588,8 +1736,9 @@ def main():
             )
             plot_map(
                 germany, combined, parameter, last_date,
-                run_date.isoformat(), created_at, output_map,
-                number_of_days=2
+                run_label, created_at, output_map,
+                number_of_days=2,
+                forecast_start=run_datetime
             )
 
     print("\n" + "=" * 70)
