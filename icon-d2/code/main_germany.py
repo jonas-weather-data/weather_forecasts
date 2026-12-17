@@ -24,7 +24,8 @@ OUTPUT_DIR = os.path.join(BASE_DIR, "icon_d2_archive")
 EXPECTED_GRID_POINTS = 542040
 TIMEOUT = 120
 MAX_RETRIES = 3
-MAX_RUN_AGE = timedelta(hours=6)
+RUN_WAIT_TIMEOUT = timedelta(minutes=100)
+RUN_CHECK_INTERVAL_SECONDS = 30
 
 DWD_BASE_URL = "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p"
 RUN_INDEX_URL = f"{DWD_BASE_URL}/T_2M/r/"
@@ -134,11 +135,25 @@ def is_run_complete(run_datetime):
     return True
 
 
-def get_latest_complete_run():
+def get_expected_run_datetime(now=None):
+    if now is None:
+        now = datetime.now(timezone.utc)
+
+    run_hour = (now.hour // 3) * 3
+
+    return now.replace(
+        hour=run_hour,
+        minute=0,
+        second=0,
+        microsecond=0
+    )
+
+
+def run_is_listed(run_datetime):
     response = requests.get(RUN_INDEX_URL, timeout=TIMEOUT)
     response.raise_for_status()
 
-    run_candidates = set()
+    expected_folder = run_datetime.strftime("%Y-%m-%dT%H:00")
 
     for href in re.findall(
         r'href=["\']([^"\']+)["\']',
@@ -147,37 +162,63 @@ def get_latest_complete_run():
     ):
         folder = unquote(href.strip().rstrip("/").rsplit("/", 1)[-1])
 
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:00", folder):
-            continue
+        if folder == expected_folder:
+            return True
 
-        run_datetime = datetime.strptime(
-            folder,
-            "%Y-%m-%dT%H:%M"
-        ).replace(tzinfo=timezone.utc)
+    return False
 
-        now = datetime.now(timezone.utc)
 
-        if now - MAX_RUN_AGE <= run_datetime <= now:
-            run_candidates.add(run_datetime)
+def get_latest_complete_run():
+    run_datetime = get_expected_run_datetime()
+    deadline = time.monotonic() + RUN_WAIT_TIMEOUT.total_seconds()
+    last_status = "Der erwartete Laufordner ist noch nicht veröffentlicht."
 
-    for run_datetime in sorted(run_candidates, reverse=True):
+    print(
+        f"Warte auf den neuesten ICON-D2-Lauf "
+        f"{run_datetime:%Y-%m-%d %H:%M} UTC.",
+        flush=True
+    )
+
+    while True:
+        try:
+            if run_is_listed(run_datetime):
+                if is_run_complete(run_datetime):
+                    print(
+                        f"Verwende neuesten vollständigen ICON-D2-Lauf: "
+                        f"{run_datetime:%Y-%m-%d %H:%M} UTC",
+                        flush=True
+                    )
+                    return run_datetime
+
+                last_status = (
+                    "Der Laufordner ist vorhanden, aber mindestens ein "
+                    "benötigtes Prognosefeld fehlt noch."
+                )
+            else:
+                last_status = (
+                    "Der erwartete Laufordner ist noch nicht veröffentlicht."
+                )
+
+        except requests.RequestException as error:
+            last_status = f"DWD-Verzeichnis momentan nicht erreichbar: {error}"
+
+        remaining = deadline - time.monotonic()
+
+        if remaining <= 0:
+            raise RuntimeError(
+                f"Der erwartete ICON-D2-Lauf "
+                f"{run_datetime:%Y-%m-%d %H:%M} UTC war nach "
+                f"{RUN_WAIT_TIMEOUT.total_seconds() / 60:.0f} Minuten "
+                f"noch nicht vollständig verfügbar. {last_status} "
+                "Es wird ausdrücklich kein älterer Modelllauf verwendet."
+            )
+
         print(
-            f"Prüfe ICON-D2-Lauf {run_datetime:%Y-%m-%d %H:%M} UTC ...",
+            f"{last_status} Erneute Prüfung in "
+            f"{min(RUN_CHECK_INTERVAL_SECONDS, int(remaining))} Sekunden.",
             flush=True
         )
-
-        if is_run_complete(run_datetime):
-            print(
-                f"Verwende neuesten vollständigen ICON-D2-Lauf: "
-                f"{run_datetime:%Y-%m-%d %H:%M} UTC",
-                flush=True
-            )
-            return run_datetime
-
-    raise RuntimeError(
-        "Kein vollständig verfügbarer ICON-D2-Lauf gefunden. "
-        "Es wurde bewusst kein älterer oder unvollständiger Datensatz verwendet."
-    )
+        time.sleep(min(RUN_CHECK_INTERVAL_SECONDS, remaining))
 
 
 def get_grib_url(parameter, step, run_datetime, minute=0):
