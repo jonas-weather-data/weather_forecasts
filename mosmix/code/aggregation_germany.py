@@ -1,14 +1,31 @@
+
 import os
 import math
 import zipfile
 from io import BytesIO
 from datetime import timedelta
-import gzip
-
 from xml.etree import ElementTree as ET
 
+import numpy as np
 import pandas as pd
+import geopandas as gpd
 import requests
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+
+from matplotlib.colors import (
+    LinearSegmentedColormap,
+    Normalize
+)
+
+from scipy.spatial import cKDTree
+from pyproj import Transformer
+from shapely.ops import unary_union
+from shapely import vectorized
 
 
 # ============================================================
@@ -17,8 +34,8 @@ import requests
 
 MOSMIX_URL = (
     "https://opendata.dwd.de/weather/local_forecasts/"
-    "mos/MOSMIX_L/all_stations/kml/"
-    "MOSMIX_L_LATEST.kmz"
+    "mos/MOSMIX_S/all_stations/kml/"
+    "MOSMIX_S_LATEST_240.kmz"
 )
 
 BASE_DIR = os.path.dirname(
@@ -34,32 +51,37 @@ STATION_FILE = os.path.join(
     "stationsdaten.csv"
 )
 
+SHAPEFILE = os.path.join(
+    BASE_DIR,
+    "gadm41_DEU_1.json"
+)
+
 OUTPUT_DIR = os.path.join(
     REPO_DIR,
     "mosmix",
     "output",
     "germany",
-    "forecast_values"
+    "period_statistics"
 )
 
-OUTPUT_PREFIX = "mosmix_forecast_archive"
+REQUEST_TIMEOUT = 180
+
+MARKER_FILE = os.path.join(
+    OUTPUT_DIR,
+    ".last_successful_run"
+)
 
 LOCK_FILE = os.path.join(
     OUTPUT_DIR,
     ".running"
 )
 
-REQUEST_TIMEOUT = 180
+RESOLUTION_X = 400
+RESOLUTION_Y = 500
+NEIGHBORS = 8
+POWER = 2.0
 
-
-def get_archive_file(run_date):
-
-    month = pd.Timestamp(run_date).strftime("%Y-%m")
-
-    return os.path.join(
-        OUTPUT_DIR,
-        f"{OUTPUT_PREFIX}_{month}.csv.gz"
-    )
+FORCE_RECREATE = True
 
 
 # ============================================================
@@ -70,16 +92,16 @@ def get_archive_file(run_date):
 PARAMETERS = {
 
     "TX": {
-        "name": "Höchsttemperatur",
-        "unit": "°C",
+        "name": "Höchsttemperatur (°C)",
+        "unit": "",
         "aggregation": "max",
         "window_hours": 12,
         "conversion": "kelvin"
     },
 
     "TN": {
-        "name": "Tiefsttemperatur",
-        "unit": "°C",
+        "name": "Tiefsttemperatur (°C)",
+        "unit": "",
         "aggregation": "min",
         "window_hours": 12,
         "conversion": "kelvin"
@@ -87,42 +109,212 @@ PARAMETERS = {
 
     "TGK": {
         "name": "Tagesgang",
-        "unit": "°C",
+        "unit": "",
         "aggregation": "difference",
         "window_hours": 0,
         "conversion": "identity"
     },
 
     "TTT": {
-        "name": "Tagesmitteltemperatur",
-        "unit": "°C",
+        "name": "Tagesmitteltemperatur (°C)",
+        "unit": "",
         "aggregation": "mean",
         "window_hours": 0,
         "conversion": "kelvin"
     },
 
-    "SunD": {
-        "name": "Sonnenscheindauer des Vortages",
-        "unit": "h",
-        "aggregation": "value",
-        "window_hours": 0,
+    "SunD1": {
+        "name": "Sonnenscheindauer (h)",
+        "unit": "",
+        "aggregation": "sum",
+        "window_hours": 1,
         "conversion": "seconds_to_hours"
     },
 
     "RR1c": {
-        "name": "Niederschlagsmenge",
-        "unit": "mm",
+        "name": "Niederschlagsmenge (mm)",
+        "unit": "",
         "aggregation": "sum",
         "window_hours": 1,
         "conversion": "identity"
     },
 
     "FX1": {
-        "name": "Stärkste Windböe",
-        "unit": "km/h",
+        "name": "Stärkste Windböe (km/h)",
+        "unit": "",
         "aggregation": "max",
         "window_hours": 1,
         "conversion": "ms_to_kmh"
+    }
+
+}
+
+
+# ============================================================
+# STATISTIK-KENNZAHLEN
+# ============================================================
+
+METRICS = {
+
+    "eistage": {
+        "title": "Eistage",
+        "description": "TX < 0 °C",
+        "parameter": "TX",
+        "type": "count",
+        "threshold": lambda value: value < 0,
+        "colors": [
+            "#e8f1f8",
+            "#9ecae1",
+            "#4292c6",
+            "#2171b5",
+            "#084594",
+            "#08306b"
+        ]
+    },
+
+    "frosttage": {
+        "title": "Frosttage",
+        "description": "TN < 0 °C",
+        "parameter": "TN",
+        "type": "count",
+        "threshold": lambda value: value < 0,
+        "colors": [
+            "#e8f1f8",
+            "#9ecae1",
+            "#4292c6",
+            "#2171b5",
+            "#084594",
+            "#08306b"
+        ]
+    },
+
+    "sommertage": {
+        "title": "Sommertage",
+        "description": "TX ≥ 25 °C",
+        "parameter": "TX",
+        "type": "count",
+        "threshold": lambda value: value >= 25,
+        "colors": [
+            "#fff7bc",
+            "#fec44f",
+            "#fe9929",
+            "#ec7014",
+            "#cc4c02",
+            "#8c2d04"
+        ]
+    },
+
+    "hitzetage": {
+        "title": "Hitzetage",
+        "description": "TX ≥ 30 °C",
+        "parameter": "TX",
+        "type": "count",
+        "threshold": lambda value: value >= 30,
+        "colors": [
+            "#fff7bc",
+            "#fec44f",
+            "#fe9929",
+            "#ec7014",
+            "#cc4c02",
+            "#8c2d04"
+        ]
+    },
+
+    "niederschlagstage": {
+        "title": "Niederschlagstage",
+        "description": "RR1c > 0 mm",
+        "parameter": "RR1c",
+        "type": "count",
+        "threshold": lambda value: value > 0,
+        "colors": [
+            "#deebf7",
+            "#9ecae1",
+            "#4292c6",
+            "#2171b5",
+            "#084594",
+            "#081d58"
+        ]
+    },
+
+    "mittel_tx": {
+        "title": "Mittlere Tageshöchsttemperatur",
+        "description": "Durchschnitt TX",
+        "parameter": "TX",
+        "type": "mean"
+    },
+
+    "mittel_tn": {
+        "title": "Mittlere Tagestiefsttemperatur",
+        "description": "Durchschnitt TN",
+        "parameter": "TN",
+        "type": "mean"
+    },
+
+    "mittel_ttt": {
+        "title": "Mittlere Tagesmitteltemperatur",
+        "description": "Durchschnitt TTT",
+        "parameter": "TTT",
+        "type": "mean"
+    }
+
+}
+
+
+# ============================================================
+# FARBSCHEMATA AUS main_germany.py
+# ============================================================
+
+PLOT_STYLES = {
+
+    "TX": {
+        "vmin": -20,
+        "vmax": 50,
+        "colors": [
+            (0.00, "#08306b"),
+            (0.20, "#6baed6"),
+            (0.35, "#31a354"),
+            (0.50, "#ffff66"),
+            (0.64, "#fdae61"),
+            (0.71, "#e31a1c"),
+            (0.79, "#99000d"),
+            (0.86, "#6a3d9a"),
+            (0.93, "#c51b8a"),
+            (1.00, "#f768a1")
+        ]
+    },
+
+    "TN": {
+        "vmin": -30,
+        "vmax": 30,
+        "colors": [
+            (0.00, "#6a00a8"),
+            (0.17, "#084594"),
+            (0.33, "#2171b5"),
+            (0.50, "#9ecae1"),
+            (0.58, "#238b45"),
+            (0.67, "#ffff66"),
+            (0.75, "#fd8d3c"),
+            (0.83, "#e31a1c"),
+            (0.92, "#99000d"),
+            (1.00, "#67000d")
+        ]
+    },
+
+    "TTT": {
+        "vmin": -20,
+        "vmax": 35,
+        "colors": [
+            (0.000, "#08306b"),
+            (0.255, "#6baed6"),
+            (0.405, "#31a354"),
+            (0.520, "#ffff66"),
+            (0.655, "#fdae61"),
+            (0.735, "#e31a1c"),
+            (0.815, "#99000d"),
+            (0.880, "#6a3d9a"),
+            (0.945, "#c51b8a"),
+            (1.000, "#f768a1")
+        ]
     }
 
 }
@@ -148,7 +340,7 @@ NS = {
 HTTP = requests.Session()
 
 HTTP.headers.update({
-    "User-Agent": "DWD-MOSMIX-Prognosearchiv/1.0"
+    "User-Agent": "DWD-MOSMIX-Deutschlandkarte/1.0"
 })
 
 
@@ -178,11 +370,12 @@ def log(message):
 
 # ============================================================
 # STATIONSDATEN LADEN
+# Entspricht load_station_data() aus main_germany.py
 # ============================================================
 
 def load_station_data():
 
-    log("[1/5] Lade Stationsdaten ...")
+    log("[1/6] Lade Stationsdaten ...")
 
     if not os.path.exists(STATION_FILE):
 
@@ -286,7 +479,7 @@ def load_station_data():
 
 def download_mosmix():
 
-    log("[2/5] Lade aktuelle MOSMIX-L-Datei ...")
+    log("[2/6] Lade aktuelle MOSMIX-Datei ...")
 
     response = get(MOSMIX_URL)
 
@@ -295,14 +488,7 @@ def download_mosmix():
         f"{len(response.content) / 1024 / 1024:.1f} MB"
     )
 
-    content = response.content
-
-    if not zipfile.is_zipfile(BytesIO(content)):
-        raise RuntimeError(
-            "Die heruntergeladene MOSMIX-L-Datei ist kein gültiges KMZ."
-        )
-
-    return content
+    return response.content
 
 
 # ============================================================
@@ -328,7 +514,6 @@ def parse_forecast_values(value_text):
             continue
 
         if not math.isfinite(value) or value <= -900:
-
             result.append(None)
             continue
 
@@ -351,7 +536,6 @@ def parse_time_steps(root):
     ):
 
         try:
-
             timestamp = pd.to_datetime(
                 node.text.strip(),
                 utc=True
@@ -368,45 +552,36 @@ def parse_time_steps(root):
             "Keine MOSMIX-Zeitstempel gefunden."
         )
 
-    time_steps = pd.DatetimeIndex(time_steps)
-
-    if not time_steps.is_monotonic_increasing:
-        raise RuntimeError(
-            "MOSMIX-Zeitstempel sind nicht chronologisch sortiert."
-        )
-
-    if time_steps.has_duplicates:
-        raise RuntimeError(
-            "Doppelte MOSMIX-Zeitstempel gefunden."
-        )
-
     return time_steps
-
-
-def parse_issue_time(root):
-
-    node = root.find(
-        ".//dwd:ProductDefinition/dwd:IssueTime",
-        NS
-    )
-
-    if node is None or not node.text:
-
-        raise RuntimeError(
-            "MOSMIX IssueTime nicht gefunden."
-        )
-
-    return pd.to_datetime(
-        node.text.strip(),
-        utc=True
-    )
 
 
 # ============================================================
 # VERFÜGBARE PROGNOSETAGE
+# Entspricht get_forecast_dates() aus main_germany.py
 # ============================================================
 
-def get_forecast_dates(time_steps):
+def get_forecast_dates(kmz_bytes):
+
+    with zipfile.ZipFile(
+        BytesIO(kmz_bytes)
+    ) as archive:
+
+        kml_files = [
+            name
+            for name in archive.namelist()
+            if name.lower().endswith(".kml")
+        ]
+
+        if not kml_files:
+
+            raise RuntimeError(
+                "Keine KML-Datei in KMZ gefunden."
+            )
+
+        with archive.open(kml_files[0]) as stream:
+            root = ET.parse(stream).getroot()
+
+    time_steps = parse_time_steps(root)
 
     today = pd.Timestamp.now(
         tz="Europe/Berlin"
@@ -430,178 +605,93 @@ def get_forecast_dates(time_steps):
 
 
 # ============================================================
-# MOSMIX-DATEN EINMALIG EINLESEN
+# MOSMIX-LAUFZEIT AUSLESEN
 # ============================================================
 
-def load_mosmix_data(
-    kmz_bytes,
-    station_data
-):
+def parse_issue_time(root):
 
-    log("[3/5] Verarbeite MOSMIX-L-Daten ...")
-
-    with zipfile.ZipFile(
-        BytesIO(kmz_bytes)
-    ) as archive:
-
-        kml_files = [
-            name
-            for name in archive.namelist()
-            if name.lower().endswith(".kml")
-        ]
-
-        if not kml_files:
-
-            raise RuntimeError(
-                "Keine KML-Datei in KMZ gefunden."
-            )
-
-        with archive.open(kml_files[0]) as stream:
-            root = ET.parse(stream).getroot()
-
-    issue_time = parse_issue_time(root)
-
-    time_steps = parse_time_steps(root)
-
-    log(
-        "      MOSMIX-L-Lauf: "
-        + issue_time.strftime("%d.%m.%Y %Hz")
-    )
-
-    log(
-        f"      {len(time_steps)} Prognosezeitpunkte."
-    )
-
-    placemarks = root.findall(
-        ".//kml:Placemark",
+    node = root.find(
+        ".//dwd:ProductDefinition/dwd:IssueTime",
         NS
     )
 
-    log(
-        f"      {len(placemarks)} MOSMIX-Placemarks."
-    )
+    if node is None or not node.text:
 
-    station_lookup = {
-        mosmix_code: {
-            "mosmix_code": mosmix_code,
-            **station_info
-        }
-        for mosmix_code, station_info in (
-            station_data
-            .set_index("mosmix_code")
-            .to_dict("index")
-            .items()
-        )
-    }
-
-    forecasts_by_station = {}
-
-    for placemark in placemarks:
-
-        name_node = placemark.find(
-            "kml:name",
-            NS
+        raise RuntimeError(
+            "MOSMIX IssueTime nicht gefunden."
         )
 
-        if name_node is None or not name_node.text:
-            continue
-
-        mosmix_code = name_node.text.strip()
-
-        if mosmix_code not in station_lookup:
-            continue
-
-        forecasts = {}
-
-        for forecast in placemark.findall(
-            ".//dwd:Forecast",
-            NS
-        ):
-
-            element_name = forecast.get(
-                "{" + NS["dwd"] + "}elementName"
-            )
-
-            if element_name not in PARAMETERS:
-                continue
-
-            value_node = forecast.find(
-                "dwd:value",
-                NS
-            )
-
-            if value_node is None:
-                continue
-
-            values = parse_forecast_values(
-                value_node.text
-            )
-
-            if len(values) != len(time_steps):
-                continue
-
-            forecasts[element_name] = values
-
-        forecasts_by_station[mosmix_code] = {
-            "station": station_lookup[mosmix_code],
-            "forecasts": forecasts
-        }
-
-    log(
-        f"      {len(forecasts_by_station)} "
-        "zugeordnete Stationen."
-    )
-
-    return (
-        time_steps,
-        issue_time,
-        forecasts_by_station
+    return pd.to_datetime(
+        node.text.strip(),
+        utc=True
     )
 
 
 # ============================================================
-# EINHEITENUMRECHNUNG
+# EINZELNE STATION AUSWERTEN
+# Entspricht process_placemark() aus main_germany.py
 # ============================================================
 
-def convert_values(
-    values,
-    conversion
-):
-
-    if conversion == "kelvin":
-
-        return [
-            value - 273.15
-            for value in values
-        ]
-
-    if conversion == "seconds_to_hours":
-
-        return [
-            value / 3600.0
-            for value in values
-        ]
-
-    if conversion == "ms_to_kmh":
-
-        return [
-            value * 3.6
-            for value in values
-        ]
-
-    return values
-
-
-# ============================================================
-# EINZELNE STATION UND EINEN TAG AUSWERTEN
-# ============================================================
-
-def process_station_day(
-    station_info,
-    forecasts,
+def process_placemark(
+    placemark,
     time_steps,
+    station_lookup,
     target_date
 ):
+
+    name_node = placemark.find(
+        "kml:name",
+        NS
+    )
+
+    if name_node is None or not name_node.text:
+        return None
+
+    mosmix_code = name_node.text.strip()
+
+    station_info = station_lookup.get(
+        mosmix_code
+    )
+
+    if station_info is None:
+        return None
+
+    forecasts = {}
+
+    for forecast in placemark.findall(
+        ".//dwd:Forecast",
+        NS
+    ):
+
+        element_name = forecast.get(
+            "{"
+            + NS["dwd"]
+            + "}elementName"
+        )
+
+        if element_name not in PARAMETERS:
+            continue
+
+        value_node = forecast.find(
+            "dwd:value",
+            NS
+        )
+
+        if value_node is None:
+            continue
+
+        values = parse_forecast_values(
+            value_node.text
+        )
+
+        if len(values) != len(time_steps):
+            continue
+
+        forecasts[element_name] = values
+
+    # --------------------------------------------------------
+    # TAGESGRENZEN – AUSSCHLIESSLICH UTC
+    # --------------------------------------------------------
 
     day_start = pd.Timestamp(
         target_date,
@@ -610,16 +700,29 @@ def process_station_day(
 
     day_end = day_start + pd.Timedelta(days=1)
 
+    # --------------------------------------------------------
+    # GRUNDDATEN
+    # --------------------------------------------------------
+
     result = {
-        "mosmix_code": station_info["mosmix_code"],
-        "mosmix_name": station_info["mosmix_name"],
+
+        "mosmix_code": mosmix_code,
+
         "station_id": station_info["station_id"],
+
         "name": station_info["name"],
+
         "bundesland": station_info["bundesland"],
+
         "latitude": station_info["latitude"],
-        "longitude": station_info["longitude"],
-        "stationshoehe": station_info["stationshoehe"]
+
+        "longitude": station_info["longitude"]
+
     }
+
+    # --------------------------------------------------------
+    # SIEBEN PARAMETER BERECHNEN
+    # --------------------------------------------------------
 
     for parameter, config in PARAMETERS.items():
 
@@ -642,23 +745,10 @@ def process_station_day(
             if value is None:
                 continue
 
-            # SunD: Tageswert um 06 UTC am Folgetag.
-            # Der Wert wird dem vorhergehenden UTC-Kalendertag zugeordnet.
+            # TX UND TN:
+            # 12-STUNDEN-INTERVALL 06:00 BIS 18:00 UTC
 
-            if parameter == "SunD":
-
-                sun_timestamp = (
-                    day_end
-                    + pd.Timedelta(hours=6)
-                )
-
-                if timestamp == sun_timestamp:
-                    selected.append(value)
-
-            # TX und TN:
-            # 12-Stunden-Intervall 06:00 bis 18:00 UTC
-
-            elif window_hours == 12:
+            if window_hours == 12:
 
                 target_timestamp = (
                     day_start
@@ -669,8 +759,7 @@ def process_station_day(
                     selected.append(value)
 
             # TTT:
-            # Alle verfügbaren Stunden-/Prognosewerte
-            # von 00:00 bis exklusiv 24:00 UTC.
+            # STUNDENWERTE VON 00:00 BIS EXKLUSIV 24:00
 
             elif window_hours == 0:
 
@@ -681,8 +770,8 @@ def process_station_day(
 
                     selected.append(value)
 
-            # Stundenintervalle:
-            # 01:00 bis einschließlich 24:00 UTC
+            # STUNDENINTERVALLE:
+            # 01:00 BIS EINSCHLIESSLICH 24:00 UTC
 
             else:
 
@@ -698,11 +787,12 @@ def process_station_day(
             result[parameter] = None
             continue
 
-        # RR1c:
+        # RR1c und SunD1:
         # Zurückliegende Tage müssen 24 Werte besitzen.
-        # Für den aktuellen UTC-Tag gilt die Sonderbehandlung.
+        # Für den aktuellen UTC-Tag gilt die bestehende
+        # Sonderbehandlung aus main_germany.py.
 
-        if parameter == "RR1c":
+        if window_hours == 1:
 
             if (
                 len(selected) < 24
@@ -714,14 +804,38 @@ def process_station_day(
                 result[parameter] = None
                 continue
 
-        selected = convert_values(
-            selected,
-            config["conversion"]
-        )
+        # ----------------------------------------------------
+        # EINHEITENUMRECHNUNG
+        # ----------------------------------------------------
 
-        # TX und TN:
-        # 12-Stunden-Extrem mit TTT-Stundenextrem
-        # des gesamten Kalendertages kombinieren.
+        conversion = config["conversion"]
+
+        if conversion == "kelvin":
+
+            selected = [
+                value - 273.15
+                for value in selected
+            ]
+
+        elif conversion == "seconds_to_hours":
+
+            selected = [
+                value / 3600.0
+                for value in selected
+            ]
+
+        elif conversion == "ms_to_kmh":
+
+            selected = [
+                value * 3.6
+                for value in selected
+            ]
+
+        # ----------------------------------------------------
+        # TX UND TN:
+        # 12-STUNDEN-EXTREM MIT TTT-STUNDENEXTREM
+        # DES GESAMTEN KALENDERTAGES KOMBINIEREN
+        # ----------------------------------------------------
 
         if parameter in ("TX", "TN"):
 
@@ -772,127 +886,627 @@ def process_station_day(
 
             continue
 
+        # ----------------------------------------------------
+        # AGGREGATION ALLER ÜBRIGEN PARAMETER
+        # ----------------------------------------------------
+
         aggregation = config["aggregation"]
 
         if aggregation == "max":
-
             final_value = max(selected)
 
         elif aggregation == "min":
-
             final_value = min(selected)
 
         elif aggregation == "mean":
-
             final_value = sum(selected) / len(selected)
 
         elif aggregation == "sum":
-
             final_value = sum(selected)
 
-        elif aggregation == "value":
-
-            final_value = selected[0]
-
         else:
-
             final_value = None
 
         result[parameter] = final_value
 
-    # Tagesgang aus Höchst- und Tiefsttemperatur berechnen.
-
-    if (
-        result["TX"] is not None
-        and result["TN"] is not None
-    ):
-
-        result["TGK"] = (
-            result["TX"] - result["TN"]
-        )
+    if result["TX"] is not None and result["TN"] is not None:
+        result["TGK"] = result["TX"] - result["TN"]
 
     return result
 
 
 # ============================================================
-# CSV-ZEILEN FÜR STATIONSWERTE
+# ALLE MOSMIX-STATIONEN EINES TAGES VERARBEITEN
+# Entspricht process_mosmix() aus main_germany.py
 # ============================================================
 
-def create_station_rows(
-    results,
-    target_date,
-    run_date,
-    created_at,
-    issue_time
+def process_mosmix(
+    kmz_bytes,
+    station_data,
+    target_date
 ):
+
+    log("[3/6] Verarbeite MOSMIX-Prognosen ...")
+
+    station_lookup = (
+        station_data
+        .set_index("mosmix_code")
+        .to_dict("index")
+    )
+
+    with zipfile.ZipFile(
+        BytesIO(kmz_bytes)
+    ) as archive:
+
+        kml_files = [
+            name
+            for name in archive.namelist()
+            if name.lower().endswith(".kml")
+        ]
+
+        if not kml_files:
+
+            raise RuntimeError(
+                "Keine KML-Datei in KMZ gefunden."
+            )
+
+        with archive.open(kml_files[0]) as stream:
+            root = ET.parse(stream).getroot()
+
+    issue_time = parse_issue_time(root)
+
+    log(
+        "      MOSMIX-Lauf: "
+        + issue_time.strftime("%d.%m.%Y %Hz")
+    )
+
+    time_steps = parse_time_steps(root)
+
+    log(
+        f"      {len(time_steps)} Prognosezeitpunkte."
+    )
+
+    placemarks = root.findall(
+        ".//kml:Placemark",
+        NS
+    )
+
+    log(
+        f"      {len(placemarks)} MOSMIX-Placemarks."
+    )
+
+    results = []
+
+    for placemark in placemarks:
+
+        result = process_placemark(
+            placemark,
+            time_steps,
+            station_lookup,
+            target_date
+        )
+
+        if result is not None:
+            results.append(result)
+
+    if not results:
+
+        raise RuntimeError(
+            "Keine Stationen konnten verarbeitet werden."
+        )
+
+    log(
+        f"      {len(results)} Stationen verarbeitet."
+    )
+
+    for parameter in PARAMETERS:
+
+        valid_count = sum(
+            1
+            for result in results
+            if result[parameter] is not None
+        )
+
+        log(
+            f"      {parameter}: "
+            f"{valid_count} gültige Stationen"
+        )
+
+    results.sort(
+        key=lambda x: x["station_id"]
+    )
+
+    return results, issue_time
+
+
+# ============================================================
+# GEODATEN ERSTELLEN
+# Entspricht create_geodata() aus main_germany.py
+# ============================================================
+
+def create_geodata(results):
 
     rows = []
 
     for result in results:
 
-        for parameter, config in PARAMETERS.items():
+        rows.append({
 
-            rows.append({
+            "mosmix_code": result["mosmix_code"],
 
-                "run_date": run_date,
+            "station_id": result["station_id"],
 
-                "run_timestamp": created_at,
+            "name": result["name"],
 
-                "issue_time": issue_time,
+            "bundesland": result["bundesland"],
 
-                "forecast_date": target_date,
+            "lat": result["latitude"],
 
-                "record_type": "station",
+            "lon": result["longitude"],
 
-                "statistic": "station",
+            **{
+                parameter: result[parameter]
+                for parameter in PARAMETERS
+            }
 
-                "region": result["bundesland"],
+        })
 
-                "mosmix_code": result["mosmix_code"],
+    df = pd.DataFrame(rows)
 
-                "mosmix_name": result["mosmix_name"],
+    geometry = gpd.points_from_xy(
+        df["lon"],
+        df["lat"]
+    )
 
-                "station_id": result["station_id"],
-
-                "name": result["name"],
-
-                "bundesland": result["bundesland"],
-
-                "latitude": result["latitude"],
-
-                "longitude": result["longitude"],
-
-                "stationshoehe": result["stationshoehe"],
-
-                "parameter": parameter,
-
-                "parameter_name": config["name"],
-
-                "unit": config["unit"],
-
-                "value": result[parameter]
-
-            })
-
-    return rows
+    return gpd.GeoDataFrame(
+        df,
+        geometry=geometry,
+        crs="EPSG:4326"
+    )
 
 
 # ============================================================
-# BUNDESLAND- UND DEUTSCHLANDWERTE
+# IDW-INTERPOLATION
+# Entspricht interpolate() aus main_germany.py
 # ============================================================
 
-def create_aggregate_rows(
-    results,
-    station_data,
-    target_date,
-    run_date,
-    created_at,
-    issue_time
+def interpolate(
+    germany,
+    gdf,
+    parameter,
+    norm,
+    resolution_x=400,
+    resolution_y=500,
+    neighbors=8,
+    power=2.0
 ):
+
+    valid = gdf[
+        gdf[parameter].notna()
+    ].copy()
+
+    if len(valid) < 3:
+        return None
+
+    source_crs = gdf.crs
+
+    if source_crs is None:
+
+        raise ValueError(
+            "Stationsdaten besitzen kein Koordinatenreferenzsystem."
+        )
+
+    transformer = Transformer.from_crs(
+        source_crs,
+        "EPSG:3035",
+        always_xy=True
+    )
+
+    station_x, station_y = transformer.transform(
+        valid.geometry.x.to_numpy(),
+        valid.geometry.y.to_numpy()
+    )
+
+    station_coordinates = np.column_stack((
+        station_x,
+        station_y
+    ))
+
+    station_values = valid[parameter].to_numpy(
+        dtype=float
+    )
+
+    xmin, ymin, xmax, ymax = germany.total_bounds
+
+    x_values = np.linspace(
+        xmin,
+        xmax,
+        resolution_x
+    )
+
+    y_values = np.linspace(
+        ymin,
+        ymax,
+        resolution_y
+    )
+
+    grid_x, grid_y = np.meshgrid(
+        x_values,
+        y_values
+    )
+
+    grid_x_projected, grid_y_projected = (
+        transformer.transform(
+            grid_x,
+            grid_y
+        )
+    )
+
+    grid_coordinates = np.column_stack((
+        grid_x_projected.ravel(),
+        grid_y_projected.ravel()
+    ))
+
+    tree = cKDTree(
+        station_coordinates
+    )
+
+    k = min(
+        neighbors,
+        len(valid)
+    )
+
+    distances, indices = tree.query(
+        grid_coordinates,
+        k=k
+    )
+
+    if k == 1:
+
+        distances = distances[:, None]
+        indices = indices[:, None]
+
+    weights = 1.0 / np.maximum(
+        distances,
+        0.001
+    ) ** power
+
+    exact = distances[:, 0] < 0.001
+
+    interpolated = np.sum(
+        weights * station_values[indices],
+        axis=1
+    ) / np.sum(
+        weights,
+        axis=1
+    )
+
+    interpolated[exact] = station_values[
+        indices[exact, 0]
+    ]
+
+    interpolated = interpolated.reshape(
+        grid_x.shape
+    )
+
+    germany_geometry = unary_union(
+        germany.geometry
+    )
+
+    inside = vectorized.contains(
+        germany_geometry,
+        grid_x,
+        grid_y
+    )
+
+    interpolated = np.ma.masked_where(
+        ~inside,
+        interpolated
+    )
+
+    return (
+        grid_x,
+        grid_y,
+        interpolated
+    )
+
+
+# ============================================================
+# BESCHRIFTUNGSPOSITIONEN
+# Entspricht calculate_label_positions() aus main_germany.py
+# ============================================================
+
+def calculate_label_positions(
+    ax,
+    gdf,
+    min_distance=25,
+    iterations=8
+):
+
+    if gdf.empty:
+        return {}
+
+    xy = ax.transData.transform(
+        gdf.geometry.apply(
+            lambda p: (p.x, p.y)
+        ).tolist()
+    )
+
+    positions = xy.copy()
+
+    count = len(positions)
+
+    for _ in range(iterations):
+
+        moved = False
+
+        for i in range(count):
+
+            for j in range(i + 1, count):
+
+                dx = (
+                    positions[i][0]
+                    - positions[j][0]
+                )
+
+                dy = (
+                    positions[i][1]
+                    - positions[j][1]
+                )
+
+                distance_sq = (
+                    dx * dx + dy * dy
+                )
+
+                if distance_sq >= min_distance ** 2:
+                    continue
+
+                if distance_sq < 0.01:
+
+                    dx = 1.0
+                    dy = 0.0
+                    distance_sq = 1.0
+
+                distance = math.sqrt(distance_sq)
+
+                push = (
+                    min_distance - distance
+                ) * 0.55
+
+                nx = dx / distance
+                ny = dy / distance
+
+                positions[i][0] += nx * push
+                positions[i][1] += ny * push
+
+                positions[j][0] -= nx * push
+                positions[j][1] -= ny * push
+
+                moved = True
+
+        if not moved:
+            break
+
+    inverse = ax.transData.inverted()
+
+    return {
+        index: inverse.transform(position)
+        for index, position in zip(
+            gdf.index,
+            positions
+        )
+    }
+
+
+# ============================================================
+# LÄNGSTEN ZUSAMMENHÄNGENDEN ZEITRAUM FINDEN
+# ============================================================
+
+def get_longest_period(
+    daily_data,
+    parameter
+):
+
+    available_dates = []
+
+    for target_date in sorted(daily_data):
+
+        gdf = daily_data[target_date]["gdf"]
+
+        if (
+            parameter in gdf.columns
+            and gdf[parameter].notna().any()
+        ):
+
+            available_dates.append(target_date)
+
+    if not available_dates:
+        return []
+
+    periods = []
+    current_period = [available_dates[0]]
+
+    for target_date in available_dates[1:]:
+
+        previous_date = current_period[-1]
+
+        if target_date == previous_date + timedelta(days=1):
+
+            current_period.append(target_date)
+
+        else:
+
+            periods.append(current_period)
+            current_period = [target_date]
+
+    periods.append(current_period)
+
+    # Längster Zeitraum gewinnt.
+    # Bei gleicher Länge gewinnt der zeitlich spätere Zeitraum.
+
+    periods.sort(
+        key=lambda period: (
+            len(period),
+            period[-1]
+        ),
+        reverse=True
+    )
+
+    return periods[0]
+
+
+# ============================================================
+# STATIONSWERTE FÜR EINEN ZEITRAUM BERECHNEN
+# ============================================================
+
+def calculate_period_values(
+    daily_data,
+    station_data,
+    period,
+    metric
+):
+
+    parameter = metric["parameter"]
+    metric_type = metric["type"]
+
+    if not period:
+
+        raise RuntimeError(
+            f"Kein Zeitraum für {metric['title']} vorhanden."
+        )
+
+    # Tagesdaten nach MOSMIX-Code indizieren.
+
+    indexed_data = {}
+
+    for target_date in period:
+
+        gdf = daily_data[target_date]["gdf"]
+
+        if parameter not in gdf.columns:
+
+            indexed_data[target_date] = {}
+            continue
+
+        indexed_data[target_date] = (
+            gdf.drop_duplicates(
+                subset="mosmix_code",
+                keep="first"
+            )
+            .set_index("mosmix_code")
+        )
 
     rows = []
 
-    df = pd.DataFrame(results)
+    for _, station in station_data.iterrows():
+
+        station_code = station["mosmix_code"]
+
+        daily_values = []
+        complete = True
+
+        for target_date in period:
+
+            day_index = indexed_data[target_date]
+
+            if station_code not in day_index.index:
+
+                complete = False
+                break
+
+            value = day_index.at[
+                station_code,
+                parameter
+            ]
+
+            if pd.isna(value):
+
+                complete = False
+                break
+
+            daily_values.append(
+                float(value)
+            )
+
+        # Nur Stationen verwenden, die an jedem einzelnen
+        # Tag des ausgewählten Zeitraums einen gültigen
+        # Wert besitzen.
+
+        if (
+            not complete
+            or len(daily_values) != len(period)
+        ):
+            continue
+
+        if metric_type == "count":
+
+            value = sum(
+                1
+                for daily_value in daily_values
+                if metric["threshold"](daily_value)
+            )
+
+        elif metric_type == "mean":
+
+            value = float(
+                np.mean(daily_values)
+            )
+
+        else:
+
+            raise ValueError(
+                f"Unbekannter Kennzahltyp: {metric_type}"
+            )
+
+        rows.append({
+
+            "mosmix_code": station_code,
+
+            "station_id": station["station_id"],
+
+            "name": station["name"],
+
+            "bundesland": station["bundesland"],
+
+            "lat": station["latitude"],
+
+            "lon": station["longitude"],
+
+            "value": value
+
+        })
+
+    if not rows:
+
+        raise RuntimeError(
+            f"Keine Station besitzt für {metric['title']} "
+            f"vollständige Werte vom "
+            f"{period[0]:%d.%m.%Y} bis "
+            f"{period[-1]:%d.%m.%Y}."
+        )
+
+    df = pd.DataFrame(rows)
+
+    geometry = gpd.points_from_xy(
+        df["lon"],
+        df["lat"]
+    )
+
+    return gpd.GeoDataFrame(
+        df,
+        geometry=geometry,
+        crs="EPSG:4326"
+    )
+
+
+# ============================================================
+# BUNDESLAND- UND DEUTSCHLAND-STATISTIK
+# ============================================================
+
+def calculate_statistics(
+    gdf,
+    station_data
+):
 
     state_names = sorted(
         station_data["bundesland"]
@@ -900,141 +1514,847 @@ def create_aggregate_rows(
         .unique()
     )
 
-    regions = [
-        (
-            "bundesland",
-            state,
-            df.loc[
-                df["bundesland"] == state
-            ]
+    state_rows = []
+
+    for state in state_names:
+
+        values = gdf.loc[
+            gdf["bundesland"] == state,
+            "value"
+        ].dropna()
+
+        state_rows.append({
+
+            "bundesland": state,
+
+            "max": (
+                values.max()
+                if not values.empty
+                else None
+            ),
+
+            "mean": (
+                values.mean()
+                if not values.empty
+                else None
+            ),
+
+            "min": (
+                values.min()
+                if not values.empty
+                else None
+            )
+
+        })
+
+    values = gdf["value"].dropna()
+
+    germany_stats = {
+
+        "max": (
+            values.max()
+            if not values.empty
+            else None
+        ),
+
+        "mean": (
+            values.mean()
+            if not values.empty
+            else None
+        ),
+
+        "min": (
+            values.min()
+            if not values.empty
+            else None
         )
-        for state in state_names
-    ]
 
-    regions.append((
-        "deutschland",
-        "Deutschland",
-        df
-    ))
+    }
 
-    for record_type, region, region_df in regions:
-
-        for parameter, config in PARAMETERS.items():
-
-            values = pd.to_numeric(
-                region_df[parameter],
-                errors="coerce"
-            ).dropna()
-
-            statistics = {
-
-                "max": (
-                    values.max()
-                    if not values.empty
-                    else None
-                ),
-
-                "mean": (
-                    values.mean()
-                    if not values.empty
-                    else None
-                ),
-
-                "min": (
-                    values.min()
-                    if not values.empty
-                    else None
-                )
-
-            }
-
-            for statistic, value in statistics.items():
-
-                rows.append({
-
-                    "run_date": run_date,
-
-                    "run_timestamp": created_at,
-
-                    "issue_time": issue_time,
-
-                    "forecast_date": target_date,
-
-                    "record_type": record_type,
-
-                    "statistic": statistic,
-
-                    "region": region,
-
-                    "mosmix_code": "",
-
-                    "mosmix_name": "",
-
-                    "station_id": "",
-
-                    "name": "",
-
-                    "bundesland": (
-                        region
-                        if record_type == "bundesland"
-                        else ""
-                    ),
-
-                    "latitude": None,
-
-                    "longitude": None,
-
-                    "stationshoehe": None,
-
-                    "parameter": parameter,
-
-                    "parameter_name": config["name"],
-
-                    "unit": config["unit"],
-
-                    "value": value
-
-                })
-
-    return rows
+    return (
+        pd.DataFrame(state_rows),
+        germany_stats
+    )
 
 
 # ============================================================
-# BEREITS ARCHIVIERTEN MOSMIX-LAUF PRÜFEN
+# FARBEN UND NORMIERUNG
 # ============================================================
 
-def already_archived_run(
-    issue_time,
-    run_date
+def get_metric_style(
+    metric,
+    number_of_days
 ):
 
-    output_file = get_archive_file(run_date)
+    if metric["type"] == "mean":
 
-    if not os.path.exists(output_file):
-        return False
+        parameter = metric["parameter"]
 
-    target_issue_time = pd.Timestamp(
-        issue_time
-    ).isoformat()
+        style = PLOT_STYLES[parameter]
 
-    for chunk in pd.read_csv(
-        output_file,
-        usecols=["issue_time"],
-        dtype=str,
-        encoding="utf-8",
-        compression="gzip",
-        chunksize=500_000
+        cmap = LinearSegmentedColormap.from_list(
+            parameter,
+            style["colors"]
+        )
+
+        norm = Normalize(
+            vmin=style["vmin"],
+            vmax=style["vmax"],
+            clip=True
+        )
+
+        return cmap, norm
+
+    cmap = LinearSegmentedColormap.from_list(
+        metric["title"],
+        metric["colors"]
+    )
+
+    norm = Normalize(
+        vmin=0,
+        vmax=max(1, number_of_days),
+        clip=True
+    )
+
+    return cmap, norm
+
+
+# ============================================================
+# WERTE FORMATIEREN
+# ============================================================
+
+def format_value(value, integer=False):
+
+    if value is None or pd.isna(value):
+        return "–"
+
+    if integer:
+        return str(int(value))
+
+    return f"{value:.1f}".replace(".", ",")
+
+
+# ============================================================
+# BUNDESLAND- UND DEUTSCHLANDÜBERSICHT
+# Angelehnt an draw_state_summary() aus main_germany.py
+# ============================================================
+
+def draw_state_summary(
+    ax,
+    state_df,
+    germany_stats,
+    metric,
+    period,
+    created_at,
+    issue_time
+):
+
+    ax.axis("off")
+
+    accent = "#a50026"
+
+    ax.text(
+        0.0,
+        0.995,
+        metric["title"],
+        transform=ax.transAxes,
+        fontsize=11,
+        fontweight="bold",
+        va="top",
+        color="#555555"
+    )
+
+    ax.text(
+        0.0,
+        0.963,
+        "Zeitraum",
+        transform=ax.transAxes,
+        fontsize=10.5,
+        va="top",
+        color="#777777"
+    )
+
+    ax.text(
+        1.0,
+        0.963,
+        (
+            f"{period[0]:%d.%m.%Y} – "
+            f"{period[-1]:%d.%m.%Y}"
+        ),
+        transform=ax.transAxes,
+        fontsize=10.5,
+        ha="right",
+        va="top",
+        color="#333333"
+    )
+
+    ax.text(
+        0.0,
+        0.925,
+        "MOSMIX-Lauf",
+        transform=ax.transAxes,
+        fontsize=10.5,
+        va="top",
+        color="#777777"
+    )
+
+    ax.text(
+        1.0,
+        0.925,
+        issue_time.strftime("%d.%m.%Y %Hz"),
+        transform=ax.transAxes,
+        fontsize=10.5,
+        ha="right",
+        va="top",
+        color="#333333"
+    )
+
+    ax.text(
+        0.0,
+        0.887,
+        "Erstellt am",
+        transform=ax.transAxes,
+        fontsize=10.5,
+        va="top",
+        color="#777777"
+    )
+
+    ax.text(
+        1.0,
+        0.887,
+        created_at.strftime("%d.%m.%Y %H:%M:%S") + " Uhr",
+        transform=ax.transAxes,
+        fontsize=10.5,
+        ha="right",
+        va="top",
+        color="#333333"
+    )
+
+    ax.plot(
+        [0.0, 1.0],
+        [0.845, 0.845],
+        transform=ax.transAxes,
+        color="#bdbdbd",
+        linewidth=0.8,
+        clip_on=False
+    )
+
+    ax.text(
+        0.0,
+        0.815,
+        "Bundesland",
+        transform=ax.transAxes,
+        fontsize=11,
+        fontweight="bold",
+        va="top",
+        color="#333333"
+    )
+
+    columns = [
+        (0.68, "MAX"),
+        (0.84, "Ø"),
+        (0.98, "MIN")
+    ]
+
+    for x, label in columns:
+
+        ax.text(
+            x,
+            0.815,
+            label,
+            transform=ax.transAxes,
+            fontsize=10.5,
+            fontweight="bold",
+            ha="center",
+            va="top",
+            color=accent
+        )
+
+    ax.plot(
+        [0.0, 1.0],
+        [0.775, 0.775],
+        transform=ax.transAxes,
+        color="#bdbdbd",
+        linewidth=0.8,
+        clip_on=False
+    )
+
+    y = 0.748
+    line_height = 0.0415
+
+    for _, row in state_df.iterrows():
+
+        ax.text(
+            0.0,
+            y,
+            row["bundesland"],
+            transform=ax.transAxes,
+            fontsize=10.5,
+            va="center",
+            color="#333333"
+        )
+
+        values = [
+            row["max"],
+            row["mean"],
+            row["min"]
+        ]
+
+        for (x, column_label), value in zip(
+            columns,
+            values
+        ):
+
+            ax.text(
+                x,
+                y,
+                format_value(
+                    value,
+                    integer=(
+                        metric["type"] == "count"
+                        and column_label != "Ø"
+                    )
+                ),
+                transform=ax.transAxes,
+                fontsize=10.5,
+                ha="center",
+                va="center",
+                color="#333333"
+            )
+
+        y -= line_height
+
+    y -= 0.012
+
+    ax.plot(
+        [0.0, 1.0],
+        [y + 0.021, y + 0.021],
+        transform=ax.transAxes,
+        color="#bdbdbd",
+        linewidth=0.8,
+        clip_on=False
+    )
+
+    ax.text(
+        0.0,
+        y,
+        "Deutschland",
+        transform=ax.transAxes,
+        fontsize=11,
+        fontweight="bold",
+        va="center",
+        color="#222222"
+    )
+
+    values = [
+        germany_stats["max"],
+        germany_stats["mean"],
+        germany_stats["min"]
+    ]
+
+    for (x, column_label), value in zip(
+        columns,
+        values
     ):
 
-        if chunk["issue_time"].eq(target_issue_time).any():
-            return True
-
-    return False
+        ax.text(
+            x,
+            y,
+            format_value(
+                value,
+                integer=(
+                    metric["type"] == "count"
+                    and column_label != "Ø"
+                )
+            ),
+            transform=ax.transAxes,
+            fontsize=11,
+            fontweight="bold",
+            ha="center",
+            va="center",
+            color=accent
+        )
 
 
 # ============================================================
-# SPERRE
+# LEGENDE
 # ============================================================
+
+def draw_parameter_legend(
+    ax,
+    cmap,
+    norm,
+    metric,
+    number_of_days
+):
+
+    ax.clear()
+
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+
+    if metric["type"] == "count":
+
+        title = (
+            f"Anzahl der Tage ({number_of_days} Tage)"
+        )
+
+        ticks = list(
+            range(number_of_days + 1)
+        )
+
+    else:
+
+        parameter = metric["parameter"]
+
+        if parameter == "TX":
+
+            title = "Mittlere Tageshöchsttemperatur in °C"
+            ticks = list(range(-20, 51, 5))
+
+        elif parameter == "TN":
+
+            title = "Mittlere Tagestiefsttemperatur in °C"
+            ticks = list(range(-30, 31, 5))
+
+        else:
+
+            title = "Mittlere Tagesmitteltemperatur in °C"
+            ticks = list(range(-20, 36, 5))
+
+    ax.text(
+        0.5,
+        0.91,
+        title,
+        transform=ax.transAxes,
+        ha="center",
+        va="center",
+        fontsize=11,
+        fontweight="bold",
+        color="#333333"
+    )
+
+    gradient_array = [
+        [
+            cmap(
+                norm(
+                    norm.vmin
+                    + (
+                        norm.vmax - norm.vmin
+                    ) * i / 255
+                )
+            )
+            for i in range(256)
+        ]
+    ]
+
+    ax.imshow(
+        gradient_array,
+        extent=[0.08, 0.92, 0.48, 0.72],
+        aspect="auto",
+        interpolation="nearest"
+    )
+
+    for value in ticks:
+
+        if value < norm.vmin or value > norm.vmax:
+            continue
+
+        if norm.vmax == norm.vmin:
+            continue
+
+        x = 0.08 + (
+            (value - norm.vmin)
+            / (norm.vmax - norm.vmin)
+        ) * 0.84
+
+        if x < 0.08 or x > 0.92:
+            continue
+
+        ax.plot(
+            [x, x],
+            [0.44, 0.48],
+            transform=ax.transAxes,
+            color="#555555",
+            linewidth=0.6
+        )
+
+        ax.text(
+            x,
+            0.34,
+            str(value),
+            transform=ax.transAxes,
+            ha="center",
+            va="center",
+            fontsize=10.5,
+            color="#333333"
+        )
+
+
+# ============================================================
+# DEUTSCHLANDKARTE ERSTELLEN
+# ============================================================
+
+def plot_map(
+    germany,
+    gdf,
+    state_df,
+    germany_stats,
+    metric,
+    period,
+    created_at,
+    issue_time,
+    output_file
+):
+
+    log(
+        f"      Erstelle {output_file} ..."
+    )
+
+    number_of_days = len(period)
+
+    cmap, norm = get_metric_style(
+        metric,
+        number_of_days
+    )
+
+    fig = plt.figure(
+        figsize=(15, 14),
+        facecolor="white"
+    )
+
+    gs = fig.add_gridspec(
+        2,
+        2,
+        height_ratios=[12, 1.25],
+        width_ratios=[4.7, 2.25],
+        hspace=0.06,
+        wspace=0.005
+    )
+
+    ax = fig.add_subplot(gs[0, 0])
+    summary_ax = fig.add_subplot(gs[0, 1])
+    legend_ax = fig.add_subplot(gs[1, :])
+
+    # --------------------------------------------------------
+    # DEUTSCHLAND – GRUNDFLÄCHE
+    # --------------------------------------------------------
+
+    germany.plot(
+        ax=ax,
+        color="#e2e2e2",
+        edgecolor="#555555",
+        linewidth=0.55,
+        zorder=1
+    )
+
+    # --------------------------------------------------------
+    # ACHSENBEREICH
+    # --------------------------------------------------------
+
+    xmin, ymin, xmax, ymax = germany.total_bounds
+
+    padx = (xmax - xmin) * 0.025
+    pady = (ymax - ymin) * 0.025
+
+    ax.set_xlim(
+        xmin - padx,
+        xmax + padx
+    )
+
+    ax.set_ylim(
+        ymin - pady,
+        ymax + pady
+    )
+
+    ax.set_xlabel(
+        "Längengrad (°)",
+        fontsize=11,
+        color="#555555",
+        labelpad=5
+    )
+
+    ax.set_ylabel(
+        "Breitengrad (°)",
+        fontsize=11,
+        color="#555555",
+        labelpad=5
+    )
+
+    ax.tick_params(
+        axis="both",
+        labelsize=10,
+        colors="#555555"
+    )
+
+    # --------------------------------------------------------
+    # RÄUMLICHE IDW-INTERPOLATION
+    # --------------------------------------------------------
+
+    interpolation = interpolate(
+        germany=germany,
+        gdf=gdf,
+        parameter="value",
+        norm=norm,
+        resolution_x=RESOLUTION_X,
+        resolution_y=RESOLUTION_Y,
+        neighbors=NEIGHBORS,
+        power=POWER
+    )
+
+    if interpolation is not None:
+
+        grid_x, grid_y, interpolated_values = interpolation
+
+        ax.pcolormesh(
+            grid_x,
+            grid_y,
+            interpolated_values,
+            cmap=cmap,
+            norm=norm,
+            shading="auto",
+            alpha=0.96,
+            zorder=2
+        )
+
+        germany.boundary.plot(
+            ax=ax,
+            color="#555555",
+            linewidth=0.55,
+            zorder=4
+        )
+
+    # --------------------------------------------------------
+    # STATIONEN
+    # --------------------------------------------------------
+
+    valid = gdf[
+        gdf["value"].notna()
+    ].copy()
+
+    label_positions = calculate_label_positions(
+        ax,
+        valid,
+        min_distance=24,
+        iterations=7
+    )
+
+    # --------------------------------------------------------
+    # BESCHRIFTUNGEN
+    # --------------------------------------------------------
+
+    for index, row in valid.iterrows():
+
+        value = row["value"]
+
+        if index in label_positions:
+
+            text_x, text_y = label_positions[index]
+
+        else:
+
+            text_x = row.geometry.x
+            text_y = row.geometry.y
+
+        ax.text(
+            text_x,
+            text_y,
+            format_value(
+                value,
+                integer=metric["type"] == "count"
+            ),
+            fontsize=10,
+            fontfamily="DejaVu Sans",
+            fontweight="bold",
+            ha="center",
+            va="center",
+            color="#000000",
+            zorder=10
+        )
+
+    # --------------------------------------------------------
+    # TITEL
+    # --------------------------------------------------------
+
+    map_title = (
+        metric["title"]
+        + "\n"
+        + metric["description"]
+        + " – "
+        + period[0].strftime("%d.%m.%Y")
+        + " bis "
+        + period[-1].strftime("%d.%m.%Y")
+    )
+
+    ax.set_title(
+        map_title,
+        fontsize=18,
+        fontweight="bold",
+        pad=4
+    )
+
+    # --------------------------------------------------------
+    # RECHTE ÜBERSICHT
+    # --------------------------------------------------------
+
+    draw_state_summary(
+        summary_ax,
+        state_df,
+        germany_stats,
+        metric,
+        period,
+        created_at,
+        issue_time
+    )
+
+    # --------------------------------------------------------
+    # LEGENDE
+    # --------------------------------------------------------
+
+    draw_parameter_legend(
+        legend_ax,
+        cmap,
+        norm,
+        metric,
+        number_of_days
+    )
+
+    # --------------------------------------------------------
+    # SPEICHERN
+    # --------------------------------------------------------
+
+    fig.subplots_adjust(
+        left=0.02,
+        right=0.97,
+        top=0.96,
+        bottom=0.025
+    )
+
+    fig.savefig(
+        output_file,
+        dpi=65,
+        facecolor="white",
+        edgecolor="none",
+        format="png"
+    )
+
+    plt.close(fig)
+
+    if (
+        not os.path.exists(output_file)
+        or os.path.getsize(output_file) == 0
+    ):
+
+        raise RuntimeError(
+            f"Karte wurde nicht korrekt gespeichert: {output_file}"
+        )
+
+    log(
+        f"      Fertig: {output_file}"
+    )
+
+
+# ============================================================
+# EINE STATISTIKKARTE ERSTELLEN
+# ============================================================
+
+def create_metric_map(
+    key,
+    metric,
+    daily_data,
+    station_data,
+    germany,
+    created_at
+):
+
+    parameter = metric["parameter"]
+
+    log("")
+    log("=" * 70)
+    log(f"STATISTIK: {metric['title']}")
+    log("=" * 70)
+
+    period = get_longest_period(
+        daily_data,
+        parameter
+    )
+
+    if not period:
+
+        raise RuntimeError(
+            f"Keine verfügbaren Prognosetage für {parameter}."
+        )
+
+    log(
+        f"Zeitraum: "
+        f"{period[0]:%d.%m.%Y} bis "
+        f"{period[-1]:%d.%m.%Y} "
+        f"({len(period)} Tage)"
+    )
+
+    gdf = calculate_period_values(
+        daily_data,
+        station_data,
+        period,
+        metric
+    )
+
+    log(
+        f"{len(gdf)} Stationen mit vollständigen "
+        f"Werten im Zeitraum."
+    )
+
+    state_df, germany_stats = calculate_statistics(
+        gdf,
+        station_data
+    )
+
+    issue_time = daily_data[
+        period[-1]
+    ]["issue_time"]
+
+    output_file = os.path.join(
+        OUTPUT_DIR,
+        f"{key}.png"
+    )
+
+    plot_map(
+        germany=germany,
+        gdf=gdf,
+        state_df=state_df,
+        germany_stats=germany_stats,
+        metric=metric,
+        period=period,
+        created_at=created_at,
+        issue_time=issue_time,
+        output_file=output_file
+    )
+
+
+# ============================================================
+# TAGESMARKER
+# ============================================================
+
+def already_completed_today():
+
+    today = pd.Timestamp.now(
+        tz="Europe/Berlin"
+    ).strftime("%Y-%m-%d")
+
+    if not os.path.exists(MARKER_FILE):
+        return False
+
+    with open(
+        MARKER_FILE,
+        "r",
+        encoding="utf-8"
+    ) as file:
+
+        previous_date = file.read().strip()
+
+    return previous_date == today
+
 
 def acquire_lock():
 
@@ -1066,58 +2386,19 @@ def release_lock():
         os.remove(LOCK_FILE)
 
 
-# ============================================================
-# CSV SCHREIBEN
-# ============================================================
+def write_success_marker():
 
-def save_archive(
-    rows,
-    run_date
-):
+    today = pd.Timestamp.now(
+        tz="Europe/Berlin"
+    ).strftime("%Y-%m-%d")
 
-    if not rows:
-
-        raise RuntimeError(
-            "Es wurden keine CSV-Datensätze erzeugt."
-        )
-
-    new_data = pd.DataFrame(rows)
-
-    output_file = get_archive_file(run_date)
-
-    file_exists = os.path.exists(output_file)
-
-    # GZIP erlaubt das Anhängen weiterer komprimierter
-    # Datenblöcke. Die Datei bleibt eine reguläre CSV.gz
-    # und kann vollständig mit pandas eingelesen werden.
-
-    with gzip.open(
-        output_file,
-        mode="at",
-        encoding="utf-8",
-        newline=""
+    with open(
+        MARKER_FILE,
+        "w",
+        encoding="utf-8"
     ) as file:
 
-        new_data.to_csv(
-            file,
-            index=False,
-            sep=",",
-            header=not file_exists,
-            na_rep=""
-        )
-
-    log(
-        f"      {len(new_data)} neue Datensätze gespeichert."
-    )
-
-    log(
-        f"      Archivdatei: {output_file}"
-    )
-
-    log(
-        f"      Dateigröße: "
-        f"{os.path.getsize(output_file) / 1024 / 1024:.2f} MB"
-    )
+        file.write(today)
 
 
 # ============================================================
@@ -1128,13 +2409,29 @@ def main():
 
     log("")
     log("=" * 70)
-    log("MOSMIX-L – PROGNOSEARCHIV DEUTSCHLAND")
+    log("MOSMIX – DEUTSCHLAND PERIODENSTATISTIKEN")
     log("=" * 70)
 
     os.makedirs(
         OUTPUT_DIR,
         exist_ok=True
     )
+
+    if already_completed_today() and not FORCE_RECREATE:
+
+        log(
+            "Die Statistikkarten wurden heute bereits "
+            "erfolgreich erstellt."
+        )
+
+        return
+
+    if FORCE_RECREATE:
+
+        log(
+            "Erzwungene Neuerstellung aktiviert. "
+            "Der Tagesmarker wird ignoriert."
+        )
 
     if not acquire_lock():
 
@@ -1148,11 +2445,7 @@ def main():
 
         created_at = pd.Timestamp.now(
             tz="Europe/Berlin"
-        ).isoformat()
-
-        run_date = pd.Timestamp.now(
-            tz="Europe/Berlin"
-        ).strftime("%Y-%m-%d")
+        ).to_pydatetime()
 
         # ----------------------------------------------------
         # 1. STATIONSDATEN
@@ -1167,32 +2460,14 @@ def main():
         kmz_bytes = download_mosmix()
 
         # ----------------------------------------------------
-        # 3. MOSMIX-DATEN EINLESEN
+        # 3. VERFÜGBARE PROGNOSETAGE
         # ----------------------------------------------------
 
-        (
-            time_steps,
-            issue_time,
-            forecasts_by_station
-        ) = load_mosmix_data(
-            kmz_bytes,
-            station_data
-        )
-
-        if already_archived_run(issue_time, run_date):
-
-            log(
-                "Dieser MOSMIX-L-Lauf wurde bereits archiviert. Abbruch."
-            )
-
-            return
-
         forecast_dates = get_forecast_dates(
-            time_steps
+            kmz_bytes
         )
 
         log("")
-
         log(
             f"{len(forecast_dates)} Prognosetage gefunden:"
         )
@@ -1204,10 +2479,38 @@ def main():
             )
 
         # ----------------------------------------------------
-        # 4. ALLE PROGNOSETAGE AUSWERTEN
+        # 4. DEUTSCHLAND-GEOMETRIE
         # ----------------------------------------------------
 
-        all_rows = []
+        log("[4/6] Lade Deutschland-Geometrie ...")
+
+        if not os.path.exists(SHAPEFILE):
+
+            raise FileNotFoundError(
+                f"Geodatei nicht gefunden: {SHAPEFILE}"
+            )
+
+        germany = gpd.read_file(
+            SHAPEFILE
+        )
+
+        if germany.empty:
+
+            raise RuntimeError(
+                "Deutschland-Geometrie ist leer."
+            )
+
+        if germany.crs is None:
+
+            raise RuntimeError(
+                "Deutschland-Geometrie besitzt kein CRS."
+            )
+
+        # ----------------------------------------------------
+        # 5. ALLE PROGNOSETAGE VERARBEITEN
+        # ----------------------------------------------------
+
+        daily_data = {}
 
         for day_number, target_date in enumerate(
             forecast_dates,
@@ -1224,100 +2527,91 @@ def main():
 
             log("=" * 70)
 
-            results = []
+            results, issue_time = process_mosmix(
+                kmz_bytes,
+                station_data,
+                target_date
+            )
 
-            for mosmix_code, station_data_entry in (
-                forecasts_by_station.items()
-            ):
+            log("[4/6] Erstelle Geodaten ...")
 
-                result = process_station_day(
-                    station_info=station_data_entry["station"],
-                    forecasts=station_data_entry["forecasts"],
-                    time_steps=time_steps,
-                    target_date=target_date
-                )
-
-                results.append(result)
+            gdf = create_geodata(
+                results
+            )
 
             log(
-                f"      {len(results)} Stationen ausgewertet."
+                f"      {len(gdf)} Stationen verarbeitet."
             )
 
-            for parameter in PARAMETERS:
+            if germany.crs is not None:
 
-                valid_count = sum(
-                    1
-                    for result in results
-                    if result[parameter] is not None
+                gdf = gdf.set_crs(
+                    germany.crs,
+                    allow_override=True
                 )
 
-                log(
-                    f"      {parameter}: "
-                    f"{valid_count} gültige Stationen"
-                )
+            daily_data[target_date] = {
 
-            # Stationswerte
+                "gdf": gdf,
 
-            all_rows.extend(
-                create_station_rows(
-                    results=results,
-                    target_date=target_date,
-                    run_date=run_date,
-                    created_at=created_at,
-                    issue_time=issue_time.isoformat()
-                )
-            )
+                "issue_time": issue_time
 
-            # Bundesland- und Deutschlandwerte
+            }
 
-            all_rows.extend(
-                create_aggregate_rows(
-                    results=results,
-                    station_data=station_data,
-                    target_date=target_date,
-                    run_date=run_date,
-                    created_at=created_at,
-                    issue_time=issue_time.isoformat()
-                )
-            )
-
-        if not all_rows:
+        if not daily_data:
 
             raise RuntimeError(
-                "Es wurden keine Prognosedaten erzeugt."
+                "Es konnten keine Tagesdaten verarbeitet werden."
             )
 
         # ----------------------------------------------------
-        # 5. CSV ARCHIVIEREN
+        # 6. ACHT STATISTIKKARTEN ERSTELLEN
         # ----------------------------------------------------
 
-        log("")
-        log("[5/5] Schreibe Prognosearchiv ...")
+        created_maps = []
 
-        save_archive(
-            all_rows,
-            run_date
-        )
+        for key, metric in METRICS.items():
+
+            create_metric_map(
+                key=key,
+                metric=metric,
+                daily_data=daily_data,
+                station_data=station_data,
+                germany=germany,
+                created_at=created_at
+            )
+
+            created_maps.append(key)
+
+        if len(created_maps) != len(METRICS):
+
+            raise RuntimeError(
+                "Nicht alle acht Statistikkarten wurden erstellt."
+            )
+
+        # ----------------------------------------------------
+        # TAGESMARKER ERST NACH ERFOLGREICHER ERSTELLUNG
+        # ALLER ACHT KARTEN SCHREIBEN
+        # ----------------------------------------------------
+
+        write_success_marker()
 
         log("")
         log("=" * 70)
-        log("MOSMIX-L-PROGNOSEARCHIV ERFOLGREICH AKTUALISIERT")
+        log("ALLE STATISTIKKARTEN ERFOLGREICH ERSTELLT")
         log("=" * 70)
 
-        log(
-            f"Prognoselauf: {issue_time.strftime('%d.%m.%Y %Hz')}"
-        )
+        for key in created_maps:
+
+            log(
+                os.path.join(
+                    OUTPUT_DIR,
+                    f"{key}.png"
+                )
+            )
 
         log(
-            f"Prognosetage: {len(forecast_dates)}"
-        )
-
-        log(
-            f"Neue Datensätze: {len(all_rows)}"
-        )
-
-        log(
-            f"Ausgabedatei: {get_archive_file(run_date)}"
+            f"Ausgabeordner: {OUTPUT_DIR}"
         )
 
     finally:
