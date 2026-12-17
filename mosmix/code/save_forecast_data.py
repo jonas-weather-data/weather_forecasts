@@ -1,4 +1,3 @@
-
 import os
 import math
 import zipfile
@@ -18,8 +17,8 @@ import requests
 
 MOSMIX_URL = (
     "https://opendata.dwd.de/weather/local_forecasts/"
-    "mos/MOSMIX_S/all_stations/kml/"
-    "MOSMIX_S_LATEST_240.kmz"
+    "mos/MOSMIX_L/all_stations/kml/"
+    "MOSMIX_L_LATEST.kmz"
 )
 
 BASE_DIR = os.path.dirname(
@@ -102,11 +101,11 @@ PARAMETERS = {
         "conversion": "kelvin"
     },
 
-    "SunD1": {
-        "name": "Sonnenscheindauer",
+    "SunD": {
+        "name": "Sonnenscheindauer des Vortages",
         "unit": "h",
-        "aggregation": "sum",
-        "window_hours": 1,
+        "aggregation": "value",
+        "window_hours": 0,
         "conversion": "seconds_to_hours"
     },
 
@@ -287,7 +286,7 @@ def load_station_data():
 
 def download_mosmix():
 
-    log("[2/5] Lade aktuelle MOSMIX-Datei ...")
+    log("[2/5] Lade aktuelle MOSMIX-L-Datei ...")
 
     response = get(MOSMIX_URL)
 
@@ -296,7 +295,14 @@ def download_mosmix():
         f"{len(response.content) / 1024 / 1024:.1f} MB"
     )
 
-    return response.content
+    content = response.content
+
+    if not zipfile.is_zipfile(BytesIO(content)):
+        raise RuntimeError(
+            "Die heruntergeladene MOSMIX-L-Datei ist kein gültiges KMZ."
+        )
+
+    return content
 
 
 # ============================================================
@@ -362,6 +368,18 @@ def parse_time_steps(root):
             "Keine MOSMIX-Zeitstempel gefunden."
         )
 
+    time_steps = pd.DatetimeIndex(time_steps)
+
+    if not time_steps.is_monotonic_increasing:
+        raise RuntimeError(
+            "MOSMIX-Zeitstempel sind nicht chronologisch sortiert."
+        )
+
+    if time_steps.has_duplicates:
+        raise RuntimeError(
+            "Doppelte MOSMIX-Zeitstempel gefunden."
+        )
+
     return time_steps
 
 
@@ -420,7 +438,7 @@ def load_mosmix_data(
     station_data
 ):
 
-    log("[3/5] Verarbeite MOSMIX-Daten ...")
+    log("[3/5] Verarbeite MOSMIX-L-Daten ...")
 
     with zipfile.ZipFile(
         BytesIO(kmz_bytes)
@@ -446,7 +464,7 @@ def load_mosmix_data(
     time_steps = parse_time_steps(root)
 
     log(
-        "      MOSMIX-Lauf: "
+        "      MOSMIX-L-Lauf: "
         + issue_time.strftime("%d.%m.%Y %Hz")
     )
 
@@ -624,10 +642,23 @@ def process_station_day(
             if value is None:
                 continue
 
+            # SunD: Tageswert um 06 UTC am Folgetag.
+            # Der Wert wird dem vorhergehenden UTC-Kalendertag zugeordnet.
+
+            if parameter == "SunD":
+
+                sun_timestamp = (
+                    day_end
+                    + pd.Timedelta(hours=6)
+                )
+
+                if timestamp == sun_timestamp:
+                    selected.append(value)
+
             # TX und TN:
             # 12-Stunden-Intervall 06:00 bis 18:00 UTC
 
-            if window_hours == 12:
+            elif window_hours == 12:
 
                 target_timestamp = (
                     day_start
@@ -638,7 +669,8 @@ def process_station_day(
                     selected.append(value)
 
             # TTT:
-            # Stundenwerte von 00:00 bis exklusiv 24:00 UTC
+            # Alle verfügbaren Stunden-/Prognosewerte
+            # von 00:00 bis exklusiv 24:00 UTC.
 
             elif window_hours == 0:
 
@@ -666,11 +698,11 @@ def process_station_day(
             result[parameter] = None
             continue
 
-        # RR1c und SunD1:
+        # RR1c:
         # Zurückliegende Tage müssen 24 Werte besitzen.
         # Für den aktuellen UTC-Tag gilt die Sonderbehandlung.
 
-        if window_hours == 1:
+        if parameter == "RR1c":
 
             if (
                 len(selected) < 24
@@ -757,6 +789,10 @@ def process_station_day(
         elif aggregation == "sum":
 
             final_value = sum(selected)
+
+        elif aggregation == "value":
+
+            final_value = selected[0]
 
         else:
 
@@ -964,31 +1000,36 @@ def create_aggregate_rows(
 
 
 # ============================================================
-# TAGESSTATUS PRÜFEN
+# BEREITS ARCHIVIERTEN MOSMIX-LAUF PRÜFEN
 # ============================================================
 
-def already_completed_today():
+def already_archived_run(
+    issue_time,
+    run_date
+):
 
-    today = pd.Timestamp.now(
-        tz="Europe/Berlin"
-    ).strftime("%Y-%m-%d")
-
-    output_file = get_archive_file(today)
+    output_file = get_archive_file(run_date)
 
     if not os.path.exists(output_file):
         return False
 
-    existing_dates = pd.read_csv(
+    target_issue_time = pd.Timestamp(
+        issue_time
+    ).isoformat()
+
+    for chunk in pd.read_csv(
         output_file,
-        usecols=["run_date"],
+        usecols=["issue_time"],
         dtype=str,
         encoding="utf-8",
-        compression="gzip"
-    )
+        compression="gzip",
+        chunksize=500_000
+    ):
 
-    return (
-        existing_dates["run_date"] == today
-    ).any()
+        if chunk["issue_time"].eq(target_issue_time).any():
+            return True
+
+    return False
 
 
 # ============================================================
@@ -1087,22 +1128,13 @@ def main():
 
     log("")
     log("=" * 70)
-    log("MOSMIX – PROGNOSEARCHIV DEUTSCHLAND")
+    log("MOSMIX-L – PROGNOSEARCHIV DEUTSCHLAND")
     log("=" * 70)
 
     os.makedirs(
         OUTPUT_DIR,
         exist_ok=True
     )
-
-    if already_completed_today():
-
-        log(
-            "Für heute existiert bereits ein erfolgreicher "
-            "MOSMIX-Lauf. Abbruch."
-        )
-
-        return
 
     if not acquire_lock():
 
@@ -1146,6 +1178,14 @@ def main():
             kmz_bytes,
             station_data
         )
+
+        if already_archived_run(issue_time, run_date):
+
+            log(
+                "Dieser MOSMIX-L-Lauf wurde bereits archiviert. Abbruch."
+            )
+
+            return
 
         forecast_dates = get_forecast_dates(
             time_steps
@@ -1261,7 +1301,7 @@ def main():
 
         log("")
         log("=" * 70)
-        log("MOSMIX-PROGNOSEARCHIV ERFOLGREICH AKTUALISIERT")
+        log("MOSMIX-L-PROGNOSEARCHIV ERFOLGREICH AKTUALISIERT")
         log("=" * 70)
 
         log(
