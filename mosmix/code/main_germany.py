@@ -36,8 +36,8 @@ from xml.etree import ElementTree as ET
 
 MOSMIX_URL = (
     "https://opendata.dwd.de/weather/local_forecasts/"
-    "mos/MOSMIX_S/all_stations/kml/"
-    "MOSMIX_S_LATEST_240.kmz"
+    "mos/MOSMIX_L/all_stations/kml/"
+    "MOSMIX_L_LATEST.kmz"
 )
 
 # Verzeichnis dieser Python-Datei:
@@ -114,11 +114,11 @@ PARAMETERS = {
         "conversion": "kelvin"
     },
 
-    "SunD1": {
+    "SunD": {
         "name": "Sonnenscheindauer (h)",
         "unit": "",
         "aggregation": "sum",
-        "window_hours": 1,
+        "window_hours": 24,
         "conversion": "seconds_to_hours"
     },
 
@@ -269,11 +269,11 @@ PLOT_STYLES = {
     },
 
     # --------------------------------------------------------
-    # SONNENSCHEINDAUER – SunD1
+    # SONNENSCHEINDAUER – SunD
     # Grau -> Gelb -> Orange -> Rot
     # --------------------------------------------------------
 
-    "SunD1": {
+    "SunD": {
         "vmin": 0,
         "vmax": 16,
         "colors": [
@@ -406,7 +406,7 @@ def get_precipitation_period_max(number_of_days):
 
 def get_period_norm(parameter, number_of_days):
 
-    if parameter == "SunD1":
+    if parameter == "SunD":
 
         return Normalize(
             vmin=0,
@@ -1145,12 +1145,28 @@ def process_placemark(
                 continue
 
             # --------------------------------------------
+            # SunD:
+            # WERT UM 06 UTC DEM VORTAG ZUORDNEN
+            # --------------------------------------------
+
+            if parameter == "SunD":
+
+                target_timestamp = (
+                    day_end
+                    + pd.Timedelta(hours=6)
+                )
+
+                if timestamp == target_timestamp:
+
+                    selected.append(value)
+
+            # --------------------------------------------
             # TX UND TN:
             # AUSSCHLIESSLICH DAS 12-STUNDEN-INTERVALL
             # 06:00 BIS 18:00 UTC
             # --------------------------------------------
 
-            if window_hours == 12:
+            elif window_hours == 12:
 
                 target_timestamp = (
                     day_start
@@ -1163,7 +1179,7 @@ def process_placemark(
 
             # --------------------------------------------
             # TTT:
-            # STUNDENWERTE VON 00:00 BIS EXKLUSIV 24:00
+            # ALLE VERFÜGBAREN WERTE VON 00:00 BIS EXKLUSIV 24:00 UTC
             # --------------------------------------------
 
             elif window_hours == 0:
@@ -1989,7 +2005,7 @@ def draw_parameter_legend(
         ticks = list(range(-20, 36, 5))
         title = "Tagesmitteltemperatur in °C"
 
-    elif parameter == "SunD1":
+    elif parameter == "SunD":
 
         if number_of_days is None:
 
@@ -2465,7 +2481,7 @@ def plot_map(
             # Automatischer Schwarz-Weiß-Kontrast,
             # ausschließlich auf interpolierten Karten.
 
-            if parameter == "SunD1":
+            if parameter == "SunD":
 
                 rgba = cmap(
                     norm(value)
@@ -2776,7 +2792,7 @@ def main():
             # ------------------------------------------------
 
             parameter_names = {
-                "SunD1": "sonne",
+                "SunD": "sonne",
                 "RR1c": "niederschlag",
                 "FX1": "wind",
                 "TX": "tx",
@@ -2859,7 +2875,7 @@ def main():
             # ----------------------------------------------------
     
             for parameter in [
-                "SunD1",
+                "SunD",
                 "RR1c"
             ]:
     
@@ -2906,7 +2922,7 @@ def main():
                 # ------------------------------------------------
 
                 parameter_names = {
-                    "SunD1": "sonne",
+                    "SunD": "sonne",
                     "RR1c": "niederschlag"
                 }
 
