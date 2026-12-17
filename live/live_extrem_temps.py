@@ -362,7 +362,12 @@ def process_parameter_station(
                 if value is None:
                     continue
 
-                if parameter == "FX1":
+                if parameter == "SunD1":
+                    # DWD gibt SD_10 auf drei Nachkommastellen aus.
+                    # Deshalb zunächst auf ganze Minuten zurückrechnen.
+                    value = int(round(value * 60))
+
+                elif parameter == "FX1":
                     value *= 3.6
 
                 values.append((timestamp, value))
@@ -375,8 +380,15 @@ def process_parameter_station(
 
     if config["aggregation"] == "mean":
         result_value = sum(numeric_values) / len(numeric_values)
+
     elif config["aggregation"] == "sum":
         result_value = sum(numeric_values)
+
+        if parameter == "SunD1":
+            # Minuten erst nach der vollständigen Addition
+            # wieder in Stunden umrechnen.
+            result_value /= 60.0
+
     else:
         result_value = max(numeric_values)
 
@@ -385,7 +397,6 @@ def process_parameter_station(
         "value": result_value,
         "data_until": values[-1][0].tz_convert("Europe/Berlin")
     }
-
 
 def process_parameter_all(parameter, files, target_date):
 
