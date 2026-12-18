@@ -1,0 +1,154 @@
+name: DWD Modellverifikation – PDF-Berichte
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [dwd-model-verification-reports-update]
+
+concurrency:
+  group: dwd-modellverifikation-pdf-berichte
+  cancel-in-progress: false
+
+jobs:
+  create-verification-reports:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install plotting dependency
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) {
+            throw "Aktualisierung von pip fehlgeschlagen."
+          }
+
+          python -m pip install "matplotlib>=3.8,<4"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installation von matplotlib fehlgeschlagen."
+          }
+
+      - name: Check comparison archive
+        shell: pwsh
+        run: |
+          $berlinNow = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
+            [DateTimeOffset]::UtcNow,
+            "W. Europe Standard Time"
+          )
+          $targetDate = $berlinNow.Date.AddDays(-1)
+          $month = $targetDate.ToString("yyyy-MM")
+          $comparisonFile = ".\dwd_model_comparison\output\dwd_modellvergleich_$month.csv.gz"
+
+          Write-Host "Auswertungstag: $($targetDate.ToString('dd.MM.yyyy'))"
+          Write-Host "Vergleichsarchiv: $comparisonFile"
+
+          if (!(Test-Path $comparisonFile)) {
+            throw "Das Vergleichsarchiv fehlt: $comparisonFile. Zuerst muss der DWD-Modellvergleich erfolgreich laufen."
+          }
+
+          $item = Get-Item $comparisonFile
+          if ($item.Length -le 0) {
+            throw "Das Vergleichsarchiv ist leer: $comparisonFile"
+          }
+
+          Write-Host "Vergleichsarchiv vorhanden: $($item.Length) Bytes"
+
+      - name: Create daily and rolling verification reports
+        shell: pwsh
+        run: |
+          python .\dwd_model_comparison\create_verification_reports.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "Die Erstellung der DWD-Modellverifikationsberichte ist fehlgeschlagen."
+          }
+
+      - name: Check generated PDF reports and metric archives
+        shell: pwsh
+        run: |
+          $berlinNow = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
+            [DateTimeOffset]::UtcNow,
+            "W. Europe Standard Time"
+          )
+          $targetDate = $berlinNow.Date.AddDays(-1).ToString("yyyy-MM-dd")
+          $baseDir = ".\dwd_model_comparison\output\reports"
+
+          $dailyDir = Join-Path $baseDir "daily\$targetDate"
+          $rollingDir = Join-Path $baseDir "rolling_30_days\$targetDate"
+
+          $pdfFiles = @(
+            "temperaturmittel.pdf",
+            "hoechsttemperatur.pdf",
+            "tiefsttemperatur.pdf",
+            "temperaturspanne.pdf",
+            "sonnenschein.pdf",
+            "niederschlag.pdf",
+            "windboeen.pdf"
+          )
+
+          foreach ($dir in @($dailyDir, $rollingDir)) {
+            if (!(Test-Path $dir)) {
+              throw "Berichtsverzeichnis wurde nicht erzeugt: $dir"
+            }
+
+            $metricsFile = Join-Path $dir "kennzahlen.csv.gz"
+            if (!(Test-Path $metricsFile)) {
+              throw "Kennzahlenarchiv fehlt: $metricsFile"
+            }
+            if ((Get-Item $metricsFile).Length -le 0) {
+              throw "Kennzahlenarchiv ist leer: $metricsFile"
+            }
+
+            foreach ($file in $pdfFiles) {
+              $path = Join-Path $dir $file
+              if (!(Test-Path $path)) {
+                throw "PDF-Bericht fehlt: $path"
+              }
+
+              $item = Get-Item $path
+              if ($item.Length -le 0) {
+                throw "PDF-Bericht ist leer: $path"
+              }
+
+              Write-Host "$($item.FullName) – $($item.Length) Bytes"
+            }
+
+            Write-Host "Kennzahlen: $metricsFile – $((Get-Item $metricsFile).Length) Bytes"
+          }
+
+      - name: Commit and push verification reports
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- .\dwd_model_comparison\output\reports\
+
+          git diff --cached --quiet
+          $diffExitCode = $LASTEXITCODE
+
+          if ($diffExitCode -eq 0) {
+            Write-Host "Keine Änderungen an den Verifikationsberichten vorhanden."
+          }
+          elseif ($diffExitCode -eq 1) {
+            git commit -m "DWD-Modellverifikationsberichte aktualisieren"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Git-Commit fehlgeschlagen."
+            }
+
+            git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) {
+              throw "Git-Push fehlgeschlagen."
+            }
+          }
+          else {
+            throw "git diff --cached ist mit Fehlercode $diffExitCode fehlgeschlagen."
+          }
