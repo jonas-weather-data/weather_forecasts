@@ -7,9 +7,8 @@ import time
 import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import requests
 
@@ -813,14 +812,63 @@ def save_archive(new_rows, target_date):
 
 
 # ============================================================
+# DEUTSCHES KALENDERDATUM OHNE EXTERNE ZEITZONENDATENBANK
+# ============================================================
+
+def last_sunday(year, month):
+    """Liefert den letzten Sonntag eines Monats."""
+    if month == 12:
+        first_day_next_month = date(year + 1, 1, 1)
+    else:
+        first_day_next_month = date(year, month + 1, 1)
+
+    last_day = first_day_next_month - timedelta(days=1)
+    return last_day - timedelta(days=(last_day.weekday() + 1) % 7)
+
+
+def berlin_date(now_utc=None):
+    """Ermittelt das aktuelle Datum in Deutschland ohne tzdata/ZoneInfo.
+
+    In Deutschland beginnt die Sommerzeit am letzten Sonntag im März
+    um 01:00 UTC und endet am letzten Sonntag im Oktober um 01:00 UTC.
+    Damit funktioniert die Datumsbestimmung auch auf Windows-GitHub-Runnern,
+    auf denen keine IANA-Zeitzonendatenbank installiert ist.
+    """
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now_utc.astimezone(timezone.utc)
+
+    year = now_utc.year
+    summer_time_start = datetime(
+        year,
+        3,
+        last_sunday(year, 3).day,
+        1,
+        0,
+        tzinfo=timezone.utc,
+    )
+    summer_time_end = datetime(
+        year,
+        10,
+        last_sunday(year, 10).day,
+        1,
+        0,
+        tzinfo=timezone.utc,
+    )
+
+    utc_offset = 2 if summer_time_start <= now_utc < summer_time_end else 1
+    return (now_utc + timedelta(hours=utc_offset)).date()
+
+
+# ============================================================
 # HAUPTPROGRAMM
 # ============================================================
 
 def main():
-    target_date = (
-        datetime.now(ZoneInfo("Europe/Berlin")).date()
-        - timedelta(days=1)
-    )
+    target_date = berlin_date() - timedelta(days=1)
 
     log("=" * 72)
     log("DWD-TAGESWERTE – VORTAG / STATIONS- UND REGIONALARCHIV")
