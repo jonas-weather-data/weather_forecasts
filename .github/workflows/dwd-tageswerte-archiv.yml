@@ -1,11 +1,13 @@
-name: DWD Tageswerte – Vortagsarchiv
+name: DWD Tageswerte - Vortagsarchiv
+run-name: DWD Tageswerte - Vortagsarchiv
 
 permissions:
   contents: write
 
-on:
+"on":
   repository_dispatch:
-    types: [dwd-daily-archive-update]
+    types:
+      - dwd-daily-archive-update
 
 concurrency:
   group: dwd-tageswerte-archiv
@@ -13,58 +15,74 @@ concurrency:
 
 jobs:
   archive-daily-observations:
+    name: DWD-Tageswerte archivieren
     runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
+      - name: Repository auschecken
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Python einrichten
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install Python dependencies
+      - name: Abhängigkeiten installieren
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          python -m pip install requests
+          if ($LASTEXITCODE -ne 0) {
+            throw "Upgrade von pip fehlgeschlagen."
+          }
 
-      - name: Archive DWD observations from previous day
+          python -m pip install requests
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installation von requests fehlgeschlagen."
+          }
+
+      - name: DWD-Messwerte des Vortags archivieren
         shell: pwsh
         run: |
           python .\dwd_daily_archive\dwd_tageswerte_archiv.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "Das DWD-Tageswerte-Skript ist fehlgeschlagen."
+          }
 
-      - name: Check generated archive
+      - name: Erzeugtes Archiv prüfen
         shell: pwsh
         run: |
           $file = ".\dwd_daily_archive\output\dwd_tageswerte.csv"
 
           if (!(Test-Path $file)) {
-            Write-Error "Die DWD-Tageswerte-CSV wurde nicht erzeugt: $file"
+            throw "Die DWD-Tageswerte-CSV wurde nicht erzeugt: $file"
           }
 
           $item = Get-Item $file
           if ($item.Length -le 0) {
-            Write-Error "Die DWD-Tageswerte-CSV ist leer: $file"
+            throw "Die DWD-Tageswerte-CSV ist leer: $file"
           }
 
           Write-Host "Archiv vorhanden: $($item.FullName)"
           Write-Host "Dateigröße: $($item.Length) Bytes"
 
-      - name: Commit and push updated CSV archive
+      - name: Geändertes CSV-Archiv committen und pushen
         shell: pwsh
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add -- .\dwd_daily_archive\output\dwd_tageswerte.csv
+          git add -- dwd_daily_archive/output/dwd_tageswerte.csv
+          if ($LASTEXITCODE -ne 0) {
+            throw "Git add fehlgeschlagen."
+          }
 
           git diff --cached --quiet
-          if ($LASTEXITCODE -eq 0) {
+          $diffExitCode = $LASTEXITCODE
+
+          if ($diffExitCode -eq 0) {
             Write-Host "Keine Änderungen am DWD-Tageswertearchiv vorhanden."
           }
-          else {
+          elseif ($diffExitCode -eq 1) {
             git commit -m "DWD-Tageswertearchiv aktualisieren"
             if ($LASTEXITCODE -ne 0) {
               throw "Git-Commit fehlgeschlagen."
@@ -74,4 +92,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) {
               throw "Git-Push fehlgeschlagen."
             }
+          }
+          else {
+            throw "git diff --cached ist mit Fehlercode $diffExitCode fehlgeschlagen."
           }
