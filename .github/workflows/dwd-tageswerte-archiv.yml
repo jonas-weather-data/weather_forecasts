@@ -1,0 +1,77 @@
+name: DWD Tageswerte – Vortagsarchiv
+
+permissions:
+  contents: write
+
+on:
+  repository_dispatch:
+    types: [dwd-daily-archive-update]
+
+concurrency:
+  group: dwd-tageswerte-archiv
+  cancel-in-progress: false
+
+jobs:
+  archive-daily-observations:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests
+
+      - name: Archive DWD observations from previous day
+        shell: pwsh
+        run: |
+          python .\live\dwd_tageswerte_archiv.py
+
+      - name: Check generated archive
+        shell: pwsh
+        run: |
+          $file = ".\live\output\dwd_tageswerte.csv"
+
+          if (!(Test-Path $file)) {
+            Write-Error "Die DWD-Tageswerte-CSV wurde nicht erzeugt: $file"
+          }
+
+          $item = Get-Item $file
+          if ($item.Length -le 0) {
+            Write-Error "Die DWD-Tageswerte-CSV ist leer: $file"
+          }
+
+          Write-Host "Archiv vorhanden: $($item.FullName)"
+          Write-Host "Dateigröße: $($item.Length) Bytes"
+
+      - name: Commit and push updated CSV archive
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- .\live\output\dwd_tageswerte.csv
+
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Keine Änderungen am DWD-Tageswertearchiv vorhanden."
+          }
+          else {
+            git commit -m "DWD-Tageswertearchiv aktualisieren"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Git-Commit fehlgeschlagen."
+            }
+
+            git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) {
+              throw "Git-Push fehlgeschlagen."
+            }
+          }
