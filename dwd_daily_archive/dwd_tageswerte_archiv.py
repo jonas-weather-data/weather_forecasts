@@ -1,5 +1,6 @@
 import csv
 import io
+import gzip
 import math
 import os
 import re
@@ -20,7 +21,8 @@ import requests
 BASE_DIR = Path(__file__).resolve().parent
 STATION_LIST = BASE_DIR / "stationen_extreme.csv"
 OUTPUT_DIR = BASE_DIR / "output"
-OUTPUT_FILE = OUTPUT_DIR / "dwd_tageswerte.csv"
+LEGACY_OUTPUT_FILE = OUTPUT_DIR / "dwd_tageswerte.csv"
+ARCHIVE_PREFIX = "dwd_"
 
 DWD_BASE_URL = (
     "https://opendata.dwd.de/climate_environment/CDC/"
@@ -738,47 +740,195 @@ def build_output_rows(station_results, station_wind, target_date):
 
 
 # ============================================================
-# CSV-ARCHIV FORTSCHREIBEN
+# MONATLICHES, GZIP-KOMPRIMIERTES CSV-ARCHIV
 # ============================================================
+
+def archive_file_for_date(target_date):
+    """Liefert den monatlichen Archivpfad für das angegebene Datum."""
+    return OUTPUT_DIR / f"{ARCHIVE_PREFIX}{target_date:%Y-%m}.csv.gz"
+
+
+def row_identity(row):
+    """Eindeutiger Schlüssel: Datum + Stations-/Regionaldatensatz."""
+    record_type = str(row.get("record_type", ""))
+    if record_type == "station":
+        identity = str(row.get("station_id", ""))
+    else:
+        identity = str(row.get("region", ""))
+    return (
+        str(row.get("datum", "")),
+        record_type,
+        identity,
+    )
+
+
+def read_csv_archive(path, compressed):
+    """Liest ein bestehendes CSV- oder CSV.GZ-Archiv ein."""
+    opener = gzip.open if compressed else open
+    with opener(path, "rt", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter=";")
+        fieldnames = reader.fieldnames or []
+        rows = [dict(row) for row in reader]
+    return fieldnames, rows
+
+
+def merge_rows_by_identity(rows):
+    """Entfernt Dubletten; der jeweils zuletzt gelesene Datensatz gewinnt."""
+    merged = {}
+    for row in rows:
+        merged[row_identity(row)] = row
+    return list(merged.values())
+
+
+def write_gzip_archive_atomic(path, rows, fieldnames):
+    """Schreibt eine gzip-CSV temporär und ersetzt das Ziel anschließend atomar."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file = path.with_name(path.name + ".tmp")
+
+    try:
+        with gzip.open(
+            temporary_file,
+            "wt",
+            encoding="utf-8-sig",
+            newline="",
+            compresslevel=9,
+        ) as handle:
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=fieldnames,
+                delimiter=";",
+                extrasaction="ignore",
+                lineterminator="\n",
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+
+        os.replace(temporary_file, path)
+    finally:
+        if temporary_file.exists():
+            temporary_file.unlink()
+
+
+def migrate_legacy_archive():
+    """Überführt das bisherige Gesamt-CSV einmalig in monatliche CSV.GZ-Dateien.
+
+    Die alte Datei wird erst gelöscht, wenn sämtliche Monatsarchive erfolgreich
+    geschrieben wurden. Bei einem Fehler bleibt die Quelldatei vollständig erhalten.
+    Bereits vorhandene Monatsarchive haben bei identischen Schlüsseln Vorrang.
+    """
+    if not LEGACY_OUTPUT_FILE.exists():
+        return
+
+    log(f"Migriere bisheriges CSV-Archiv: {LEGACY_OUTPUT_FILE.name}")
+    legacy_columns, legacy_rows = read_csv_archive(
+        LEGACY_OUTPUT_FILE,
+        compressed=False,
+    )
+
+    if not legacy_rows:
+        LEGACY_OUTPUT_FILE.unlink()
+        log("  Altes CSV-Archiv war leer und wurde entfernt.")
+        return
+
+    rows_by_month = {}
+    invalid_rows = []
+    for row in legacy_rows:
+        datum = str(row.get("datum", ""))
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", datum):
+            rows_by_month.setdefault(datum[:7], []).append(row)
+        else:
+            invalid_rows.append(row)
+
+    if invalid_rows:
+        raise RuntimeError(
+            f"Das bisherige CSV-Archiv enthält {len(invalid_rows)} Zeilen ohne "
+            "gültiges Datum. Die Quelldatei bleibt unverändert; Migration abgebrochen."
+        )
+
+    migrated_rows = 0
+    for month in sorted(rows_by_month):
+        month_date = datetime.strptime(month + "-01", "%Y-%m-%d").date()
+        archive_path = archive_file_for_date(month_date)
+
+        existing_columns = []
+        existing_rows = []
+        if archive_path.exists():
+            existing_columns, existing_rows = read_csv_archive(
+                archive_path,
+                compressed=True,
+            )
+
+        # Alte Daten zuerst, vorhandenes Monatsarchiv danach:
+        # Bei identischen Schlüsseln bleibt der bereits vorhandene GZ-Datensatz.
+        merged_rows = merge_rows_by_identity(
+            rows_by_month[month] + existing_rows
+        )
+
+        fieldnames = list(OUTPUT_COLUMNS)
+        for column in legacy_columns + existing_columns:
+            if column not in fieldnames:
+                fieldnames.append(column)
+
+        merged_rows.sort(
+            key=lambda row: (
+                row.get("datum", ""),
+                {"station": 0, "bundesland": 1, "deutschland": 2}.get(
+                    row.get("record_type", ""), 9
+                ),
+                row.get("bundesland", ""),
+                row.get("station_id", ""),
+            )
+        )
+        write_gzip_archive_atomic(archive_path, merged_rows, fieldnames)
+        migrated_rows += len(rows_by_month[month])
+        log(f"  {archive_path.name}: {len(merged_rows)} Zeilen")
+
+    # Quelldatei erst nach erfolgreicher Erstellung aller Monatsarchive löschen.
+    LEGACY_OUTPUT_FILE.unlink()
+    log(
+        f"Altes CSV-Archiv erfolgreich migriert: {migrated_rows} Zeilen "
+        f"in {len(rows_by_month)} Monatsarchiven."
+    )
+
 
 def save_archive(new_rows, target_date):
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Bereits vorhandene unkomprimierte Gesamtdatei aus der ersten Skriptversion
+    # wird beim ersten Lauf verlustfrei in Monatsarchive überführt.
+    migrate_legacy_archive()
+
     date_string = target_date.isoformat()
+    archive_path = archive_file_for_date(target_date)
 
-    # Pro Tag darf jede Station, jedes Bundesland und Deutschland
-    # jeweils genau einmal vorkommen.
-    new_keys = []
-    for row in new_rows:
-        if row.get("record_type") == "station":
-            identity = row.get("station_id", "")
-        else:
-            identity = row.get("region", "")
-        new_keys.append((row.get("datum"), row.get("record_type"), identity))
-
+    new_keys = [row_identity(row) for row in new_rows]
     if len(new_keys) != len(set(new_keys)):
         raise RuntimeError(
             "Doppelte Stations- oder Regionalzeilen für den Auswertungstag; "
-            "das bestehende CSV-Archiv bleibt unverändert."
+            "das bestehende Monatsarchiv bleibt unverändert."
         )
 
-    existing_rows = []
     existing_columns = []
+    existing_rows = []
+    if archive_path.exists():
+        existing_columns, existing_rows = read_csv_archive(
+            archive_path,
+            compressed=True,
+        )
 
-    if OUTPUT_FILE.exists():
-        with OUTPUT_FILE.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter=";")
-            existing_columns = reader.fieldnames or []
-            for row in reader:
-                if row.get("datum") != date_string:
-                    existing_rows.append(row)
+    # Nur den erneut ausgewerteten Tag ersetzen. Alle übrigen Tage des Monats
+    # bleiben unverändert erhalten.
+    retained_rows = [
+        row for row in existing_rows
+        if str(row.get("datum", "")) != date_string
+    ]
 
-    # Zusätzliche vorhandene Spalten bleiben beim Fortschreiben erhalten.
     fieldnames = list(OUTPUT_COLUMNS)
     for column in existing_columns:
         if column not in fieldnames:
             fieldnames.append(column)
 
-    all_rows = existing_rows + new_rows
+    all_rows = merge_rows_by_identity(retained_rows + new_rows)
     all_rows.sort(
         key=lambda row: (
             row.get("datum", ""),
@@ -790,25 +940,9 @@ def save_archive(new_rows, target_date):
         )
     )
 
-    temporary_file = OUTPUT_FILE.with_suffix(OUTPUT_FILE.suffix + ".tmp")
-    try:
-        with temporary_file.open("w", encoding="utf-8-sig", newline="") as handle:
-            writer = csv.DictWriter(
-                handle,
-                fieldnames=fieldnames,
-                delimiter=";",
-                extrasaction="ignore",
-                lineterminator="\n",
-            )
-            writer.writeheader()
-            writer.writerows(all_rows)
+    write_gzip_archive_atomic(archive_path, all_rows, fieldnames)
 
-        os.replace(temporary_file, OUTPUT_FILE)
-    finally:
-        if temporary_file.exists():
-            temporary_file.unlink()
-
-    return len(existing_rows), len(new_rows), len(all_rows)
+    return len(retained_rows), len(new_rows), len(all_rows), archive_path
 
 
 # ============================================================
@@ -905,7 +1039,7 @@ def main():
         target_date,
     )
 
-    existing_count, new_count, total_count = save_archive(
+    existing_count, new_count, total_count, archive_path = save_archive(
         output_rows,
         target_date,
     )
@@ -920,7 +1054,7 @@ def main():
     log(f"Vorhandene Zeilen:    {existing_count} (andere Tage bleiben erhalten)")
     log(f"Neu geschriebene Zeilen für {date_string_for_log(target_date)}: {new_count}")
     log(f"Zeilen im Archiv:     {total_count}")
-    log(f"CSV-Datei:            {OUTPUT_FILE}")
+    log(f"Monatsarchiv:         {archive_path}")
     log("=" * 72)
 
 
