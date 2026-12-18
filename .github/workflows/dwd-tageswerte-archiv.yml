@@ -46,32 +46,54 @@ jobs:
             throw "Das DWD-Tageswertearchiv-Skript ist fehlgeschlagen."
           }
 
-      - name: Check generated archive
+      - name: Check generated monthly archive
         shell: pwsh
         run: |
-          $file = ".\dwd_daily_archive\output\dwd_tageswerte.csv"
+          $archiveDirectory = ".\dwd_daily_archive\output"
+          $timeZone = [TimeZoneInfo]::FindSystemTimeZoneById("W. Europe Standard Time")
+          $berlinNow = [TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $timeZone)
+          $targetDate = $berlinNow.Date.AddDays(-1)
+          $expectedFileName = "dwd_{0:yyyy-MM}.csv.gz" -f $targetDate
+          $expectedFile = Join-Path $archiveDirectory $expectedFileName
 
-          if (!(Test-Path $file)) {
-            throw "Die DWD-Tageswerte-CSV wurde nicht erzeugt: $file"
+          if (!(Test-Path -LiteralPath $expectedFile -PathType Leaf)) {
+            throw "Das erwartete Monatsarchiv wurde nicht erzeugt: $expectedFile"
           }
 
-          $item = Get-Item $file
+          $item = Get-Item -LiteralPath $expectedFile
           if ($item.Length -le 0) {
-            throw "Die DWD-Tageswerte-CSV ist leer: $file"
+            throw "Das DWD-Monatsarchiv ist leer: $expectedFile"
           }
 
+          Write-Host "Auswertungstag: $($targetDate.ToString('dd.MM.yyyy'))"
           Write-Host "Archiv vorhanden: $($item.FullName)"
           Write-Host "Dateigröße: $($item.Length) Bytes"
 
-      - name: Commit and push updated CSV archive
+          Get-ChildItem -Path $archiveDirectory -Filter "dwd_*.csv.gz" -File |
+            Sort-Object Name |
+            Select-Object Name, Length
+
+      - name: Commit and push updated monthly archives
         shell: pwsh
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add -- .\dwd_daily_archive\output\dwd_tageswerte.csv
-          if ($LASTEXITCODE -ne 0) {
-            throw "Git add fehlgeschlagen."
+          $archives = @(
+            Get-ChildItem -Path ".\dwd_daily_archive\output" -Filter "dwd_*.csv.gz" -File |
+              Where-Object { $_.Name -match '^dwd_\d{4}-\d{2}\.csv\.gz$' }
+          )
+
+          if ($archives.Count -eq 0) {
+            throw "Keine monatlichen DWD-Archive zum Committen gefunden."
+          }
+
+          foreach ($archive in $archives) {
+            $relativePath = ".\dwd_daily_archive\output\$($archive.Name)"
+            git add -- $relativePath
+            if ($LASTEXITCODE -ne 0) {
+              throw "Git add fehlgeschlagen: $($archive.Name)"
+            }
           }
 
           git diff --cached --quiet
@@ -89,7 +111,7 @@ jobs:
             }
           }
           elseif ($diffExitCode -eq 0) {
-            Write-Host "Keine Änderungen am DWD-Tageswertearchiv vorhanden."
+            Write-Host "Keine Änderungen an den monatlichen DWD-Archiven vorhanden."
           }
           else {
             throw "git diff --cached konnte nicht zuverlässig ausgeführt werden (Exitcode $diffExitCode)."
