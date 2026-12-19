@@ -1,0 +1,2012 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""JONAS – erste eigenständige Multi-Modell-Prognose.
+
+Ablauf
+-----
+1. Liest die bestehenden Stationsprognosen der elf Modelle aus deren Archiven.
+2. Wählt je Modell und Prognosetag den neuesten verfügbaren Modelllauf.
+3. Lernt aus dem bestehenden DWD-Modellvergleich einfache, regularisierte
+   stations-/bundeslandbezogene Bias-Korrekturen und Modellgewichte.
+4. Berechnet je DWD-Station, Parameter und Prognosetag einen JONAS-Wert sowie
+   einen vorläufigen Unsicherheitsbereich.
+5. Berechnet Bundesland- und Deutschlandmittel aus den Stationswerten.
+6. Erzeugt Deutschlandkarten im identischen Farbschema und Kartenlayout wie
+   die vorhandenen Modellkarten sowie Stationsmeteogramme mit allen Modellen,
+   JONAS und Unsicherheitsband.
+
+Erwarteter Ablageort im Repository
+----------------------------------
+    jonas/code/jonas_model.py
+
+Die bestehenden Modellskripte und Modellarchive werden nicht verändert.
+
+Wichtige Einschränkungen der ersten Version
+--------------------------------------------
+Die zusätzliche, separate Wetterlagen-Datenbasis (Windrichtung, Luftdruck,
+Feuchte, Taupunkt, Bewölkung, 850-hPa-Temperatur usw.) ist noch nicht angebunden.
+Version 1 arbeitet daher mit den sieben bereits archivierten Parametern und
+historischen Verifikationsfehlern. Die Unsicherheitsbereiche sind ausdrücklich
+vorläufig und werden nicht als bereits kalibrierte JONAS-Wahrscheinlichkeiten
+ausgegeben. Ein echter Walk-forward-Leistungstest ist ebenfalls noch nicht
+Bestandteil dieses Produktionsskripts.
+
+Installation
+------------
+    pip install pandas numpy matplotlib geopandas scipy pyproj shapely tzdata
+
+Aufruf
+------
+    python jonas_model.py
+"""
+
+from __future__ import annotations
+
+import csv
+import gzip
+import json
+import math
+import re
+import sys
+import warnings
+from collections import defaultdict
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+from matplotlib.colors import LinearSegmentedColormap, Normalize
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from matplotlib.ticker import MaxNLocator
+
+import geopandas as gpd
+from scipy.spatial import cKDTree
+from pyproj import Transformer
+from shapely.ops import unary_union
+from shapely import vectorized
+
+
+# ============================================================================
+# KONFIGURATION
+# ============================================================================
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+JONAS_DIR = SCRIPT_DIR.parent
+REPO_ROOT = SCRIPT_DIR.parents[1]
+LOCAL_TZ = ZoneInfo("Europe/Berlin")
+
+FORECAST_HORIZON_DAYS = 16
+MAX_RUN_AGE_DAYS = 10
+MAX_HISTORY_MONTHS = 24
+
+# Bias-Korrektur: Station und Bundesland werden zum jeweils übergeordneten
+# Mittel geschrumpft. Bei wenigen unabhängigen Prognosetagen bleibt die
+# lokale Korrektur dadurch klein.
+BIAS_SHRINK_DAYS_STATE = 12.0
+BIAS_SHRINK_DAYS_STATION = 12.0
+
+# Modellgewichte: Die Datenmenge wird anhand eindeutiger Verifikationstage,
+# nicht anhand tausender räumlich korrelierter Stationszeilen bewertet.
+SKILL_SHRINK_DAYS = 30.0
+SKILL_ERROR_FLOOR = 0.25
+
+# Ein Unsicherheitsintervall aus historischen Modellfehlern wird erst bei
+# ausreichender Datenbasis verwendet. Bis dahin dient die Modellstreuung als
+# ausdrücklich unkalibrierter Ersatz.
+MIN_RESIDUAL_ROWS = 30
+MIN_RESIDUAL_DAYS = 8
+
+REQUESTED_PARAMETERS = ("TTT", "TX", "TN", "TGK", "SunD1", "RR1c", "FX1")
+
+PARAMETERS = {
+    "TTT": {"name": "Tagesmitteltemperatur", "unit": "°C"},
+    "TX": {"name": "Tageshöchsttemperatur", "unit": "°C"},
+    "TN": {"name": "Tagestiefsttemperatur", "unit": "°C"},
+    "TGK": {"name": "Tägliche Temperaturspanne", "unit": "K"},
+    "SunD1": {"name": "Sonnenscheindauer", "unit": "h"},
+    "RR1c": {"name": "Niederschlag", "unit": "mm"},
+    "FX1": {"name": "Maximale Windgeschwindigkeit / Böe", "unit": "m/s"},
+}
+
+MODEL_ORDER = [
+    "aifs", "aladin", "dmi-harmonie", "gem", "gfs", "icon",
+    "icon-d2", "icon-eu", "ifs", "mosmix", "ukmo",
+]
+
+MODEL_LABELS = {
+    "aifs": "AIFS",
+    "aladin": "ALADIN",
+    "dmi-harmonie": "DMI-HARMONIE",
+    "gem": "GEM",
+    "gfs": "GFS",
+    "icon": "ICON",
+    "icon-d2": "ICON-D2",
+    "icon-eu": "ICON-EU",
+    "ifs": "IFS",
+    "mosmix": "MOSMIX",
+    "ukmo": "UKMO",
+}
+
+MODEL_CLASSES = {
+    "aifs": "global",
+    "aladin": "regional",
+    "dmi-harmonie": "regional",
+    "gem": "global",
+    "gfs": "global",
+    "icon": "global",
+    "icon-d2": "regional",
+    "icon-eu": "regional",
+    "ifs": "global",
+    "ukmo": "global",
+    "mosmix": "mosmix",
+}
+
+MODEL_ARCHIVES = {
+    "aifs": {
+        "directory": Path("aifs/code/aifs_archive"),
+        "prefixes": ("aifs_",),
+    },
+    "aladin": {
+        "directory": Path("aladin/code/aladin_archive"),
+        "prefixes": ("aladin_",),
+    },
+    "dmi-harmonie": {
+        "directory": Path("dmi-harmonie/code/dmi_harmonie_archive"),
+        "prefixes": ("dmi_harmonie_", "dmi-harmonie_"),
+    },
+    "gem": {
+        "directory": Path("gem/code/gem_archive"),
+        "prefixes": ("gem_",),
+    },
+    "gfs": {
+        "directory": Path("gfs/code/gfs_archive"),
+        "prefixes": ("gfs_",),
+    },
+    "icon": {
+        "directory": Path("icon/code/icon_archive"),
+        "prefixes": ("icon_",),
+    },
+    "icon-d2": {
+        "directory": Path("icon-d2/code/icon_d2_archive"),
+        "prefixes": ("icon_d2_",),
+    },
+    "icon-eu": {
+        "directory": Path("icon-eu/code/icon_eu_archive"),
+        "prefixes": ("icon_eu_",),
+    },
+    "ifs": {
+        "directory": Path("ifs/code/ifs_archive"),
+        "prefixes": ("ifs_",),
+    },
+    "ukmo": {
+        "directory": Path("ukmo/code/ukmo_archive"),
+        "prefixes": ("ukmo_",),
+    },
+    "mosmix": {
+        "directory": Path("mosmix/output/germany/forecast_values"),
+        "prefixes": ("mosmix_forecast_archive_",),
+    },
+}
+
+# Einheitliche Vorlaufgruppen in Stunden bis zur Tagesmitte (12 UTC).
+LEAD_BINS = [0, 48, 120, 192, 10000]
+LEAD_LABELS = ["0-2d", "2-5d", "5-8d", "8d+"]
+
+# Eingabe- und Ausgabepfade werden nachfolgend anhand des Repository-Aufbaus
+# aufgelöst. Die Modelle selbst bleiben unverändert.
+COMPARISON_DIR = REPO_ROOT / "dwd_model_comparison" / "output"
+JONAS_OUTPUT_DIR = JONAS_DIR / "output"
+ARCHIVE_OUTPUT_DIR = JONAS_OUTPUT_DIR / "forecast_archive"
+MAP_OUTPUT_DIR = JONAS_OUTPUT_DIR / "deutschlandkarten"
+METEOGRAM_OUTPUT_DIR = JONAS_OUTPUT_DIR / "meteogramme"
+STATION_FILE_PATH: Path | None = None
+
+
+# ============================================================================
+# KARTENSTIL – aus den bestehenden Deutschlandkarten übernommen
+# ============================================================================
+
+MAP_PARAMETERS = {
+    "TX": ("Tageshöchsttemperatur (°C)", ""),
+    "TN": ("Tagestiefsttemperatur (°C)", ""),
+    "TGK": ("Temperaturspanne (K)", ""),
+    "TTT": ("Tagesmitteltemperatur (°C)", ""),
+    "SunD1": ("Sonnenscheindauer (h)", "h"),
+    "RR1c": ("Niederschlagsmenge (mm)", "mm"),
+    "FX1": ("Stärkste Windböe (km/h)", "km/h"),
+}
+
+PLOT_STYLES = {
+    "TX": {"vmin": -20, "vmax": 50, "colors": [
+        (0.00, "#08306b"), (0.20, "#6baed6"), (0.35, "#31a354"),
+        (0.50, "#ffff66"), (0.64, "#fdae61"), (0.71, "#e31a1c"),
+        (0.79, "#99000d"), (0.86, "#6a3d9a"), (0.93, "#c51b8a"),
+        (1.00, "#f768a1")
+    ]},
+    "TN": {"vmin": -30, "vmax": 30, "colors": [
+        (0.00, "#6a00a8"), (0.17, "#084594"), (0.33, "#2171b5"),
+        (0.50, "#9ecae1"), (0.58, "#238b45"), (0.67, "#ffff66"),
+        (0.75, "#fd8d3c"), (0.83, "#e31a1c"), (0.92, "#99000d"),
+        (1.00, "#67000d")
+    ]},
+    "TGK": {"vmin": 0, "vmax": 35, "colors": [
+        (0.0000, "#e8f1f8"), (0.1429, "#9ecae1"), (0.2857, "#41b6c4"),
+        (0.4286, "#78c679"), (0.5714, "#ffff66"), (0.7143, "#fdae61"),
+        (0.8571, "#d7191c"), (1.0000, "#7a0177")
+    ]},
+    "TTT": {"vmin": -20, "vmax": 35, "colors": [
+        (0.000, "#08306b"), (0.255, "#6baed6"), (0.405, "#31a354"),
+        (0.520, "#ffff66"), (0.655, "#fdae61"), (0.735, "#e31a1c"),
+        (0.815, "#99000d"), (0.880, "#6a3d9a"), (0.945, "#c51b8a"),
+        (1.000, "#f768a1")
+    ]},
+    "SunD1": {"vmin": 0, "vmax": 16, "colors": [
+        (0.00, "#303030"), (0.10, "#555555"), (0.20, "#858585"),
+        (0.28, "#aaaaaa"), (0.35, "#d6c94c"), (0.43, "#ffe600"),
+        (0.55, "#ffc400"), (0.65, "#ff9f00"), (0.75, "#ff7300"),
+        (0.84, "#ed3b18"), (0.92, "#b80000"), (1.00, "#650000")
+    ]},
+    "RR1c": {"vmin": 0, "vmax": 50, "colors": [
+        (0.00, "#a6d8f0"), (0.08, "#65b9e5"), (0.18, "#258bd0"),
+        (0.30, "#0868b2"), (0.42, "#084b91"), (0.55, "#08306b"),
+        (0.68, "#302080"), (0.80, "#653399"), (0.90, "#a83fa5"),
+        (0.96, "#d45eae"), (1.00, "#f080c5")
+    ]},
+    "FX1": {"vmin": 0, "vmax": 140, "colors": [
+        (0.0000, "#e2e2e2"), (0.0071, "#d9d9d9"), (0.0357, "#b8d8e8"),
+        (0.0429, "#8fc5df"), (0.0786, "#70b5d8"), (0.0857, "#4299c8"),
+        (0.1357, "#55b96b"), (0.1429, "#238b45"), (0.2000, "#c6df42"),
+        (0.2071, "#e4df35"), (0.2714, "#ffff66"), (0.2786, "#ffca45"),
+        (0.3500, "#ffad32"), (0.3571, "#ff8225"), (0.4357, "#ff641e"),
+        (0.4429, "#ed351c"), (0.5286, "#e51d25"), (0.5357, "#bd0026"),
+        (0.6286, "#a50026"), (0.6357, "#800026"), (0.7286, "#702080"),
+        (0.7357, "#54278f"), (0.8357, "#a32ca5"), (0.8429, "#c51b8a"),
+        (0.8500, "#e45ca8"), (1.0000, "#f768a1")
+    ]},
+}
+
+MAP_NAMES = {
+    "TX": "tx", "TN": "tn", "TGK": "tg",
+    "TTT": "tt", "SunD1": "sonne", "RR1c": "niederschlag",
+    "FX1": "wind",
+}
+
+
+# ============================================================================
+# ALLGEMEINE HILFSFUNKTIONEN
+# ============================================================================
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def parse_number(value: object) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.casefold() in {"nan", "none", "null", "na", "n/a"}:
+        return None
+    if "," in text and "." not in text:
+        text = text.replace(",", ".")
+    try:
+        number = float(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number <= -999:
+        return None
+    return number
+
+
+def parse_date(value: object) -> date | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})", text)
+    if match:
+        try:
+            return date.fromisoformat(match.group(1))
+        except ValueError:
+            return None
+    for fmt in ("%Y%m%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def normalize_station_id(value: object) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".", 1)[0]
+    if not re.fullmatch(r"\d{1,5}", text):
+        return ""
+    return text.zfill(5)
+
+
+STATE_CODES = {
+    "BW": "Baden-Württemberg", "BY": "Bayern", "BE": "Berlin",
+    "BB": "Brandenburg", "HB": "Bremen", "HH": "Hamburg",
+    "HE": "Hessen", "MV": "Mecklenburg-Vorpommern", "NI": "Niedersachsen",
+    "NW": "Nordrhein-Westfalen", "RP": "Rheinland-Pfalz", "SL": "Saarland",
+    "SN": "Sachsen", "ST": "Sachsen-Anhalt", "SH": "Schleswig-Holstein",
+    "TH": "Thüringen",
+}
+
+STATE_ALIASES = {
+    "baden-wuerttemberg": "Baden-Württemberg",
+    "thueringen": "Thüringen",
+    "deutschland": "Deutschland",
+    "germany": "Deutschland",
+}
+
+
+def normalize_state(value: object) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.upper() in STATE_CODES:
+        return STATE_CODES[text.upper()]
+    return STATE_ALIASES.get(text.casefold(), text)
+
+
+def normalize_record_type(value: object) -> str:
+    key = str(value or "").strip().casefold()
+    if key in {"station", "stations", "stationen"}:
+        return "station"
+    if key in {"bundesland", "state", "region", "states"}:
+        return "bundesland"
+    if key in {"deutschland", "germany", "national", "country"}:
+        return "deutschland"
+    return ""
+
+
+def normalize_parameter(value: object) -> str:
+    text = str(value or "").strip().casefold()
+    for parameter in PARAMETERS:
+        if parameter.casefold() == text:
+            return parameter
+    return ""
+
+
+def normalize_model_unit(parameter: str, value: float, unit: object) -> float:
+    unit_text = str(unit or "").strip().casefold().replace(" ", "")
+    if parameter == "FX1":
+        if unit_text in {"km/h", "kmh", "kmh-1", "km·h-1", "kmh⁻¹"}:
+            return value / 3.6
+        if unit_text in {"kt", "knot", "knots"}:
+            return value * 0.5144444444
+    elif parameter == "SunD1":
+        if unit_text in {"s", "sec", "seconds"}:
+            return value / 3600.0
+        if unit_text in {"min", "minutes"}:
+            return value / 60.0
+    elif parameter == "RR1c":
+        if unit_text in {"m", "meter", "metre"}:
+            return value * 1000.0
+    elif parameter in {"TTT", "TX", "TN"}:
+        if unit_text in {"k", "kelvin"}:
+            return value - 273.15
+    return value
+
+
+def parse_issue_datetime_utc(run_date: date, issue_time: object) -> datetime | None:
+    """Liest den Modellinitialisierungszeitpunkt wie im DWD-Vergleichsarchiv.
+
+    run_timestamp bezeichnet den Archivierungszeitpunkt und darf nicht als
+    Ersatz für den Modelllauf verwendet werden. Ohne issue_time wird der
+    Datensatz deshalb nicht für die aktuelle Laufwahl herangezogen.
+    """
+    text = str(issue_time or "").strip()
+    if not text:
+        return None
+
+    normalized = text.replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        else:
+            parsed = parsed.astimezone(timezone.utc)
+        return parsed
+    except ValueError:
+        pass
+
+    match = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)", text)
+    if not match:
+        return None
+
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    second = int(match.group(3) or 0)
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+
+    return datetime(
+        run_date.year, run_date.month, run_date.day,
+        hour, minute, second, tzinfo=timezone.utc
+    )
+
+
+def lead_hours_to_target_midpoint(initialization: datetime, target_date: date) -> float:
+    midpoint = datetime.combine(target_date, time(hour=12), tzinfo=timezone.utc)
+    return (midpoint - initialization).total_seconds() / 3600.0
+
+
+def lead_bucket(hours: float) -> str:
+    for index, (lower, upper) in enumerate(zip(LEAD_BINS[:-1], LEAD_BINS[1:])):
+        if lower <= hours < upper:
+            return LEAD_LABELS[index]
+    return LEAD_LABELS[-1]
+
+
+def read_csv_rows(path: Path, compressed: bool = False) -> tuple[list[str], list[dict[str, str]]]:
+    opener = gzip.open if compressed else open
+    with opener(path, "rt", encoding="utf-8-sig", newline="") as handle:
+        sample = handle.readline()
+        if not sample:
+            return [], []
+        delimiter = max((",", ";", "\t", "|"), key=sample.count)
+        handle.seek(0)
+        reader = csv.DictReader(handle, delimiter=delimiter)
+        fieldnames = [str(name).strip() for name in (reader.fieldnames or [])]
+        rows = []
+        for raw in reader:
+            rows.append({
+                str(key).strip(): value.strip() if isinstance(value, str) else value
+                for key, value in raw.items()
+                if key is not None
+            })
+    return fieldnames, rows
+
+
+def find_first_existing(paths: list[Path], description: str) -> Path:
+    for path in paths:
+        if path.is_file():
+            return path
+    searched = "\n".join(f"  - {path}" for path in paths)
+    raise FileNotFoundError(
+        f"{description} nicht gefunden. Geprüfte Pfade:\n{searched}"
+    )
+
+
+# ============================================================================
+# STATIONEN UND GEOMETRIE LADEN
+# ============================================================================
+
+def load_stations() -> pd.DataFrame:
+    global STATION_FILE_PATH
+    station_file = find_first_existing([
+        SCRIPT_DIR / "stationsdaten.csv",
+        JONAS_DIR / "stationsdaten.csv",
+        REPO_ROOT / "mosmix" / "code" / "stationsdaten.csv",
+        REPO_ROOT / "gem" / "code" / "stationsdaten.csv",
+        REPO_ROOT / "icon-d2" / "code" / "stationsdaten.csv",
+    ], "stationsdaten.csv")
+
+    STATION_FILE_PATH = station_file
+    log(f"Stationsliste: {station_file}")
+    stations = pd.read_csv(
+        station_file,
+        dtype={"station_id": "string", "mosmix_code": "string"},
+        encoding="utf-8-sig",
+        keep_default_na=False,
+    )
+    stations.columns = stations.columns.str.strip().str.lower()
+
+    required = {
+        "station_id", "name", "bundesland", "latitude", "longitude",
+        "stationshoehe",
+    }
+    missing = required - set(stations.columns)
+    if missing:
+        raise ValueError(
+            f"In {station_file.name} fehlen Spalten: {sorted(missing)}"
+        )
+
+    for column in ("station_id", "name", "bundesland"):
+        stations[column] = stations[column].astype(str).str.strip()
+    stations["station_id"] = stations["station_id"].map(normalize_station_id)
+    stations["bundesland"] = stations["bundesland"].map(normalize_state)
+
+    for column in ("latitude", "longitude", "stationshoehe"):
+        stations[column] = pd.to_numeric(
+            stations[column].astype(str).str.replace(",", ".", regex=False),
+            errors="coerce",
+        )
+
+    stations = stations[
+        (stations["station_id"] != "")
+        & (stations["name"] != "")
+        & (stations["bundesland"] != "")
+        & stations["latitude"].notna()
+        & stations["longitude"].notna()
+    ].copy()
+
+    if stations.empty:
+        raise RuntimeError("Die Stationsliste enthält keine gültigen DWD-Stationen.")
+
+    if stations["station_id"].duplicated().any():
+        duplicates = sorted(
+            stations.loc[stations["station_id"].duplicated(keep=False), "station_id"]
+            .astype(str).unique()
+        )
+        raise ValueError(
+            "Doppelte station_id in stationsdaten.csv: " + ", ".join(duplicates[:30])
+        )
+
+    coordinates = stations[["latitude", "longitude"]].to_numpy(dtype=float)
+    if not np.isfinite(coordinates).all():
+        raise ValueError("Stationsliste enthält ungültige Koordinaten.")
+
+    log(f"Gültige DWD-Stationen: {len(stations)}")
+    return stations.reset_index(drop=True)
+
+
+def find_germany_shape(station_file_hint: Path | None = None) -> Path:
+    candidates = []
+    if station_file_hint is not None:
+        candidates.append(station_file_hint.parent / "gadm41_DEU_1.json")
+    candidates.extend([
+        SCRIPT_DIR / "gadm41_DEU_1.json",
+        JONAS_DIR / "gadm41_DEU_1.json",
+        REPO_ROOT / "gadm41_DEU_1.json",
+        REPO_ROOT / "mosmix" / "code" / "gadm41_DEU_1.json",
+        REPO_ROOT / "gem" / "code" / "gadm41_DEU_1.json",
+        REPO_ROOT / "icon-d2" / "code" / "gadm41_DEU_1.json",
+    ])
+    for path in candidates:
+        if path.is_file():
+            return path
+
+    # Letzter Fallback: gezielte Suche nach genau diesem Dateinamen.
+    for path in REPO_ROOT.rglob("gadm41_DEU_1.json"):
+        if any(part in {".git", ".venv", "venv"} for part in path.parts):
+            continue
+        return path
+
+    raise FileNotFoundError(
+        "gadm41_DEU_1.json wurde nicht gefunden. Die Datei wird für die "
+        "Deutschlandkarten benötigt. Lege sie neben stationsdaten.csv oder "
+        "in jonas/code ab."
+    )
+
+
+def load_germany() -> gpd.GeoDataFrame:
+    shape_file = find_germany_shape(STATION_FILE_PATH)
+    log(f"Deutschland-Geometrie: {shape_file}")
+    germany = gpd.read_file(shape_file)
+    if germany.crs is None:
+        raise ValueError("Deutschland-Geometrie besitzt kein CRS.")
+    return germany
+
+
+# ============================================================================
+# HISTORISCHE MODELLVERIFIKATION
+# ============================================================================
+
+def load_historical_comparisons(today: date) -> pd.DataFrame:
+    if not COMPARISON_DIR.is_dir():
+        log(f"HINWEIS: Vergleichsarchivverzeichnis fehlt: {COMPARISON_DIR}")
+        return pd.DataFrame()
+
+    files = sorted(COMPARISON_DIR.glob("dwd_modellvergleich_*.csv.gz"))
+    if not files:
+        log("HINWEIS: Noch keine historischen DWD-Modellvergleiche vorhanden.")
+        return pd.DataFrame()
+
+    earliest_month = date(today.year, today.month, 1)
+    for _ in range(MAX_HISTORY_MONTHS - 1):
+        if earliest_month.month == 1:
+            earliest_month = date(earliest_month.year - 1, 12, 1)
+        else:
+            earliest_month = date(earliest_month.year, earliest_month.month - 1, 1)
+    earliest_key = earliest_month.strftime("%Y-%m")
+
+    frames = []
+    for path in files:
+        match = re.search(r"(\d{4}-\d{2})", path.name)
+        if match and match.group(1) < earliest_key:
+            continue
+        try:
+            rows = pd.read_csv(
+                path,
+                compression="gzip",
+                sep=None,
+                engine="python",
+                encoding="utf-8-sig",
+                dtype={"station_id": "string"},
+                low_memory=False,
+            )
+        except Exception as error:
+            log(f"WARNUNG: Vergleichsarchiv {path.name} nicht lesbar: {error}")
+            continue
+        rows.columns = rows.columns.astype(str).str.strip()
+        required = {
+            "datum", "modell", "record_type", "station_id", "bundesland",
+            "parameter", "messwert_dwd", "prognose_modell",
+        }
+        if not required.issubset(rows.columns):
+            log(
+                f"WARNUNG: {path.name} übersprungen; fehlende Spalten: "
+                f"{sorted(required - set(rows.columns))}"
+            )
+            continue
+        frames.append(rows)
+        log(f"Historie geladen: {path.name} ({len(rows):,} Zeilen)")
+
+    if not frames:
+        return pd.DataFrame()
+
+    history = pd.concat(frames, ignore_index=True)
+    history["datum"] = pd.to_datetime(history["datum"], errors="coerce").dt.date
+    history = history[history["datum"].notna() & (history["datum"] < today)].copy()
+    history["modell"] = history["modell"].astype(str).str.strip().str.lower()
+    history["record_type"] = history["record_type"].map(normalize_record_type)
+    history["station_id"] = history["station_id"].map(normalize_station_id)
+    history["bundesland"] = history["bundesland"].map(normalize_state)
+    history["parameter"] = history["parameter"].map(normalize_parameter)
+    history["messwert_dwd"] = pd.to_numeric(history["messwert_dwd"], errors="coerce")
+    history["prognose_modell"] = pd.to_numeric(history["prognose_modell"], errors="coerce")
+
+    if "vorlauf_stunden_bis_tagesmitte" in history.columns:
+        lead_hours = pd.to_numeric(
+            history["vorlauf_stunden_bis_tagesmitte"], errors="coerce"
+        )
+    else:
+        lead_hours = pd.Series(np.nan, index=history.index)
+
+    if "vorlauf_tage_bis_tagesmitte" in history.columns:
+        lead_days = pd.to_numeric(
+            history["vorlauf_tage_bis_tagesmitte"], errors="coerce"
+        )
+        lead_hours = lead_hours.fillna(lead_days * 24.0)
+
+    if "vorlauf_kalendertage" in history.columns:
+        lead_days = pd.to_numeric(history["vorlauf_kalendertage"], errors="coerce")
+        lead_hours = lead_hours.fillna(lead_days * 24.0 + 12.0)
+
+    history["lead_hours"] = lead_hours
+    history = history[
+        (history["record_type"] == "station")
+        & history["modell"].isin(MODEL_ARCHIVES)
+        & history["station_id"].ne("")
+        & history["parameter"].isin(REQUESTED_PARAMETERS)
+        & history["messwert_dwd"].notna()
+        & history["prognose_modell"].notna()
+        & history["lead_hours"].notna()
+        & history["lead_hours"].ge(0)
+    ].copy()
+
+    if history.empty:
+        log("HINWEIS: Keine passenden historischen Stationsvergleiche gefunden.")
+        return history
+
+    history["fehler"] = history["prognose_modell"] - history["messwert_dwd"]
+    history["lead_bucket"] = history["lead_hours"].map(lead_bucket)
+    log(
+        f"Historische Trainingsbasis: {len(history):,} Stationsvergleiche, "
+        f"{history['datum'].nunique()} Verifikationstage"
+    )
+    return history
+
+
+def estimate_model_bias(
+    history: pd.DataFrame,
+    model: str,
+    parameter: str,
+    bucket: str,
+    state: str,
+    station_id: str,
+) -> tuple[float, int, int]:
+    """Hierarchische Bias-Korrektur: global -> Bundesland -> Station."""
+    if history.empty:
+        return 0.0, 0, 0
+
+    subset = history[
+        (history["modell"] == model)
+        & (history["parameter"] == parameter)
+        & (history["lead_bucket"] == bucket)
+    ]
+    if subset.empty:
+        return 0.0, 0, 0
+
+    global_bias = float(subset["fehler"].median())
+    state_rows = subset[subset["bundesland"] == state]
+    state_days = int(state_rows["datum"].nunique())
+    if not state_rows.empty:
+        state_raw = float(state_rows["fehler"].median())
+        state_strength = state_days / (state_days + BIAS_SHRINK_DAYS_STATE)
+        state_bias = state_strength * state_raw + (1.0 - state_strength) * global_bias
+    else:
+        state_bias = global_bias
+
+    station_rows = subset[subset["station_id"] == station_id]
+    station_days = int(station_rows["datum"].nunique())
+    if not station_rows.empty:
+        station_raw = float(station_rows["fehler"].median())
+        station_strength = station_days / (station_days + BIAS_SHRINK_DAYS_STATION)
+        final_bias = station_strength * station_raw + (1.0 - station_strength) * state_bias
+    else:
+        final_bias = state_bias
+
+    return float(final_bias), int(len(station_rows)), station_days
+
+
+def model_skill_weights(
+    history: pd.DataFrame,
+    parameter: str,
+    bucket_by_model: dict[str, str],
+    available_models: list[str],
+    state: str,
+    station_id: str,
+) -> dict[str, float]:
+    """Lernt station-/bundeslandbezogene Gewichte mit hierarchischer Schrumpfung.
+
+    Die Modellgüte wird zunächst global bestimmt. Regionale und lokale
+    Fehlerstatistiken dürfen die Gewichte erst mit wachsender Zahl
+    unabhängiger Verifikationstage zunehmend beeinflussen.
+    """
+    if not available_models:
+        return {}
+
+    def bias_corrected_mae(rows: pd.DataFrame) -> float | None:
+        if rows.empty:
+            return None
+        errors = pd.to_numeric(rows["fehler"], errors="coerce").dropna()
+        if errors.empty:
+            return None
+        residuals = errors - float(errors.median())
+        return float(residuals.abs().mean())
+
+    raw_skill: dict[str, float] = {}
+    local_mae_by_model: dict[str, float] = {}
+    global_day_counts: dict[str, int] = {}
+
+    for model in available_models:
+        model_bucket = bucket_by_model.get(model, "")
+        if history.empty or not model_bucket:
+            rows = pd.DataFrame()
+        else:
+            rows = history[
+                (history["modell"] == model)
+                & (history["parameter"] == parameter)
+                & (history["lead_bucket"] == model_bucket)
+            ]
+        global_mae = bias_corrected_mae(rows)
+        if global_mae is None:
+            local_mae_by_model[model] = 1.0
+            raw_skill[model] = 1.0
+            global_day_counts[model] = 0
+            continue
+
+        global_days = int(rows["datum"].nunique())
+        global_day_counts[model] = global_days
+        state_rows = rows[rows["bundesland"] == state]
+        state_mae_raw = bias_corrected_mae(state_rows)
+        if state_mae_raw is None:
+            state_mae = global_mae
+        else:
+            state_days = int(state_rows["datum"].nunique())
+            state_strength = state_days / (state_days + SKILL_SHRINK_DAYS)
+            state_mae = (
+                state_strength * state_mae_raw
+                + (1.0 - state_strength) * global_mae
+            )
+
+        station_rows = rows[rows["station_id"] == station_id]
+        station_mae_raw = bias_corrected_mae(station_rows)
+        if station_mae_raw is None:
+            local_mae = state_mae
+        else:
+            station_days = int(station_rows["datum"].nunique())
+            station_strength = station_days / (station_days + SKILL_SHRINK_DAYS)
+            local_mae = (
+                station_strength * station_mae_raw
+                + (1.0 - station_strength) * state_mae
+            )
+
+        local_mae_by_model[model] = float(local_mae)
+        raw_skill[model] = 1.0 / (max(local_mae, 0.0) + SKILL_ERROR_FLOOR) ** 2
+
+    classes: dict[str, list[str]] = defaultdict(list)
+    for model in available_models:
+        classes[MODEL_CLASSES.get(model, "unknown")].append(model)
+
+    # Die Klassen werden nicht nach der Anzahl ihrer Modelle gewichtet.
+    # Ihre eigene historische Güte darf aber mit wachsender Datenbasis
+    # Einfluss gewinnen; bei wenigen Fällen bleibt die Klassenverteilung
+    # nahe am gleichen Startgewicht.
+    class_mae = {
+        model_class: float(np.mean([local_mae_by_model[m] for m in class_models]))
+        for model_class, class_models in classes.items()
+    }
+    class_skill = {
+        model_class: 1.0 / (max(mae, 0.0) + SKILL_ERROR_FLOOR) ** 2
+        for model_class, mae in class_mae.items()
+    }
+    class_skill_total = sum(class_skill.values())
+    equal_class_weight = 1.0 / len(classes)
+    class_day_counts = {
+        model_class: max(
+            (global_day_counts[m] for m in class_models), default=0
+        )
+        for model_class, class_models in classes.items()
+    }
+    class_weights = {}
+    for model_class in classes:
+        skill_weight = (
+            class_skill[model_class] / class_skill_total
+            if class_skill_total > 0 else equal_class_weight
+        )
+        strength = (
+            class_day_counts[model_class]
+            / (class_day_counts[model_class] + SKILL_SHRINK_DAYS)
+        )
+        class_weights[model_class] = (
+            (1.0 - strength) * equal_class_weight
+            + strength * skill_weight
+        )
+
+    result: dict[str, float] = {}
+    for model_class, class_models in classes.items():
+        equal = 1.0 / len(class_models)
+        skill_total = sum(raw_skill[m] for m in class_models)
+        skill_weights = {
+            m: raw_skill[m] / skill_total if skill_total > 0 else equal
+            for m in class_models
+        }
+        class_days = class_day_counts[model_class]
+        strength = class_days / (class_days + SKILL_SHRINK_DAYS)
+        for model in class_models:
+            internal = (1.0 - strength) * equal + strength * skill_weights[model]
+            result[model] = class_weights[model_class] * internal
+
+    total = sum(result.values())
+    if total > 0:
+        result = {model: weight / total for model, weight in result.items()}
+    return result
+
+
+def estimate_uncertainty(
+    history: pd.DataFrame,
+    parameter: str,
+    bucket: str,
+    jonas_value: float,
+    corrected_values: list[float],
+    corrected_weights: list[float],
+) -> tuple[float, float, str, int, int]:
+    """Vorläufiger Bereich aus historischen Einzelmodellfehlern oder Modellstreuung."""
+    residuals = pd.Series(dtype=float)
+    residual_rows = pd.DataFrame()
+
+    if not history.empty:
+        residual_rows = history[
+            (history["parameter"] == parameter)
+            & (history["lead_bucket"] == bucket)
+        ].copy()
+        if not residual_rows.empty:
+            global_bias = residual_rows.groupby("modell")["fehler"].transform("median")
+            residuals = residual_rows["fehler"] - global_bias
+
+    residual_days = int(residual_rows["datum"].nunique()) if not residual_rows.empty else 0
+    if len(residuals) >= MIN_RESIDUAL_ROWS and residual_days >= MIN_RESIDUAL_DAYS:
+        q10, q90 = np.nanquantile(residuals.to_numpy(dtype=float), [0.10, 0.90])
+        lower = jonas_value - float(q90)
+        upper = jonas_value - float(q10)
+        method = "Fehlerpool Einzelmodelle – vorläufig, nicht JONAS-kalibriert"
+        return lower, upper, method, int(len(residuals)), residual_days
+
+    if len(corrected_values) >= 2:
+        values = np.asarray(corrected_values, dtype=float)
+        weights = np.asarray(corrected_weights, dtype=float)
+        order = np.argsort(values)
+        values = values[order]
+        weights = weights[order]
+        cumulative = np.cumsum(weights)
+        if cumulative[-1] > 0:
+            cumulative = cumulative / cumulative[-1]
+            lower = float(np.interp(0.10, cumulative, values))
+            upper = float(np.interp(0.90, cumulative, values))
+        else:
+            lower, upper = np.nanquantile(values, [0.10, 0.90])
+        return lower, upper, "Modellstreuung – unkalibriert", int(len(values)), 0
+
+    return np.nan, np.nan, "Keine belastbare Unsicherheitsschätzung", 0, 0
+
+
+# ============================================================================
+# AKTUELLE MODELLARCHIVE EINLESEN
+# ============================================================================
+
+def archive_months(first_date: date, last_date: date) -> list[str]:
+    months = []
+    current = date(first_date.year, first_date.month, 1)
+    final = date(last_date.year, last_date.month, 1)
+    while current <= final:
+        months.append(current.strftime("%Y-%m"))
+        if current.month == 12:
+            current = date(current.year + 1, 1, 1)
+        else:
+            current = date(current.year, current.month + 1, 1)
+    return months
+
+
+def model_archive_path(model: str, month: str) -> Path | None:
+    config = MODEL_ARCHIVES[model]
+    folder = REPO_ROOT / config["directory"]
+    for prefix in config["prefixes"]:
+        candidate = folder / f"{prefix}{month}.csv.gz"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_current_model_forecasts(
+    stations: pd.DataFrame,
+    today: date,
+    now_utc: datetime,
+) -> pd.DataFrame:
+    """Liest nur Stationswerte und wählt je Modell/Prognosetag den neuesten Lauf."""
+    first_run_date = today - timedelta(days=MAX_RUN_AGE_DAYS)
+    last_forecast_date = today + timedelta(days=FORECAST_HORIZON_DAYS - 1)
+    months = archive_months(first_run_date, today)
+    station_ids = set(stations["station_id"].astype(str))
+
+    # key = (Modell, Prognosetag). Pro key werden nur die Datensätze des jüngsten
+    # Initialisierungszeitpunkts gehalten; dadurch werden keine Modellläufe gemischt.
+    selected_runs: dict[tuple[str, date], datetime] = {}
+    selected_rows: dict[tuple[str, date], dict[tuple[str, str], dict]] = defaultdict(dict)
+
+    for model in MODEL_ORDER:
+        config = MODEL_ARCHIVES[model]
+        found_files = 0
+        row_count = 0
+        for month in months:
+            path = model_archive_path(model, month)
+            if path is None:
+                continue
+            found_files += 1
+            try:
+                with gzip.open(path, "rt", encoding="utf-8-sig", newline="") as handle:
+                    sample = handle.readline()
+                    if not sample:
+                        continue
+                    delimiter = max((",", ";", "\t", "|"), key=sample.count)
+                    handle.seek(0)
+                    reader = csv.DictReader(handle, delimiter=delimiter)
+                    columns = {str(name).strip() for name in (reader.fieldnames or [])}
+                    required = {"run_date", "forecast_date", "record_type", "station_id", "parameter", "value"}
+                    if not required.issubset(columns):
+                        log(
+                            f"WARNUNG {model}: {path.name} übersprungen; "
+                            f"fehlende Spalten {sorted(required - columns)}"
+                        )
+                        continue
+
+                    for raw in reader:
+                        row = {str(k).strip(): v.strip() if isinstance(v, str) else v
+                               for k, v in raw.items() if k is not None}
+                        if normalize_record_type(row.get("record_type")) != "station":
+                            continue
+                        station_id = normalize_station_id(row.get("station_id"))
+                        if station_id not in station_ids:
+                            continue
+                        parameter = normalize_parameter(row.get("parameter"))
+                        if parameter not in REQUESTED_PARAMETERS:
+                            continue
+                        target_date = parse_date(row.get("forecast_date"))
+                        run_date = parse_date(row.get("run_date"))
+                        if target_date is None or run_date is None:
+                            continue
+                        if target_date < today or target_date > last_forecast_date:
+                            continue
+                        if run_date < first_run_date or run_date > today:
+                            continue
+
+                        initialization = parse_issue_datetime_utc(
+                            run_date, row.get("issue_time")
+                        )
+                        if initialization is None or initialization > now_utc:
+                            continue
+                        lead_hours = lead_hours_to_target_midpoint(initialization, target_date)
+                        if lead_hours < 0:
+                            continue
+
+                        value = parse_number(row.get("value"))
+                        if value is None:
+                            continue
+                        value = normalize_model_unit(parameter, value, row.get("unit"))
+
+                        run_key = (model, target_date)
+                        current_init = selected_runs.get(run_key)
+                        if current_init is None or initialization > current_init:
+                            selected_runs[run_key] = initialization
+                            selected_rows[run_key] = {}
+                        elif initialization < current_init:
+                            continue
+
+                        selected_rows[run_key][(station_id, parameter)] = {
+                            "modell": model,
+                            "modellklasse": MODEL_CLASSES[model],
+                            "forecast_date": target_date,
+                            "station_id": station_id,
+                            "parameter": parameter,
+                            "value": value,
+                            "lead_hours": lead_hours,
+                            "lead_bucket": lead_bucket(lead_hours),
+                            "modelllauf_utc": initialization,
+                            "run_timestamp": str(row.get("run_timestamp") or "").strip(),
+                        }
+                        row_count += 1
+            except (OSError, EOFError, gzip.BadGzipFile, UnicodeError, csv.Error) as error:
+                log(f"WARNUNG {model}: Archiv {path.name} nicht lesbar: {error}")
+
+        if found_files:
+            log(f"{model}: {found_files} Monatsarchive geprüft; {row_count:,} passende Werte gelesen.")
+        else:
+            log(f"{model}: keine Monatsarchive im Suchzeitraum gefunden.")
+
+    records = []
+    for key, rows in selected_rows.items():
+        if not rows:
+            continue
+        for row in rows.values():
+            records.append(row)
+
+    forecasts = pd.DataFrame(records)
+    if forecasts.empty:
+        raise RuntimeError(
+            "Keine aktuellen Stationsprognosen gefunden. Prüfe Modellarchivpfade, "
+            "Prognosedaten und Stations-IDs."
+        )
+
+    forecasts["modelllauf_utc"] = pd.to_datetime(
+        forecasts["modelllauf_utc"], utc=True, errors="coerce"
+    )
+    forecasts = forecasts.merge(
+        stations[["station_id", "name", "bundesland", "latitude", "longitude", "stationshoehe"]],
+        on="station_id",
+        how="left",
+        validate="many_to_one",
+    )
+    forecasts = forecasts.dropna(subset=["latitude", "longitude"])
+    forecasts = forecasts.sort_values(
+        ["forecast_date", "station_id", "parameter", "modell"]
+    ).reset_index(drop=True)
+    # ISO-Text ist für Archiv, Karten und Meteogramme der einheitliche Schlüssel.
+    forecasts["forecast_date"] = forecasts["forecast_date"].map(
+        lambda value: value.isoformat() if isinstance(value, date) else str(value)
+    )
+
+    log(
+        f"Aktuelle Modellwerte: {len(forecasts):,} – "
+        f"{forecasts['modell'].nunique()} Modelle, "
+        f"{forecasts['forecast_date'].nunique()} Prognosetage, "
+        f"{forecasts['station_id'].nunique()} Stationen"
+    )
+    return forecasts
+
+
+# ============================================================================
+# JONAS-PROGNOSE BERECHNEN
+# ============================================================================
+
+def weighted_quantile(values: list[float], weights: list[float], quantile: float) -> float:
+    values_array = np.asarray(values, dtype=float)
+    weights_array = np.asarray(weights, dtype=float)
+    valid = np.isfinite(values_array) & np.isfinite(weights_array) & (weights_array > 0)
+    if not valid.any():
+        return np.nan
+    values_array = values_array[valid]
+    weights_array = weights_array[valid]
+    order = np.argsort(values_array)
+    values_array = values_array[order]
+    weights_array = weights_array[order]
+    cumulative = np.cumsum(weights_array)
+    cumulative /= cumulative[-1]
+    return float(np.interp(quantile, cumulative, values_array))
+
+
+def apply_physical_bounds(parameter: str, value: float) -> float:
+    if not math.isfinite(value):
+        return value
+    if parameter in {"TGK", "SunD1", "RR1c", "FX1"}:
+        value = max(0.0, value)
+    if parameter == "SunD1":
+        value = min(24.0, value)
+    return value
+
+
+def calculate_jonas_forecasts(
+    model_forecasts: pd.DataFrame,
+    history: pd.DataFrame,
+    run_timestamp: datetime,
+) -> tuple[pd.DataFrame, dict[tuple[str, str, str], dict]]:
+    output_rows = []
+    detail_lookup: dict[tuple[str, str, str], dict] = {}
+
+    for (forecast_date, station_id, parameter), group in model_forecasts.groupby(
+        ["forecast_date", "station_id", "parameter"], sort=True
+    ):
+        station = group.iloc[0]
+        state = str(station["bundesland"])
+        # Modelle können wegen unterschiedlicher Initialisierungszeiten
+        # unterschiedliche Vorlaufklassen haben. Bias und Skill werden daher
+        # pro Modell mit dessen tatsächlichem Vorlauf bewertet.
+        bucket_by_model = {
+            str(row["modell"]): str(row["lead_bucket"])
+            for row in group.to_dict("records")
+        }
+        dominant_bucket = str(group["lead_bucket"].mode().iloc[0])
+
+        available = []
+        corrected_values = []
+        model_weights = []
+        corrections = {}
+        model_value_map = {}
+        training_counts = {}
+
+        for row in group.to_dict("records"):
+            model = row["modell"]
+            bias, local_rows, local_days = estimate_model_bias(
+                history, model, parameter, row["lead_bucket"], state, station_id
+            )
+            corrected = apply_physical_bounds(parameter, float(row["value"]) - bias)
+            available.append(model)
+            corrected_values.append(corrected)
+            corrections[model] = bias
+            model_value_map[model] = float(row["value"])
+            training_counts[model] = local_days
+
+        # Global-, Regionalmodelle und MOSMIX starten mit gleichen
+        # Klassenanteilen. Mit wachsender Verifikationsbasis darf die
+        # historische Güte die Klassen- und Modellgewichte verändern.
+        weights_by_model = model_skill_weights(
+            history, parameter, bucket_by_model, available, state, station_id
+        )
+        for model in available:
+            model_weights.append(weights_by_model.get(model, 0.0))
+
+        if parameter == "RR1c":
+            # Niederschlag: Erwartungswert der Menge plus getrennte
+            # Eintrittswahrscheinlichkeit. Trockene Läufe zählen als 0 mm.
+            jonas_value = float(np.average(corrected_values, weights=model_weights))
+            rain_probability = 100.0 * sum(
+                weights_by_model.get(model, 0.0)
+                for model, raw_value in model_value_map.items()
+                if raw_value >= 0.1
+            )
+        else:
+            jonas_value = weighted_quantile(corrected_values, model_weights, 0.50)
+            rain_probability = np.nan
+
+        jonas_value = apply_physical_bounds(parameter, float(jonas_value))
+        lower, upper, uncertainty_method, uncertainty_rows, uncertainty_days = estimate_uncertainty(
+            history,
+            parameter,
+            dominant_bucket,
+            jonas_value,
+            corrected_values,
+            model_weights,
+        )
+        lower = apply_physical_bounds(parameter, lower) if np.isfinite(lower) else np.nan
+        upper = apply_physical_bounds(parameter, upper) if np.isfinite(upper) else np.nan
+        if np.isfinite(lower) and np.isfinite(upper) and lower > upper:
+            lower, upper = upper, lower
+
+        lead_hours = float(np.average(group["lead_hours"].to_numpy(dtype=float)))
+        run_init = group["modelllauf_utc"].max()
+        detail = {
+            "prognose_jonas": jonas_value,
+            "unsicherheit_unten": lower,
+            "unsicherheit_oben": upper,
+            "unsicherheit_breite": upper - lower if np.isfinite(lower) and np.isfinite(upper) else np.nan,
+            "unsicherheit_methode": uncertainty_method,
+            "unsicherheit_trainingsfaelle": uncertainty_rows,
+            "unsicherheit_verifikationstage": uncertainty_days,
+            "niederschlagswahrscheinlichkeit": rain_probability,
+            "modellanzahl": len(available),
+            "modelle": ",".join(sorted(available, key=MODEL_ORDER.index)),
+            "modellgewichte_json": json.dumps(
+                {model: round(float(weights_by_model.get(model, 0.0)), 6)
+                 for model in sorted(available, key=MODEL_ORDER.index)},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            "bias_korrekturen_json": json.dumps(
+                {model: round(float(corrections[model]), 4)
+                 for model in sorted(available, key=MODEL_ORDER.index)},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            "trainingsfaelle_station": int(sum(training_counts.values())),
+            "vorlauf_stunden": lead_hours,
+            "vorlauf_tage": lead_hours / 24.0,
+            "modelllauf_utc_neuester": run_init.isoformat() if pd.notna(run_init) else "",
+        }
+        detail_lookup[(station_id, forecast_date, parameter)] = {
+            **detail,
+            "model_values": model_value_map,
+            "model_weights": weights_by_model,
+        }
+
+        output_rows.append({
+            "run_timestamp_utc": run_timestamp.isoformat(timespec="seconds"),
+            "forecast_date": str(forecast_date),
+            "forecast_day": (date.fromisoformat(str(forecast_date)) - run_timestamp.astimezone(LOCAL_TZ).date()).days + 1,
+            "record_type": "station",
+            "region": state,
+            "station_id": station_id,
+            "name": station["name"],
+            "bundesland": state,
+            "latitude": float(station["latitude"]),
+            "longitude": float(station["longitude"]),
+            "stationshoehe": station["stationshoehe"],
+            "parameter": parameter,
+            "parameter_name": PARAMETERS[parameter]["name"],
+            "einheit": PARAMETERS[parameter]["unit"],
+            **detail,
+        })
+
+    station_df = pd.DataFrame(output_rows)
+    if station_df.empty:
+        raise RuntimeError("JONAS konnte aus den Modellwerten keine Stationsprognosen berechnen.")
+
+    # Bundesland- und Deutschlandmittel werden ausschließlich aus den
+    # zuvor berechneten Stationswerten abgeleitet.
+    aggregate_rows = []
+    for (forecast_date, parameter), parameter_rows in station_df.groupby(
+        ["forecast_date", "parameter"], sort=True
+    ):
+        for state, state_rows in parameter_rows.groupby("bundesland", sort=True):
+            aggregate_rows.append(make_aggregate_row(
+                state_rows, forecast_date, parameter, "bundesland", state, run_timestamp
+            ))
+        aggregate_rows.append(make_aggregate_row(
+            parameter_rows, forecast_date, parameter, "deutschland", "Deutschland", run_timestamp
+        ))
+
+    aggregate_df = pd.DataFrame(aggregate_rows)
+    result_df = pd.concat([station_df, aggregate_df], ignore_index=True)
+    return result_df, detail_lookup
+
+
+def make_aggregate_row(
+    rows: pd.DataFrame,
+    forecast_date: str,
+    parameter: str,
+    record_type: str,
+    region: str,
+    run_timestamp: datetime,
+) -> dict:
+    values = pd.to_numeric(rows["prognose_jonas"], errors="coerce")
+    lower = pd.to_numeric(rows["unsicherheit_unten"], errors="coerce")
+    upper = pd.to_numeric(rows["unsicherheit_oben"], errors="coerce")
+    probability = pd.to_numeric(rows["niederschlagswahrscheinlichkeit"], errors="coerce")
+    valid = values.notna()
+    mean_value = float(values[valid].mean()) if valid.any() else np.nan
+    return {
+        "run_timestamp_utc": run_timestamp.isoformat(timespec="seconds"),
+        "forecast_date": forecast_date,
+        "forecast_day": int((date.fromisoformat(forecast_date) - run_timestamp.astimezone(LOCAL_TZ).date()).days + 1),
+        "record_type": record_type,
+        "region": region,
+        "station_id": "",
+        "name": region,
+        "bundesland": region if record_type == "bundesland" else "Deutschland",
+        "latitude": np.nan,
+        "longitude": np.nan,
+        "stationshoehe": np.nan,
+        "parameter": parameter,
+        "parameter_name": PARAMETERS[parameter]["name"],
+        "einheit": PARAMETERS[parameter]["unit"],
+        "prognose_jonas": mean_value,
+        "unsicherheit_unten": float(lower[valid].mean()) if valid.any() and lower[valid].notna().any() else np.nan,
+        "unsicherheit_oben": float(upper[valid].mean()) if valid.any() and upper[valid].notna().any() else np.nan,
+        "unsicherheit_breite": (
+            float(upper[valid].mean() - lower[valid].mean())
+            if valid.any() and lower[valid].notna().any() and upper[valid].notna().any()
+            else np.nan
+        ),
+        "unsicherheit_methode": "Aggregat der Stationsintervalle",
+        "unsicherheit_trainingsfaelle": int(pd.to_numeric(rows["unsicherheit_trainingsfaelle"], errors="coerce").fillna(0).max()),
+        "unsicherheit_verifikationstage": int(pd.to_numeric(rows["unsicherheit_verifikationstage"], errors="coerce").fillna(0).max()),
+        "niederschlagswahrscheinlichkeit": float(probability[probability.notna()].mean()) if probability.notna().any() else np.nan,
+        "modellanzahl": int(pd.to_numeric(rows["modellanzahl"], errors="coerce").max()),
+        "modelle": "",
+        "modellgewichte_json": "",
+        "bias_korrekturen_json": "",
+        "trainingsfaelle_station": int(pd.to_numeric(rows["trainingsfaelle_station"], errors="coerce").max()),
+        "vorlauf_stunden": float(pd.to_numeric(rows["vorlauf_stunden"], errors="coerce").mean()),
+        "vorlauf_tage": float(pd.to_numeric(rows["vorlauf_tage"], errors="coerce").mean()),
+        "modelllauf_utc_neuester": "",
+        "stationen_anzahl": int(valid.sum()),
+    }
+
+
+# ============================================================================
+# ARCHIV SPEICHERN
+# ============================================================================
+
+def save_forecast_archive(result_df: pd.DataFrame, run_timestamp: datetime) -> Path:
+    ARCHIVE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = ARCHIVE_OUTPUT_DIR / f"jonas_forecast_archive_{run_timestamp:%Y-%m}.csv.gz"
+
+    if path.is_file():
+        existing = pd.read_csv(
+            path,
+            compression="gzip",
+            sep=None,
+            engine="python",
+            encoding="utf-8-sig",
+            low_memory=False,
+        )
+        existing.columns = existing.columns.astype(str).str.strip()
+        result_df = pd.concat([existing, result_df], ignore_index=True, sort=False)
+
+    identity_columns = [
+        "run_timestamp_utc", "forecast_date", "record_type", "station_id",
+        "region", "parameter",
+    ]
+    result_df = result_df.drop_duplicates(subset=identity_columns, keep="last")
+    result_df = result_df.sort_values(
+        ["run_timestamp_utc", "forecast_date", "parameter", "record_type", "bundesland", "station_id"],
+        kind="stable",
+    )
+
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        result_df.to_csv(
+            temporary,
+            index=False,
+            sep=";",
+            encoding="utf-8-sig",
+            compression="gzip",
+            float_format="%.4f",
+            lineterminator="\n",
+        )
+        temporary.replace(path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+    latest_path = JONAS_OUTPUT_DIR / "jonas_forecasts_latest.csv.gz"
+    temporary_latest = latest_path.with_name(latest_path.name + ".tmp")
+    try:
+        result_df[result_df["run_timestamp_utc"] == run_timestamp.isoformat(timespec="seconds")].to_csv(
+            temporary_latest,
+            index=False,
+            sep=";",
+            encoding="utf-8-sig",
+            compression="gzip",
+            float_format="%.4f",
+            lineterminator="\n",
+        )
+        temporary_latest.replace(latest_path)
+    finally:
+        if temporary_latest.exists():
+            temporary_latest.unlink()
+
+    return path
+
+
+# ============================================================================
+# DEUTSCHLANDKARTEN – Layout und Farbcodierung wie in den Modellkarten
+# ============================================================================
+
+def get_cmap(parameter: str) -> LinearSegmentedColormap:
+    return LinearSegmentedColormap.from_list(
+        parameter, PLOT_STYLES[parameter]["colors"]
+    )
+
+
+def get_norm(parameter: str) -> Normalize:
+    style = PLOT_STYLES[parameter]
+    return Normalize(vmin=style["vmin"], vmax=style["vmax"], clip=True)
+
+
+def format_value(value: object) -> str:
+    if pd.isna(value):
+        return "–"
+    return f"{float(value):.1f}".replace(".", ",")
+
+
+def create_map_geodata(
+    station_forecasts: pd.DataFrame,
+    forecast_date: str,
+    parameter: str,
+) -> gpd.GeoDataFrame:
+    date_rows = station_forecasts[
+        station_forecasts["forecast_date"] == forecast_date
+    ].copy()
+    base_rows = date_rows if not date_rows.empty else station_forecasts
+    required_meta = [
+        "station_id", "name", "bundesland", "latitude", "longitude", "stationshoehe"
+    ]
+    data = base_rows.drop_duplicates(subset="station_id", keep="first")[
+        required_meta
+    ].copy()
+
+    parameter_rows = date_rows[date_rows["parameter"] == parameter].copy()
+    if not parameter_rows.empty:
+        parameter_values = pd.to_numeric(
+            parameter_rows.drop_duplicates(subset="station_id", keep="first")
+            .set_index("station_id")["prognose_jonas"],
+            errors="coerce",
+        )
+        data["value"] = data["station_id"].map(parameter_values)
+    else:
+        data["value"] = np.nan
+
+    if parameter == "FX1":
+        data["value"] = pd.to_numeric(data["value"], errors="coerce") * 3.6
+    data["latitude"] = pd.to_numeric(data["latitude"], errors="coerce")
+    data["longitude"] = pd.to_numeric(data["longitude"], errors="coerce")
+    data = data.dropna(subset=["latitude", "longitude"])
+    geometry = gpd.points_from_xy(data["longitude"], data["latitude"])
+    return gpd.GeoDataFrame(data, geometry=geometry, crs="EPSG:4326")
+
+
+def interpolate(
+    germany: gpd.GeoDataFrame,
+    gdf: gpd.GeoDataFrame,
+    parameter: str,
+    resolution_x: int = 400,
+    resolution_y: int = 500,
+    neighbors: int = 8,
+    power: float = 2.0,
+):
+    valid = gdf[gdf[parameter].notna()].copy()
+    if len(valid) < 3:
+        return None
+
+    transformer = Transformer.from_crs(gdf.crs, "EPSG:3035", always_xy=True)
+    station_x, station_y = transformer.transform(
+        valid.geometry.x.to_numpy(), valid.geometry.y.to_numpy()
+    )
+    station_coordinates = np.column_stack((station_x, station_y))
+    station_values = valid[parameter].to_numpy(dtype=float)
+
+    xmin, ymin, xmax, ymax = germany.total_bounds
+    x_values = np.linspace(xmin, xmax, resolution_x)
+    y_values = np.linspace(ymin, ymax, resolution_y)
+    grid_x, grid_y = np.meshgrid(x_values, y_values)
+    projected_x, projected_y = transformer.transform(grid_x, grid_y)
+    grid_coordinates = np.column_stack((projected_x.ravel(), projected_y.ravel()))
+
+    tree = cKDTree(station_coordinates)
+    k = min(neighbors, len(valid))
+    distances, indices = tree.query(grid_coordinates, k=k)
+    if k == 1:
+        distances = distances[:, None]
+        indices = indices[:, None]
+    weights = 1.0 / np.maximum(distances, 0.001) ** power
+    exact = distances[:, 0] < 0.001
+    interpolated = np.sum(weights * station_values[indices], axis=1) / np.sum(weights, axis=1)
+    interpolated[exact] = station_values[indices[exact, 0]]
+    interpolated = interpolated.reshape(grid_x.shape)
+
+    geometry = unary_union(germany.geometry)
+    inside = vectorized.contains(geometry, grid_x, grid_y)
+    interpolated = np.ma.masked_where(~inside, interpolated)
+    return grid_x, grid_y, interpolated
+
+
+def calculate_label_positions(ax, gdf: gpd.GeoDataFrame, min_distance: float = 24, iterations: int = 7):
+    if gdf.empty:
+        return {}
+    xy = ax.transData.transform([(point.x, point.y) for point in gdf.geometry])
+    positions = xy.copy()
+    for _ in range(iterations):
+        moved = False
+        for i in range(len(positions)):
+            for j in range(i + 1, len(positions)):
+                dx = positions[i][0] - positions[j][0]
+                dy = positions[i][1] - positions[j][1]
+                distance_sq = dx * dx + dy * dy
+                if distance_sq >= min_distance ** 2:
+                    continue
+                if distance_sq < 0.01:
+                    dx, dy, distance_sq = 1.0, 0.0, 1.0
+                distance = math.sqrt(distance_sq)
+                push = (min_distance - distance) * 0.55
+                positions[i][0] += dx / distance * push
+                positions[i][1] += dy / distance * push
+                positions[j][0] -= dx / distance * push
+                positions[j][1] -= dy / distance * push
+                moved = True
+        if not moved:
+            break
+    inverse = ax.transData.inverted()
+    return {
+        index: inverse.transform(position)
+        for index, position in zip(gdf.index, positions)
+    }
+
+
+def calculate_statistics(gdf: gpd.GeoDataFrame, parameter: str):
+    rows = []
+    for state in sorted(gdf["bundesland"].dropna().unique()):
+        values = gdf.loc[gdf["bundesland"] == state, parameter].dropna()
+        rows.append({
+            "bundesland": state,
+            "max": values.max() if not values.empty else np.nan,
+            "mean": values.mean() if not values.empty else np.nan,
+            "min": values.min() if not values.empty else np.nan,
+        })
+    values = gdf[parameter].dropna()
+    germany_stats = {
+        "max": values.max() if not values.empty else np.nan,
+        "mean": values.mean() if not values.empty else np.nan,
+        "min": values.min() if not values.empty else np.nan,
+    }
+    return pd.DataFrame(rows), germany_stats
+
+
+def draw_summary(ax, state_df: pd.DataFrame, germany_stats: dict, created_at: datetime, run_date: str) -> None:
+    ax.axis("off")
+    accent = "#a50026"
+    ax.text(0, 0.995, "JONAS-Prognose", transform=ax.transAxes,
+            fontsize=11, fontweight="bold", va="top", color="#555555")
+    ax.text(0, 0.963, "Lauf", transform=ax.transAxes, fontsize=10.5,
+            va="top", color="#777777")
+    ax.text(1, 0.963, run_date, transform=ax.transAxes,
+            fontsize=10.5, ha="right", va="top", color="#333333")
+    ax.text(0, 0.925, "Erstellt am", transform=ax.transAxes, fontsize=10.5,
+            va="top", color="#777777")
+    ax.text(1, 0.925, created_at.strftime("%d.%m.%Y %H:%M:%S") + " Uhr",
+            transform=ax.transAxes, fontsize=10.5, ha="right", va="top",
+            color="#333333")
+    ax.plot([0, 1], [0.875, 0.875], transform=ax.transAxes,
+            color="#bdbdbd", linewidth=0.8, clip_on=False)
+    columns = [(0.68, "MAX"), (0.84, "Ø"), (0.98, "MIN")]
+    ax.text(0, 0.845, "Bundesland", transform=ax.transAxes, fontsize=11,
+            fontweight="bold", va="top", color="#333333")
+    for x, label in columns:
+        ax.text(x, 0.845, label, transform=ax.transAxes, fontsize=10.5,
+                fontweight="bold", ha="center", va="top", color=accent)
+    ax.plot([0, 1], [0.805, 0.805], transform=ax.transAxes,
+            color="#bdbdbd", linewidth=0.8, clip_on=False)
+    y = 0.775
+    for _, row in state_df.iterrows():
+        ax.text(0, y, row["bundesland"], transform=ax.transAxes,
+                fontsize=10.5, va="center", color="#333333")
+        for (x, _), value in zip(columns, [row["max"], row["mean"], row["min"]]):
+            ax.text(x, y, format_value(value), transform=ax.transAxes,
+                    fontsize=10.5, ha="center", va="center", color="#333333")
+        y -= 0.0415
+    y -= 0.012
+    ax.plot([0, 1], [y + 0.021, y + 0.021], transform=ax.transAxes,
+            color="#bdbdbd", linewidth=0.8, clip_on=False)
+    ax.text(0, y, "Deutschland", transform=ax.transAxes, fontsize=11,
+            fontweight="bold", va="center", color="#222222")
+    for (x, _), value in zip(
+        columns, [germany_stats["max"], germany_stats["mean"], germany_stats["min"]]
+    ):
+        ax.text(x, y, format_value(value), transform=ax.transAxes,
+                fontsize=11, fontweight="bold", ha="center", va="center",
+                color=accent)
+
+
+def draw_legend(ax, parameter: str) -> None:
+    cmap = get_cmap(parameter)
+    norm = get_norm(parameter)
+    ax.clear()
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+    titles = {
+        "TX": "Höchsttemperatur in °C", "TN": "Tiefsttemperatur in °C",
+        "TGK": "Temperaturspanne in K", "TTT": "Tagesmitteltemperatur in °C",
+        "SunD1": "Sonnenscheindauer in Stunden", "RR1c": "Niederschlagsmenge in mm",
+        "FX1": "Windböe in km/h",
+    }
+    ax.text(0.5, 0.91, titles[parameter], transform=ax.transAxes,
+            ha="center", va="center", fontsize=11, fontweight="bold",
+            color="#333333")
+    gradient = [[cmap(i / 255) for i in range(256)]]
+    ax.imshow(gradient, extent=[0.08, 0.92, 0.48, 0.72],
+              aspect="auto", interpolation="nearest")
+    if parameter == "TX":
+        ticks = list(range(-20, 51, 5))
+    elif parameter == "TN":
+        ticks = list(range(-30, 31, 5))
+    elif parameter == "TGK":
+        ticks = list(range(0, 36, 5))
+    elif parameter == "TTT":
+        ticks = list(range(-20, 36, 5))
+    elif parameter == "SunD1":
+        ticks = list(range(0, 17, 2))
+    elif parameter == "RR1c":
+        ticks = list(range(0, 51, 5))
+    else:
+        ticks = list(range(0, 141, 10))
+    for value in ticks:
+        x = 0.08 + (value - norm.vmin) / (norm.vmax - norm.vmin) * 0.84
+        if 0.08 <= x <= 0.92:
+            ax.plot([x, x], [0.44, 0.48], transform=ax.transAxes,
+                    color="#555555", linewidth=0.6)
+            ax.text(x, 0.34, str(value), transform=ax.transAxes,
+                    ha="center", va="center", fontsize=9.5, color="#333333")
+
+
+def plot_map(
+    germany: gpd.GeoDataFrame,
+    gdf: gpd.GeoDataFrame,
+    parameter: str,
+    forecast_date: str,
+    run_timestamp: datetime,
+    created_at: datetime,
+    output_file: Path,
+    forecast_start: datetime,
+) -> None:
+    log(f"Erstelle Deutschlandkarte: {output_file.name}")
+    gdf = gdf.to_crs(germany.crs).copy()
+    gdf[parameter] = pd.to_numeric(gdf["value"], errors="coerce")
+    state_df, germany_stats = calculate_statistics(gdf, parameter)
+    cmap = get_cmap(parameter)
+    norm = get_norm(parameter)
+
+    fig = plt.figure(figsize=(15, 14), facecolor="white")
+    grid = fig.add_gridspec(
+        2, 2, height_ratios=[12, 1.25],
+        width_ratios=[4.7, 2.25], hspace=0.06, wspace=0.005
+    )
+    ax = fig.add_subplot(grid[0, 0])
+    summary_ax = fig.add_subplot(grid[0, 1])
+    legend_ax = fig.add_subplot(grid[1, :])
+
+    germany.plot(ax=ax, color="#e2e2e2", edgecolor="#555555", linewidth=0.55, zorder=1)
+    xmin, ymin, xmax, ymax = germany.total_bounds
+    padx = (xmax - xmin) * 0.025
+    pady = (ymax - ymin) * 0.025
+    ax.set_xlim(xmin - padx, xmax + padx)
+    ax.set_ylim(ymin - pady, ymax + pady)
+    ax.set_xlabel("Längengrad (°)", fontsize=11, color="#555555", labelpad=5)
+    ax.set_ylabel("Breitengrad (°)", fontsize=11, color="#555555", labelpad=5)
+    ax.tick_params(axis="both", labelsize=10, colors="#555555")
+
+    interpolation = interpolate(germany, gdf, parameter)
+    if interpolation is not None:
+        grid_x, grid_y, values = interpolation
+        ax.pcolormesh(
+            grid_x, grid_y, values, cmap=cmap, norm=norm,
+            shading="auto", alpha=0.96, zorder=2
+        )
+        germany.boundary.plot(ax=ax, color="#555555", linewidth=0.55, zorder=4)
+
+    valid = gdf[gdf[parameter].notna()].copy()
+    label_positions = calculate_label_positions(ax, valid)
+    for index, row in valid.iterrows():
+        text_x, text_y = label_positions.get(
+            index, (row.geometry.x, row.geometry.y)
+        )
+        rgba = cmap(norm(row[parameter]))
+        luminance = 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2]
+        text_color = ("#000000" if luminance > 0.48 else "#ffffff") if parameter == "SunD1" else "#000000"
+        ax.text(
+            text_x, text_y, format_value(row[parameter]), fontsize=10,
+            fontfamily="DejaVu Sans", fontweight="bold", ha="center",
+            va="center", color=text_color, zorder=10
+        )
+
+    title = MAP_PARAMETERS[parameter][0]
+    valid_start = pd.Timestamp(forecast_start)
+    valid_end = valid_start + pd.Timedelta(days=1)
+    valid_period = (
+        f"{valid_start.strftime('%d.%m.%Y %H:%M')} – "
+        f"{valid_end.strftime('%d.%m.%Y %H:%M')} UTC"
+    )
+    ax.set_title(
+        f"{title}\n{valid_period}",
+        fontsize=18, fontweight="bold", pad=4,
+    )
+    draw_summary(
+        summary_ax,
+        state_df,
+        germany_stats,
+        created_at,
+        run_timestamp.strftime("%d.%m.%Y %H:%M UTC"),
+    )
+    draw_legend(legend_ax, parameter)
+    fig.subplots_adjust(left=0.02, right=0.97, top=0.96, bottom=0.025)
+    fig.savefig(output_file, dpi=65, facecolor="white", edgecolor="none", format="png")
+    plt.close(fig)
+    log(f"Fertig: {output_file}")
+
+
+def create_all_maps(
+    germany: gpd.GeoDataFrame,
+    station_forecasts: pd.DataFrame,
+    run_timestamp: datetime,
+) -> int:
+    MAP_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    created_at = datetime.now(LOCAL_TZ).replace(tzinfo=None)
+    forecast_dates = sorted(station_forecasts["forecast_date"].unique())
+    station_rows = station_forecasts[station_forecasts["record_type"] == "station"].copy()
+    created = 0
+
+    for day_number, forecast_date in enumerate(forecast_dates, start=1):
+        log(f"\nJONAS-KARTEN – PROGNOSETAG {day_number}: {forecast_date}")
+        forecast_start = run_timestamp + timedelta(days=day_number - 1)
+        for parameter in REQUESTED_PARAMETERS:
+            gdf = create_map_geodata(station_rows, forecast_date, parameter)
+            output_file = MAP_OUTPUT_DIR / f"{MAP_NAMES[parameter]}_tag{day_number}.png"
+            plot_map(
+                germany, gdf, parameter, forecast_date,
+                run_timestamp, created_at, output_file, forecast_start,
+            )
+            created += 1
+
+    return created
+
+
+# ============================================================================
+# STATIONSMETEOGRAMME – Modellvergleich + JONAS + Unsicherheitsband
+# ============================================================================
+
+METEOGRAM_PARAMETERS = ["TTT", "TX", "TN", "TGK", "RR1c", "SunD1", "FX1"]
+PARAMETER_LABELS = {
+    "TTT": "Tagesmitteltemperatur", "TX": "Tageshöchsttemperatur",
+    "TN": "Tagestiefsttemperatur", "TGK": "Temperaturspanne",
+    "RR1c": "Niederschlag", "SunD1": "Sonnenschein", "FX1": "Windböen",
+}
+PARAMETER_COLORS = {
+    "TTT": "#b23a48", "TX": "#d16b32", "TN": "#2878a5",
+    "TGK": "#7c5aa6", "RR1c": "#2385bd", "SunD1": "#d59b18",
+    "FX1": "#397b70",
+}
+JONAS_COLOR = "#15945b"
+MODEL_LINE_COLORS = {
+    model: plt.get_cmap("tab20")(index)
+    for index, model in enumerate(MODEL_ORDER)
+}
+
+
+def display_values(parameter: str, values: pd.Series | np.ndarray) -> np.ndarray:
+    array = np.asarray(values, dtype=float)
+    if parameter == "FX1":
+        return array * 3.6
+    return array
+
+
+def plot_station_meteogram(
+    station: pd.Series,
+    station_model_data: pd.DataFrame,
+    station_jonas_data: pd.DataFrame,
+    output_file: Path,
+    run_timestamp: datetime,
+) -> None:
+    fig, axes = plt.subplots(4, 2, figsize=(10.46, 7.14), dpi=100)
+    axes_flat = axes.ravel()
+    dates = sorted(station_jonas_data["forecast_date"].unique())
+    x_dates = pd.to_datetime(dates)
+
+    station_id = station.get("station_id", station.name)
+    height = pd.to_numeric(station.get("stationshoehe"), errors="coerce")
+    height_text = f"{height:.0f} m ü. NHN" if pd.notna(height) else "Höhe unbekannt"
+
+    fig.suptitle(
+        f"JONAS – {station['name']}",
+        fontsize=15, fontweight="bold", color="#263445", y=0.985,
+    )
+    fig.text(
+        0.5, 0.958,
+        f"{station['bundesland']}  |  DWD-Station {station_id}  |  "
+        f"{height_text}  |  "
+        f"Prognoselauf {run_timestamp.strftime('%d.%m.%Y %H:%M')} UTC",
+        ha="center", va="top", fontsize=7.6, color="#687586",
+    )
+
+    for axis_index, parameter in enumerate(METEOGRAM_PARAMETERS):
+        ax = axes_flat[axis_index]
+        model_parameter = station_model_data[
+            station_model_data["parameter"] == parameter
+        ]
+        jonas_parameter = station_jonas_data[
+            station_jonas_data["parameter"] == parameter
+        ].sort_values("forecast_date")
+
+        for model in MODEL_ORDER:
+            model_rows = model_parameter[model_parameter["modell"] == model]
+            if model_rows.empty:
+                continue
+            model_series = model_rows.set_index("forecast_date")["value"].reindex(dates)
+            y_values = display_values(parameter, model_series.to_numpy(dtype=float))
+            ax.plot(
+                x_dates, y_values,
+                color=MODEL_LINE_COLORS[model], linewidth=0.85,
+                alpha=0.72, marker=".", markersize=2.3,
+                label=MODEL_LABELS[model], zorder=2,
+            )
+
+        if not jonas_parameter.empty:
+            y = display_values(parameter, jonas_parameter["prognose_jonas"].to_numpy(dtype=float))
+            lower = display_values(parameter, jonas_parameter["unsicherheit_unten"].to_numpy(dtype=float))
+            upper = display_values(parameter, jonas_parameter["unsicherheit_oben"].to_numpy(dtype=float))
+            valid_band = np.isfinite(lower) & np.isfinite(upper)
+            if valid_band.any():
+                ax.fill_between(
+                    x_dates, lower, upper, where=valid_band,
+                    color=JONAS_COLOR, alpha=0.16, linewidth=0,
+                    label="JONAS-Unsicherheitsbereich", zorder=3,
+                )
+            ax.plot(
+                x_dates, y, color=JONAS_COLOR, linewidth=2.5,
+                marker="o", markersize=3.0, label="JONAS", zorder=5,
+            )
+
+        unit = "km/h" if parameter == "FX1" else PARAMETERS[parameter]["unit"]
+        ax.set_title(f"{PARAMETER_LABELS[parameter]} ({unit})", fontsize=8.5, fontweight="bold", color="#344054")
+        ax.grid(True, color="#dce2e8", linewidth=0.55, alpha=0.8)
+        ax.tick_params(axis="both", labelsize=6.7, colors="#687586")
+        ax.xaxis.set_major_locator(mdates.DayLocator(interval=max(1, len(dates) // 6)))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m."))
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
+        ax.margins(x=0.03)
+        if parameter in {"RR1c", "SunD1", "FX1", "TGK"}:
+            ax.set_ylim(bottom=0)
+        if len(x_dates):
+            if x_dates.min() == x_dates.max():
+                ax.set_xlim(x_dates.min() - pd.Timedelta(hours=12),
+                            x_dates.max() + pd.Timedelta(hours=12))
+            else:
+                ax.set_xlim(x_dates.min(), x_dates.max())
+        if model_parameter.empty and jonas_parameter.empty:
+            ax.text(
+                0.5, 0.5, "Keine Prognosedaten verfügbar",
+                transform=ax.transAxes, ha="center", va="center",
+                fontsize=7.2, color="#7b8794",
+            )
+
+    # Das achte Feld enthält eine kompakte, aber vollständige Modelllegende.
+    legend_ax = axes_flat[7]
+    legend_ax.axis("off")
+    legend_handles = [
+        Line2D([0], [0], color=JONAS_COLOR, linewidth=2.6, marker="o", markersize=3, label="JONAS"),
+        Patch(facecolor=JONAS_COLOR, alpha=0.16, label="Unsicherheit"),
+    ]
+    for model in MODEL_ORDER:
+        legend_handles.append(Line2D(
+            [0], [0], color=MODEL_LINE_COLORS[model], linewidth=1.5,
+            label=MODEL_LABELS[model],
+        ))
+    legend_ax.legend(
+        handles=legend_handles, loc="upper left", ncol=2,
+        fontsize=6.3, frameon=False, handlelength=1.8,
+        columnspacing=0.9, labelspacing=0.55,
+        title="Prognosen der Modelle", title_fontsize=7.2,
+    )
+    fig.text(
+        0.5, 0.015,
+        "Der Unsicherheitsbereich ist in Version 1 vorläufig und noch nicht als "
+        "JONAS-Wahrscheinlichkeitsprognose kalibriert.",
+        ha="center", va="bottom", fontsize=6.1, color="#687586",
+    )
+
+    fig.tight_layout(rect=(0.035, 0.06, 0.985, 0.94), h_pad=1.0, w_pad=1.1)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_file, dpi=100, facecolor="white", edgecolor="none", format="png")
+    plt.close(fig)
+
+
+def safe_filename(value: object) -> str:
+    text = str(value or "").strip().casefold()
+    text = text.encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+    return text or "station"
+
+
+def create_all_meteograms(
+    stations: pd.DataFrame,
+    model_forecasts: pd.DataFrame,
+    jonas_forecasts: pd.DataFrame,
+    run_timestamp: datetime,
+) -> int:
+    METEOGRAM_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    model_station_rows = model_forecasts.copy()
+    jonas_station_rows = jonas_forecasts[jonas_forecasts["record_type"] == "station"].copy()
+    station_lookup = stations.set_index("station_id")
+    created = 0
+
+    for station_id, jonas_data in jonas_station_rows.groupby("station_id", sort=True):
+        station = station_lookup.loc[station_id]
+        model_data = model_station_rows[model_station_rows["station_id"] == station_id]
+        if model_data.empty:
+            continue
+        filename = f"jonas_meteogramm_{station_id}_{safe_filename(station['name'])}.png"
+        plot_station_meteogram(
+            station,
+            model_data,
+            jonas_data,
+            METEOGRAM_OUTPUT_DIR / filename,
+            run_timestamp,
+        )
+        created += 1
+        if created % 50 == 0:
+            log(f"  {created} Stationsmeteogramme erstellt.")
+
+    log(f"Stationsmeteogramme erstellt: {created}")
+    return created
+
+
+# ============================================================================
+# HAUPTPROGRAMM
+# ============================================================================
+
+def main() -> None:
+    warnings.filterwarnings("ignore", category=FutureWarning)
+    now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+    today = now_utc.astimezone(LOCAL_TZ).date()
+
+    log("=" * 78)
+    log("JONAS – EIGENSTÄNDIGE MULTI-MODELL-PROGNOSE (VERSION 1)")
+    log("Gleichgewichtete Modellklassen; lernende Bias-Korrektur und Modellgewichte")
+    log("Bestehende Modellpipelines bleiben unverändert.")
+    log("=" * 78)
+    log(f"JONAS-Lauf: {now_utc.isoformat()}")
+    log(f"Prognosezeitraum: {today:%d.%m.%Y} bis {(today + timedelta(days=FORECAST_HORIZON_DAYS - 1)):%d.%m.%Y}")
+
+    stations = load_stations()
+    history = load_historical_comparisons(today)
+    model_forecasts = load_current_model_forecasts(stations, today, now_utc)
+
+    run_timestamp = datetime.now(timezone.utc).replace(microsecond=0)
+    jonas_forecasts, _ = calculate_jonas_forecasts(
+        model_forecasts,
+        history,
+        run_timestamp,
+    )
+
+    ARCHIVE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    JONAS_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    archive_path = save_forecast_archive(jonas_forecasts, run_timestamp)
+
+    log(f"\nJONAS-Archiv: {archive_path}")
+    log(f"JONAS-Datensätze: {len(jonas_forecasts):,}")
+    station_count = jonas_forecasts[jonas_forecasts["record_type"] == "station"]["station_id"].nunique()
+    day_count = jonas_forecasts["forecast_date"].nunique()
+    log(f"Stationen mit JONAS-Wert: {station_count}")
+    log(f"Prognosetage mit Daten: {day_count}")
+
+    germany = load_germany()
+    maps_created = create_all_maps(
+        germany,
+        jonas_forecasts,
+        run_timestamp,
+    )
+    meteograms_created = create_all_meteograms(
+        stations,
+        model_forecasts,
+        jonas_forecasts,
+        run_timestamp,
+    )
+
+    log("\n" + "=" * 78)
+    log("JONAS-PROGNOSE ERFOLGREICH ERSTELLT")
+    log(f"Archiv: {archive_path}")
+    log(f"Deutschlandkarten: {MAP_OUTPUT_DIR} ({maps_created})")
+    log(f"Stationsmeteogramme: {METEOGRAM_OUTPUT_DIR} ({meteograms_created})")
+    if history.empty:
+        log("WARNUNG: Keine historische Verifikation verfügbar; Modellgewichte/Bias starten neutral.")
+    log("Hinweis: Unsicherheitsbereiche sind in Version 1 noch nicht JONAS-kalibriert.")
+    log("=" * 78)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        log(f"FEHLER: {error}")
+        raise
