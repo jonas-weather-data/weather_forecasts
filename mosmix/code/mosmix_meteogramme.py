@@ -666,13 +666,11 @@ def load_climate_data() -> dict:
         encoding="utf-8-sig",
         keep_default_na=False,
     )
-
     df.columns = [str(column).strip() for column in df.columns]
 
     required = {
         "record_type",
         "station_id",
-        "mosmix_code",
         *(f"{parameter}_period" for parameter in CLIMATE_PARAMETERS),
     }
     missing = required - set(df.columns)
@@ -684,66 +682,114 @@ def load_climate_data() -> dict:
         )
 
     df["record_type"] = df["record_type"].str.strip().str.lower()
-    df["mosmix_code"] = df["mosmix_code"].str.strip()
     df["station_id"] = df["station_id"].str.strip()
 
-    station_rows = df[df["record_type"] == "station"]
-    if station_rows["mosmix_code"].duplicated().any():
+    if "mosmix_code" in df.columns:
+        df["mosmix_code"] = df["mosmix_code"].str.strip()
+
+    # Klimamittel gehören zur DWD-Messstation.
+    # Deshalb ist ausschließlich die DWD-station_id der Verknüpfungsschlüssel.
+    station_rows = df[
+        (df["record_type"] == "station")
+        & (df["station_id"] != "")
+    ].copy()
+
+    if station_rows["station_id"].duplicated().any():
         duplicates = sorted(
             station_rows.loc[
-                station_rows["mosmix_code"].duplicated(keep=False),
-                "mosmix_code",
+                station_rows["station_id"].duplicated(keep=False),
+                "station_id",
             ].unique()
         )
         raise RuntimeError(
-            "Doppelte MOSMIX-Codes in mittelwerte_stationen.csv: "
-            + ", ".join(duplicates[:20])
+            "Doppelte DWD-Station-IDs in mittelwerte_stationen.csv: "
+            + ", ".join(duplicates[:30])
         )
+
+    climate_by_station_id = {
+        row["station_id"]: row
+        for _, row in station_rows.iterrows()
+    }
 
     result = {}
     missing_rows = []
+    code_mismatches = []
     stations_with_comparison = 0
-    parameter_counts = {parameter: 0 for parameter in CLIMATE_PARAMETERS}
+    parameter_counts = {
+        parameter: 0
+        for parameter in CLIMATE_PARAMETERS
+    }
 
     for code, station in STATIONS.items():
-        matches = station_rows[station_rows["mosmix_code"] == code]
+        station_id = str(station.get("station_id", "")).strip()
+        row = climate_by_station_id.get(station_id)
 
-        if len(matches) == 0:
+        if row is None:
             result[code] = pd.Series(dtype=str)
-            missing_rows.append(station["name"])
+            missing_rows.append(
+                f"{station['name']} (DWD-ID {station_id or 'fehlt'})"
+            )
             continue
 
-        if len(matches) != 1:
-            raise RuntimeError(
-                f"Keine eindeutige Klimazeile für {station['name']} ({code})."
-            )
+        # Ein abweichender MOSMIX-Code in der Klimadatei ist kein
+        # Zuordnungsfehler, sofern die DWD-station_id übereinstimmt.
+        # Die MOSMIX-Codes können aus einer älteren Stationszuordnung stammen.
+        climate_code = (
+            str(row.get("mosmix_code", "")).strip()
+            if "mosmix_code" in row.index
+            else ""
+        )
 
-        row = matches.iloc[0]
-        if (
-            station["station_id"]
-            and row["station_id"]
-            and row["station_id"] != station["station_id"]
-        ):
-            raise RuntimeError(
-                f"Stations-ID stimmt für {station['name']} nicht überein: "
-                f"Stationsliste={station['station_id']}, "
-                f"mittelwerte_stationen.csv={row['station_id']}"
+        if climate_code and climate_code != code:
+            code_mismatches.append(
+                (
+                    station["name"],
+                    station_id,
+                    climate_code,
+                    code,
+                )
             )
 
         result[code] = row
+
         has_comparison = False
+
         for parameter in CLIMATE_PARAMETERS:
             if climate_period(row, parameter):
                 parameter_counts[parameter] += 1
                 has_comparison = True
+
         if has_comparison:
             stations_with_comparison += 1
 
     if missing_rows:
         log(
-            f"Hinweis: Für {len(missing_rows)} Stationen fehlt eine Klimazeile. "
+            f"WARNUNG: Für {len(missing_rows)} Stationen fehlt eine "
+            "Klimazeile mit passender DWD-station_id. "
             "Diese Diagramme werden ohne Klimavergleich erzeugt."
         )
+        for name in missing_rows[:30]:
+            log(f"  - {name}")
+
+        if len(missing_rows) > 30:
+            log(f"  ... und {len(missing_rows) - 30} weitere Stationen.")
+
+    if code_mismatches:
+        log(
+            f"Hinweis: Bei {len(code_mismatches)} Klimazeilen weicht "
+            "der gespeicherte MOSMIX-Code von der aktuellen Stationsliste ab. "
+            "Die Zuordnung erfolgt korrekt über die DWD-station_id."
+        )
+        for name, station_id, old_code, new_code in code_mismatches[:30]:
+            log(
+                f"  - {name} ({station_id}): "
+                f"Klimadatei={old_code}, Stationsliste={new_code}"
+            )
+
+        if len(code_mismatches) > 30:
+            log(
+                f"  ... und {len(code_mismatches) - 30} weitere Abweichungen."
+            )
 
     log(
         f"Stations-Klimavergleiche vorhanden: "
@@ -756,6 +802,7 @@ def load_climate_data() -> dict:
             for parameter, count in parameter_counts.items()
         )
     )
+
     return result
 
 
