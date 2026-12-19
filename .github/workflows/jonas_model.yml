@@ -1,0 +1,70 @@
+
+name: JONAS Multi-Modell-Prognose
+
+on:
+  workflow_dispatch:
+
+  repository_dispatch:
+    types:
+      - jonas-update
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jonas-model
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    env:
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Python einrichten
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Python-Abhängigkeiten installieren
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            numpy \
+            pandas \
+            matplotlib \
+            geopandas \
+            scipy \
+            pyproj \
+            shapely \
+            tzdata
+
+      - name: Abhängigkeiten prüfen
+        run: |
+          python -c "import numpy, pandas, matplotlib, geopandas, scipy, pyproj, shapely; from shapely import vectorized; print('Alle Python-Abhängigkeiten erfolgreich importiert.')"
+
+      - name: JONAS-Prognosen, Karten und Meteogramme erstellen
+        run: python jonas/code/jonas_model.py
+
+      - name: JONAS-Ergebnisse committen und pushen
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -f jonas/output/
+
+          if git diff --cached --quiet; then
+            echo "Keine Änderungen an den JONAS-Ergebnissen."
+            exit 0
+          fi
+
+          git commit -m "Update JONAS forecasts"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
