@@ -1,4 +1,3 @@
-
 name: JONAS Multi-Modell-Prognose
 
 on:
@@ -27,7 +26,7 @@ jobs:
       - name: Repository auschecken
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Python einrichten
         uses: actions/setup-python@v7
@@ -54,17 +53,87 @@ jobs:
       - name: JONAS-Prognosen, Karten und Meteogramme erstellen
         run: python jonas/code/jonas_model.py
 
-      - name: JONAS-Ergebnisse committen und pushen
+      - name: JONAS-Ergebnisse sicher committen und pushen
+        shell: bash
         run: |
+          set -Eeuo pipefail
+
+          branch="${GITHUB_REF_NAME:-main}"
+          snapshot_file="${RUNNER_TEMP}/jonas-output.tar"
+          max_attempts=8
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add -f jonas/output/
+          if [[ ! -d jonas/output ]]; then
+            echo "Das JONAS-Ausgabeverzeichnis jonas/output wurde nicht erzeugt."
+            exit 1
+          fi
 
+          # Zunächst feststellen, ob der Modelllauf überhaupt neue Ergebnisse erzeugt hat.
+          git add -f -A -- jonas/output/
           if git diff --cached --quiet; then
             echo "Keine Änderungen an den JONAS-Ergebnissen."
             exit 0
           fi
 
+          # Alle erzeugten Ergebnisse sichern, bevor der lokale Stand aktualisiert wird.
+          # Die Dateien werden nach jedem Fetch unverändert auf den neuesten Remote-Stand gelegt.
+          tar -cf "$snapshot_file" -C jonas output
+
+          sync_remote_and_restore_output() {
+            echo "Hole ausschließlich den aktuellen Commit von ${branch} (shallow fetch)."
+            git fetch --no-tags --depth=1 origin \
+              "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+
+            git reset --hard "refs/remotes/origin/${branch}"
+
+            rm -rf jonas/output
+            mkdir -p jonas
+            tar -xf "$snapshot_file" -C jonas
+
+            git add -f -A -- jonas/output/
+          }
+
+          # Bereits vor dem ersten Push auf den neuesten Remote-Stand wechseln.
+          # So scheitert der erste Push nicht schon an Commits, die während der
+          # mehrstündigen JONAS-Berechnung von anderen Workflows veröffentlicht wurden.
+          sync_remote_and_restore_output
+
+          if git diff --cached --quiet; then
+            echo "Die erzeugten JONAS-Ergebnisse sind auf ${branch} bereits aktuell."
+            exit 0
+          fi
+
           git commit -m "Update JONAS forecasts"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+          for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+            echo "Push-Versuch ${attempt}/${max_attempts} ..."
+
+            if git push origin "HEAD:refs/heads/${branch}"; then
+              echo "JONAS-Ergebnisse erfolgreich nach ${branch} übertragen."
+              exit 0
+            fi
+
+            if (( attempt == max_attempts )); then
+              break
+            fi
+
+            echo "Der Remote-Branch wurde zwischen Fetch und Push weiter aktualisiert."
+            sleep "$attempt"
+
+            # Den zwischenzeitlichen Commit übernehmen, die JONAS-Ausgabe erneut
+            # aufsetzen und einen neuen Commit auf dem aktuellen Remote-Stand bilden.
+            sync_remote_and_restore_output
+
+            if git diff --cached --quiet; then
+              echo "Die erzeugten JONAS-Ergebnisse sind inzwischen bereits auf ${branch} vorhanden."
+              exit 0
+            fi
+
+            git commit -m "Update JONAS forecasts"
+          done
+
+          echo "JONAS-Ergebnisse konnten nach ${max_attempts} Push-Versuchen nicht veröffentlicht werden."
+          echo "Es wurde kein Force-Push ausgeführt und kein fremder Commit überschrieben."
+          exit 1
