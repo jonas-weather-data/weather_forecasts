@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -131,28 +133,194 @@ jobs:
       - name: Commit and push verification reports
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          $baseCommit = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or !$baseCommit) {
+            throw "Ausgangs-Commit konnte nicht ermittelt werden."
+          }
+
           git add -- .\dwd_model_comparison\output\reports\
+          if ($LASTEXITCODE -ne 0) {
+            throw "Git add für die Verifikationsberichte fehlgeschlagen."
+          }
 
           git diff --cached --quiet
           $diffExitCode = $LASTEXITCODE
 
           if ($diffExitCode -eq 0) {
             Write-Host "Keine Änderungen an den Verifikationsberichten vorhanden."
+            exit 0
           }
-          elseif ($diffExitCode -eq 1) {
-            git commit -m "DWD-Modellverifikationsberichte aktualisieren"
-            if ($LASTEXITCODE -ne 0) {
-              throw "Git-Commit fehlgeschlagen."
+          if ($diffExitCode -ne 1) {
+            throw "git diff --cached ist mit Fehlercode $diffExitCode fehlgeschlagen."
+          }
+
+          git commit -m "DWD-Modellverifikationsberichte aktualisieren"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Git-Commit fehlgeschlagen."
+          }
+
+          # Nur die in diesem Lauf neu erzeugten/geänderten Report-Dateien sichern.
+          # Damit bleibt der bereits erzeugte Bericht erhalten, auch wenn main
+          # während der PDF-Erstellung durch andere Actions weitergelaufen ist.
+          $changedPaths = @(
+            git diff --name-only --diff-filter=ACMRT $baseCommit HEAD -- "dwd_model_comparison/output/reports/" |
+              Where-Object { $_ -and $_.Trim() }
+          )
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Die geänderten Report-Dateien konnten nicht ermittelt werden."
+          }
+          if ($changedPaths.Count -eq 0) {
+            throw "Der Report-Commit enthält keine geänderten Report-Dateien."
+          }
+
+          $snapshotDirectory = Join-Path $env:RUNNER_TEMP "dwd-verification-report-snapshot"
+          New-Item -ItemType Directory -Force -Path $snapshotDirectory | Out-Null
+
+          foreach ($relativePath in $changedPaths) {
+            $sourcePath = Join-Path $PWD ($relativePath -replace '/', '\')
+            $snapshotPath = Join-Path $snapshotDirectory ($relativePath -replace '/', '\')
+
+            if (!(Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+              throw "Erzeugte Report-Datei fehlt beim Sichern: $relativePath"
             }
 
-            git push origin HEAD:main
-            if ($LASTEXITCODE -ne 0) {
-              throw "Git-Push fehlgeschlagen."
+            $snapshotParent = Split-Path -Parent $snapshotPath
+            New-Item -ItemType Directory -Force -Path $snapshotParent | Out-Null
+            Copy-Item -LiteralPath $sourcePath -Destination $snapshotPath -Force
+          }
+
+          $maxAttempts = 10
+          $published = $false
+
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            Write-Host ""
+            Write-Host "Synchronisations- und Push-Versuch $attempt von $maxAttempts"
+
+            # Ausschließlich den aktuellen main-Commit laden, keine Historie.
+            git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+            $fetchExitCode = $LASTEXITCODE
+
+            if ($fetchExitCode -ne 0) {
+              Write-Host "Fetch von origin/main fehlgeschlagen (Exitcode $fetchExitCode)."
+              if ($attempt -lt $maxAttempts) {
+                Start-Sleep -Seconds ([Math]::Min(10, $attempt * 2))
+                continue
+              }
+              break
+            }
+
+            $remoteCommit = (git rev-parse refs/remotes/origin/main).Trim()
+            if ($LASTEXITCODE -ne 0 -or !$remoteCommit) {
+              throw "Der aktuelle origin/main-Commit konnte nicht ermittelt werden."
+            }
+
+            # Wenn main inzwischen weitergelaufen ist, prüfen wir, ob eine
+            # exakt gleiche Report-Datei parallel verändert wurde. Fremde
+            # Änderungen an denselben Dateien werden niemals überschrieben.
+            if ($remoteCommit -ne $baseCommit) {
+              $reportConflict = $false
+
+              foreach ($relativePath in $changedPaths) {
+                $baseSpec = "$($baseCommit):$relativePath"
+                $baseBlobOutput = git rev-parse $baseSpec 2>$null
+                $baseBlobExitCode = $LASTEXITCODE
+                if ($baseBlobExitCode -eq 0) {
+                  $baseBlob = ($baseBlobOutput | Out-String).Trim()
+                }
+                else {
+                  $baseBlob = ""
+                }
+
+                $remoteSpec = "${remoteCommit}:$relativePath"
+                $remoteBlobOutput = git rev-parse $remoteSpec 2>$null
+                $remoteBlobExitCode = $LASTEXITCODE
+                if ($remoteBlobExitCode -eq 0) {
+                  $remoteBlob = ($remoteBlobOutput | Out-String).Trim()
+                }
+                else {
+                  $remoteBlob = ""
+                }
+
+                $snapshotPath = Join-Path $snapshotDirectory ($relativePath -replace '/', '\')
+                $snapshotBlob = (git hash-object --no-filters $snapshotPath).Trim()
+                if ($LASTEXITCODE -ne 0 -or !$snapshotBlob) {
+                  throw "Git-Hash der gesicherten Report-Datei konnte nicht ermittelt werden: $relativePath"
+                }
+
+                if ($remoteBlob -ne $baseBlob -and $remoteBlob -ne $snapshotBlob) {
+                  Write-Host "Konflikt in derselben Report-Datei erkannt: $relativePath"
+                  $reportConflict = $true
+                  break
+                }
+              }
+
+              if ($reportConflict) {
+                throw "Eine Report-Datei wurde parallel mit anderem Inhalt verändert. Der Remote-Stand bleibt unverändert; es wird nichts überschrieben."
+              }
+
+              # Auf den neuesten main-Stand wechseln und nur die in diesem
+              # Lauf erzeugten Report-Dateien wieder einsetzen.
+              git reset --hard refs/remotes/origin/main
+              if ($LASTEXITCODE -ne 0) {
+                throw "Zurücksetzen auf den aktuellen origin/main-Stand fehlgeschlagen."
+              }
+
+              foreach ($relativePath in $changedPaths) {
+                $snapshotPath = Join-Path $snapshotDirectory ($relativePath -replace '/', '\')
+                $destinationPath = Join-Path $PWD ($relativePath -replace '/', '\')
+                $destinationParent = Split-Path -Parent $destinationPath
+                New-Item -ItemType Directory -Force -Path $destinationParent | Out-Null
+                Copy-Item -LiteralPath $snapshotPath -Destination $destinationPath -Force
+
+                git add -- $relativePath
+                if ($LASTEXITCODE -ne 0) {
+                  throw "Git add nach dem Aktualisieren von main fehlgeschlagen: $relativePath"
+                }
+              }
+
+              git diff --cached --quiet
+              $restageExitCode = $LASTEXITCODE
+
+              if ($restageExitCode -eq 0) {
+                Write-Host "Die identischen Report-Dateien sind bereits auf main vorhanden. Kein weiterer Commit erforderlich."
+                $published = $true
+                break
+              }
+              if ($restageExitCode -ne 1) {
+                throw "git diff --cached nach dem Aktualisieren von main ist mit Fehlercode $restageExitCode fehlgeschlagen."
+              }
+
+              git commit -m "DWD-Modellverifikationsberichte aktualisieren"
+              if ($LASTEXITCODE -ne 0) {
+                throw "Git-Commit auf dem aktuellen main-Stand fehlgeschlagen."
+              }
+
+              $baseCommit = $remoteCommit
+            }
+
+            # Wird main zwischen Fetch und Push erneut verändert, folgt im
+            # nächsten Durchlauf automatisch der nächste flache Fetch und Replay.
+            git push origin HEAD:refs/heads/main
+            $pushExitCode = $LASTEXITCODE
+
+            if ($pushExitCode -eq 0) {
+              Write-Host "DWD-Verifikationsberichte erfolgreich nach main übertragen."
+              $published = $true
+              break
+            }
+
+            Write-Host "Push wurde durch einen zwischenzeitlichen Commit abgelehnt (Exitcode $pushExitCode)."
+            if ($attempt -lt $maxAttempts) {
+              Start-Sleep -Seconds ([Math]::Min(10, $attempt * 2))
             }
           }
-          else {
-            throw "git diff --cached ist mit Fehlercode $diffExitCode fehlgeschlagen."
+
+          if (!$published) {
+            throw "DWD-Verifikationsberichte konnten nach $maxAttempts Versuchen nicht übertragen werden. Es wurde kein Force-Push ausgeführt und kein fremder Commit überschrieben."
           }
