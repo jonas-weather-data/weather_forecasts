@@ -74,42 +74,19 @@ jobs:
       - name: Check generated PDF reports and metric archives
         shell: pwsh
         run: |
+          $berlinNow = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
+            [DateTimeOffset]::UtcNow,
+            "W. Europe Standard Time"
+          )
+          $targetDate = $berlinNow.Date.AddDays(-1).ToString("yyyy-MM-dd")
           $baseDir = ".\dwd_model_comparison\output\reports"
-          $dailyRoot = Join-Path $baseDir "daily"
-          $rollingRoot = Join-Path $baseDir "rolling_30_days"
 
-          if (!(Test-Path -LiteralPath $dailyRoot -PathType Container)) {
-            throw "Das Python-Skript hat kein Tages-Berichtsverzeichnis erzeugt: $dailyRoot"
-          }
+          $dailyDir = Join-Path $baseDir "daily\$targetDate"
+          $rollingDir = Join-Path $baseDir "rolling_30_days\$targetDate"
 
-          # Das Berichtsdatum direkt aus der Ausgabe des Python-Skripts übernehmen.
-          # Damit gibt es keine zweite, möglicherweise abweichende Datumsberechnung.
-          $dailyReport = Get-ChildItem -LiteralPath $dailyRoot -Directory |
-            Sort-Object Name -Descending |
-            Select-Object -First 1
-
-          if ($null -eq $dailyReport) {
-            throw "Das Python-Skript hat kein datiertes Tages-Berichtsverzeichnis erzeugt: $dailyRoot"
-          }
-
-          $targetDate = $dailyReport.Name
-          try {
-            [void][DateTime]::ParseExact(
-              $targetDate,
-              "yyyy-MM-dd",
-              [Globalization.CultureInfo]::InvariantCulture
-            )
-          }
-          catch {
-            throw "Ungültiges Berichtsdatum im Verzeichnisnamen: $targetDate"
-          }
-
-          $dailyDir = $dailyReport.FullName
-          $rollingDir = Join-Path $rollingRoot $targetDate
-
-          Write-Host "Vom Python-Skript erzeugtes Berichtsdatum: $targetDate"
-          Write-Host "Tagesberichte: $dailyDir"
-          Write-Host "30-Tage-Berichte: $rollingDir"
+          Write-Host "Erwartetes Berichtsdatum: $targetDate"
+          Write-Host "Prüfe Tagesberichte: $dailyDir"
+          Write-Host "Prüfe 30-Tage-Berichte: $rollingDir"
 
           $pdfFiles = @(
             "temperaturmittel.pdf",
@@ -123,7 +100,7 @@ jobs:
 
           foreach ($dir in @($dailyDir, $rollingDir)) {
             if (!(Test-Path -LiteralPath $dir -PathType Container)) {
-              throw "Berichtsverzeichnis wurde nicht erzeugt: $dir"
+              throw "Berichtsverzeichnis für den erwarteten Zieltag wurde nicht erzeugt: $dir. Ein älterer Berichtstag ist kein gültiger Ersatz."
             }
 
             $metricsFile = Join-Path $dir "kennzahlen.csv.gz"
@@ -135,14 +112,14 @@ jobs:
             }
 
             foreach ($file in $pdfFiles) {
-              $path = Join-Path $dir $file
-              if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
-                throw "PDF-Bericht fehlt: $path"
+              $pdfPath = Join-Path $dir $file
+              if (!(Test-Path -LiteralPath $pdfPath -PathType Leaf)) {
+                throw "PDF-Bericht fehlt: $pdfPath"
               }
 
-              $item = Get-Item -LiteralPath $path
+              $item = Get-Item -LiteralPath $pdfPath
               if ($item.Length -le 0) {
-                throw "PDF-Bericht ist leer: $path"
+                throw "PDF-Bericht ist leer: $pdfPath"
               }
 
               Write-Host "$($item.FullName) – $($item.Length) Bytes"
