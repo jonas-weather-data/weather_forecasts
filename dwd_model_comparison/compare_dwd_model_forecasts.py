@@ -1,5 +1,6 @@
 import csv
 import gzip
+import math
 import os
 import re
 from collections import Counter, defaultdict
@@ -72,6 +73,37 @@ MODEL_ARCHIVES = {
     },
 }
 
+# Modellklassen für getrennte und faire Auswertungen.
+# MOSMIX wird bewusst separat geführt: Es ist ein stationsbezogenes,
+# statistisch nachbearbeitetes Prognoseprodukt und kein unverändertes NWP-Gitter.
+MODEL_CLASSES = {
+    "aifs": "global",
+    "aladin": "regional",
+    "dmi-harmonie": "regional",
+    "gem": "global",
+    "gfs": "global",
+    "icon": "global",
+    "icon-d2": "regional",
+    "icon-eu": "regional",
+    "ifs": "global",
+    "ukmo": "global",
+    "mosmix": "mosmix",
+}
+
+# Vorhandene Stations-/Gitterpunkt-Zuordnungen. Nur Dateien mit tatsächlich
+# gespeicherten Gitterkoordinaten bzw. Abständen liefern eine belastbare Distanz.
+# Fehlende Dateien oder fehlende Koordinaten werden ausdrücklich als unbekannt
+# behandelt und nicht aus der Modellauflösung geschätzt.
+GRID_METADATA_FILES = {
+    "aladin": Path("aladin/code/aladin_station_grid.csv"),
+    "dmi-harmonie": Path("dmi-harmonie/code/dmi_station_grid.csv"),
+    "gem": Path("gem/code/gem_station_grid.csv"),
+    "icon": Path("icon/code/icon_station_grid.csv"),
+    "icon-d2": Path("icon-d2/code/icon_d2_station_grid.csv"),
+    "icon-eu": Path("icon-eu/code/icon_eu_station_grid.csv"),
+    "ukmo": Path("ukmo/code/ukmo_station_grid.csv"),
+}
+
 # Modellparameter -> DWD-Spalte, die denselben bzw. den möglichst
 # vergleichbaren Tageswert enthält. TGK_C (DWD-Bodentemperatur) wird
 # ausdrücklich NICHT als Temperaturspanne verwendet.
@@ -118,10 +150,14 @@ STATE_ALIASES = {
 OUTPUT_COLUMNS = [
     "datum",
     "modell",
+    "modellklasse",
     "modelllauf_datum",
     "modelllauf_zeitpunkt",
     "modelllauf_timestamp",
+    "modelllauf_utc",
     "vorlauf_kalendertage",
+    "vorlauf_stunden_bis_tagesmitte",
+    "vorlauf_tage_bis_tagesmitte",
     "record_type",
     "region",
     "station_id",
@@ -136,6 +172,17 @@ OUTPUT_COLUMNS = [
     "absoluter_fehler",
     "dwd_anzahl_stationen",
     "modell_anzahl_stationen",
+    "vergleichsbasis",
+    "vergleichsstationen_anzahl",
+    "modellpunkt_typ",
+    "modellpunkt_id",
+    "modellpunkt_latitude",
+    "modellpunkt_longitude",
+    "modellpunkt_abstand_km",
+    "modellpunkt_abstand_km_mittel",
+    "modellpunkt_abstand_km_max",
+    "modellpunkt_abstand_anzahl",
+    "modellgitter_typ",
     "messwert_zeitfenster_hinweis",
     "modell_zeitfenster_hinweis",
 ]
@@ -190,6 +237,216 @@ def parse_date(value):
         except ValueError:
             pass
     return None
+
+
+def parse_issue_datetime_utc(run_date, issue_time):
+    """Liest den tatsächlichen Initialisierungszeitpunkt aus run_date + issue_time.
+
+    run_timestamp ist in den Modellarchiven in der Regel der Zeitpunkt der
+    Archivierung und ausdrücklich NICHT der Modellinitialisierung.
+    """
+    if run_date is None:
+        return None
+
+    text = str(issue_time or "").strip()
+    if not text:
+        return None
+
+    # Einige Archive speichern issue_time bereits als vollständigen Zeitstempel.
+    normalized = text.replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        else:
+            parsed = parsed.astimezone(timezone.utc)
+        return parsed
+    except ValueError:
+        pass
+
+    # Sonstige Archive verwenden z. B. "00:00 UTC", "12:00 UTC" oder "06:00".
+    match = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)", text)
+    if not match:
+        return None
+
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    second = int(match.group(3) or 0)
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+
+    return datetime(
+        run_date.year, run_date.month, run_date.day,
+        hour, minute, second, tzinfo=timezone.utc
+    )
+
+
+def calculate_exact_lead_hours(run_date, issue_time, target_date):
+    """Vorlauf bis zur Mitte des UTC-Prognosetages (12 UTC).
+
+    Tageswerte sind 24-Stunden-Aggregate. Die Tagesmitte ist deshalb ein
+    einheitlicher Referenzzeitpunkt für den zeitlichen Vorlauf. Die genaue
+    DWD-/Modell-Bezugsperiode kann je Parameter weiterhin abweichen und wird
+    separat gekennzeichnet.
+    """
+    initialization = parse_issue_datetime_utc(run_date, issue_time)
+    if initialization is None:
+        return None, ""
+
+    valid_midpoint = datetime(
+        target_date.year, target_date.month, target_date.day,
+        12, 0, 0, tzinfo=timezone.utc
+    )
+    hours = (valid_midpoint - initialization).total_seconds() / 3600.0
+    return hours, initialization.isoformat(timespec="seconds")
+
+
+def haversine_distance_km(lat1, lon1, lat2, lon2):
+    """Berechnet die Großkreisentfernung zwischen Stations- und Gitterpunkt."""
+    try:
+        values = [float(lat1), float(lon1), float(lat2), float(lon2)]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(abs(value) < float("inf") for value in values):
+        return None
+
+    lat1, lon1, lat2, lon2 = map(math.radians, values)
+    dlat = lat2 - lat1
+    dlon = (lon2 - lon1 + math.pi) % (2 * math.pi) - math.pi
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    )
+    return 2.0 * 6371.0088 * math.asin(math.sqrt(min(1.0, max(0.0, a))))
+
+
+def read_delimited_dicts(path):
+    """Liest eine einfache CSV-Datei mit automatisch erkanntem Trennzeichen."""
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        sample = handle.readline()
+        if not sample:
+            return []
+        delimiter = max((";", ",", "\t", "|"), key=sample.count)
+        handle.seek(0)
+        reader = csv.DictReader(handle, delimiter=delimiter)
+        rows = []
+        for raw in reader:
+            rows.append({
+                str(key).strip(): (value.strip() if isinstance(value, str) else value)
+                for key, value in raw.items()
+                if key is not None
+            })
+        return rows
+
+
+def load_model_grid_metadata():
+    """Lädt vorhandene Gitterpunktabstände; fehlende Angaben bleiben unbekannt."""
+    metadata = defaultdict(dict)
+
+    for model_name, relative_path in GRID_METADATA_FILES.items():
+        path = REPO_ROOT / relative_path
+        if not path.is_file():
+            log(f"HINWEIS {model_name}: keine Stations-Gitterdatei; Gitterabstand bleibt unbekannt.")
+            continue
+
+        try:
+            rows = read_delimited_dicts(path)
+        except (OSError, UnicodeError, csv.Error) as exc:
+            log(f"WARNUNG {model_name}: Gitterdatei {path.name} nicht lesbar: {exc}")
+            continue
+
+        if not rows:
+            log(f"WARNUNG {model_name}: Gitterdatei {path.name} ist leer.")
+            continue
+
+        loaded = 0
+        mosmix_to_station = {}
+        if any(not normalize_station_id(row.get("station_id")) for row in rows):
+            station_file = path.parent / "stationsdaten.csv"
+            if station_file.is_file():
+                try:
+                    station_rows = read_delimited_dicts(station_file)
+                    for station_row in station_rows:
+                        code = str(station_row.get("mosmix_code") or "").strip()
+                        station_id = normalize_station_id(station_row.get("station_id"))
+                        if code and station_id:
+                            mosmix_to_station[code] = station_id
+                except (OSError, UnicodeError, csv.Error) as exc:
+                    log(f"HINWEIS {model_name}: stationsdaten.csv für Gitterzuordnung nicht lesbar: {exc}")
+
+        for row in rows:
+            station_id = normalize_station_id(row.get("station_id"))
+            if not station_id:
+                code = str(row.get("mosmix_code") or "").strip()
+                station_id = mosmix_to_station.get(code, "")
+            if not station_id:
+                continue
+
+            grid_lat = parse_number(row.get("grid_latitude"))
+            grid_lon = parse_number(row.get("grid_longitude"))
+            station_lat = parse_number(row.get("latitude"))
+            station_lon = parse_number(row.get("longitude"))
+            distance = parse_number(row.get("distance_km"))
+
+            if distance is None and None not in (grid_lat, grid_lon, station_lat, station_lon):
+                distance = haversine_distance_km(
+                    station_lat, station_lon, grid_lat, grid_lon
+                )
+
+            index_value = (
+                row.get("grid_index")
+                or row.get("aladin_grid_index")
+                or row.get("dmi_grid_index")
+                or row.get("gem_grid_index")
+                or row.get("ukmo_grid_index")
+            )
+            grid_type = str(row.get("grid_type") or "").strip()
+
+            metadata[model_name][station_id] = {
+                "point_type": (
+                    "natives Modellgitter mit Koordinaten"
+                    if grid_lat is not None and grid_lon is not None
+                    else "natives Modellgitter; Koordinaten nicht archiviert"
+                ),
+                "point_id": str(index_value).strip() if index_value not in (None, "") else "",
+                "latitude": grid_lat,
+                "longitude": grid_lon,
+                "distance_km": distance,
+                "grid_type": grid_type,
+            }
+            loaded += 1
+
+        log(f"{model_name}: Gitterzuordnung für {loaded} Stationen aus {path.name} geladen.")
+
+    return metadata
+
+
+def model_class(model_name):
+    return MODEL_CLASSES.get(model_name, "unbekannt")
+
+
+def default_model_point_metadata(model_name):
+    if model_name == "mosmix":
+        point_type = "stationsbezogenes MOSMIX-Prognoseprodukt"
+        grid_type = "kein direkt vergleichbares NWP-Gitter"
+    elif model_name in {"aifs", "gfs", "ifs"}:
+        point_type = (
+            "Stationskoordinate an API übergeben; tatsächlich ausgewählte "
+            "Gitterzelle nicht im Archiv dokumentiert"
+        )
+        grid_type = "native Gitterzelle unbekannt"
+    else:
+        point_type = "Modellpunkt nicht im Archiv dokumentiert"
+        grid_type = ""
+
+    return {
+        "point_type": point_type,
+        "point_id": "",
+        "latitude": None,
+        "longitude": None,
+        "distance_km": None,
+        "grid_type": grid_type,
+    }
 
 
 def months_between(start_date, end_date):
@@ -517,6 +774,9 @@ def load_model_rows(model_name, config, target_date):
             run_identity = "|".join(
                 part for part in (issue_time, run_timestamp) if part
             ) or run_date.isoformat()
+            lead_hours, initialization_utc = calculate_exact_lead_hours(
+                run_date, issue_time, target_date
+            )
 
             all_rows.append({
                 "modell": model_name,
@@ -525,6 +785,9 @@ def load_model_rows(model_name, config, target_date):
                 "run_timestamp": run_timestamp,
                 "run_identity": run_identity,
                 "lead_days": lead_days,
+                "lead_hours": lead_hours,
+                "initialization_utc": initialization_utc,
+                "model_class": model_class(model_name),
                 "record_type": record_type,
                 "identity": identity,
                 "region": region,
@@ -551,95 +814,27 @@ def load_model_rows(model_name, config, target_date):
 # VERGLEICH
 # ============================================================
 
-def build_model_station_counts(model_rows):
-    counts = defaultdict(set)
-    for row in model_rows:
-        if row["record_type"] != "station":
-            continue
-        run_key = (
-            row["run_date"].isoformat(),
-            row["run_identity"],
-            row["parameter"],
-        )
-        counts[(run_key, row["bundesland"])].add(row["station_id"])
-        counts[(run_key, "Deutschland")].add(row["station_id"])
-    return {key: len(value) for key, value in counts.items()}
+def make_comparison_rows(
+    model_name,
+    model_rows,
+    observations,
+    target_date,
+    grid_metadata=None,
+):
+    """Erzeugt Stationsvergleiche und daraus stationsgleiche Regionalmittel.
 
-
-def make_comparison_rows(model_name, model_rows, observations, target_date):
+    Die Modell- und DWD-Mittelwerte je Bundesland/Deutschland werden nur aus
+    denselben gültigen Stationen berechnet. Bereits voraggregierte Archivwerte
+    dienen nur als Fallback, falls für einen Lauf/Parameter keine Stationswerte
+    verfügbar sind.
+    """
     rows = []
-    station_counts = build_model_station_counts(model_rows)
+    grid_metadata = grid_metadata or {}
+    station_metadata = grid_metadata.get(model_name, {})
+    grouped_station_rows = defaultdict(lambda: {"all": [], "states": defaultdict(list)})
     seen = set()
 
-    for forecast in model_rows:
-        observation_key = (
-            forecast["record_type"],
-            forecast["identity"],
-            forecast["parameter"],
-        )
-        observation = observations.get(observation_key)
-        if observation is None:
-            continue
-
-        dwd_value = observation["value"]
-        forecast_value = forecast["value"]
-        error = forecast_value - dwd_value
-
-        run_key = (
-            forecast["run_date"].isoformat(),
-            forecast["run_identity"],
-            forecast["parameter"],
-        )
-
-        if forecast["record_type"] == "station":
-            model_count = 1
-        else:
-            model_count = forecast["model_station_count"]
-            if model_count is None:
-                model_count = station_counts.get(
-                    (run_key, forecast["identity"]),
-                    station_counts.get((run_key, forecast["region"]), 0),
-                )
-
-        dwd_count = observation["anzahl_stationen"]
-        if dwd_count is None and forecast["record_type"] == "station":
-            dwd_count = 1
-
-        output_row = {
-            "datum": target_date.isoformat(),
-            "modell": model_name,
-            "modelllauf_datum": forecast["run_date"].isoformat(),
-            "modelllauf_zeitpunkt": forecast["issue_time"],
-            "modelllauf_timestamp": forecast["run_timestamp"],
-            "vorlauf_kalendertage": forecast["lead_days"],
-            "record_type": forecast["record_type"],
-            "region": forecast["region"],
-            "station_id": forecast["station_id"],
-            "name": observation["name"] or forecast["name"],
-            "bundesland": observation["bundesland"] or forecast["bundesland"],
-            "parameter": forecast["parameter"],
-            "parameter_name": PARAMETERS[forecast["parameter"]]["name"],
-            "einheit": PARAMETERS[forecast["parameter"]]["unit"],
-            "messwert_dwd": round(dwd_value, 4),
-            "prognose_modell": round(forecast_value, 4),
-            "abweichung_modell_minus_dwd": round(error, 4),
-            "absoluter_fehler": round(abs(error), 4),
-            "dwd_anzahl_stationen": (
-                int(dwd_count) if dwd_count is not None else ""
-            ),
-            "modell_anzahl_stationen": (
-                int(model_count) if model_count is not None else ""
-            ),
-            "messwert_zeitfenster_hinweis": (
-                "DWD-KL-Tageswert; Bezugszeitraum kann je Parameter und Station variieren."
-            ),
-            "modell_zeitfenster_hinweis": (
-                "UTC laut GFS-Archivskript."
-                if model_name == "gfs"
-                else "Zeitfenster im Modellarchiv nicht separat dokumentiert."
-            ),
-        }
-
+    def append_unique(output_row):
         unique_key = (
             output_row["modell"],
             output_row["modelllauf_datum"],
@@ -650,9 +845,280 @@ def make_comparison_rows(model_name, model_rows, observations, target_date):
             output_row["parameter"],
         )
         if unique_key in seen:
-            continue
+            return False
         seen.add(unique_key)
         rows.append(output_row)
+        return True
+
+    def base_output_row(forecast, record_type, region, station_id, name,
+                        dwd_value, model_value, dwd_count, model_count,
+                        comparison_basis, point_info=None, distance_summary=None):
+        error = model_value - dwd_value
+        point_info = point_info or default_model_point_metadata(model_name)
+        distance_summary = distance_summary or {}
+        return {
+            "datum": target_date.isoformat(),
+            "modell": model_name,
+            "modellklasse": forecast.get("model_class") or model_class(model_name),
+            "modelllauf_datum": forecast["run_date"].isoformat(),
+            "modelllauf_zeitpunkt": forecast.get("issue_time", ""),
+            "modelllauf_timestamp": forecast.get("run_timestamp", ""),
+            "modelllauf_utc": forecast.get("initialization_utc", ""),
+            "vorlauf_kalendertage": forecast["lead_days"],
+            "vorlauf_stunden_bis_tagesmitte": (
+                round(forecast["lead_hours"], 2)
+                if forecast.get("lead_hours") is not None else ""
+            ),
+            "vorlauf_tage_bis_tagesmitte": (
+                round(forecast["lead_hours"] / 24.0, 4)
+                if forecast.get("lead_hours") is not None else ""
+            ),
+            "record_type": record_type,
+            "region": region,
+            "station_id": station_id,
+            "name": name,
+            "bundesland": region if record_type == "station" else (
+                region if record_type == "bundesland" else "Deutschland"
+            ),
+            "parameter": forecast["parameter"],
+            "parameter_name": PARAMETERS[forecast["parameter"]]["name"],
+            "einheit": PARAMETERS[forecast["parameter"]]["unit"],
+            "messwert_dwd": round(dwd_value, 4),
+            "prognose_modell": round(model_value, 4),
+            "abweichung_modell_minus_dwd": round(error, 4),
+            "absoluter_fehler": round(abs(error), 4),
+            "dwd_anzahl_stationen": (
+                int(dwd_count) if dwd_count is not None else ""
+            ),
+            "modell_anzahl_stationen": (
+                int(model_count) if model_count is not None else ""
+            ),
+            "vergleichsbasis": comparison_basis,
+            "vergleichsstationen_anzahl": (
+                int(dwd_count) if dwd_count is not None else ""
+            ),
+            "modellpunkt_typ": point_info.get("point_type", ""),
+            "modellpunkt_id": point_info.get("point_id", ""),
+            "modellpunkt_latitude": (
+                round(point_info["latitude"], 6)
+                if point_info.get("latitude") is not None else ""
+            ),
+            "modellpunkt_longitude": (
+                round(point_info["longitude"], 6)
+                if point_info.get("longitude") is not None else ""
+            ),
+            "modellpunkt_abstand_km": (
+                round(point_info["distance_km"], 3)
+                if point_info.get("distance_km") is not None else ""
+            ),
+            "modellpunkt_abstand_km_mittel": distance_summary.get("mean", ""),
+            "modellpunkt_abstand_km_max": distance_summary.get("max", ""),
+            "modellpunkt_abstand_anzahl": distance_summary.get("count", ""),
+            "modellgitter_typ": point_info.get("grid_type", ""),
+            "messwert_zeitfenster_hinweis": (
+                "DWD-KL-Tageswert; Bezugszeitraum kann je Parameter und Station variieren."
+            ),
+            "modell_zeitfenster_hinweis": (
+                "Modell-Tageswert; Vorlaufstunden beziehen sich auf 12 UTC "
+                "als Mitte des Prognosetages."
+            ),
+        }
+
+    # 1. Einzelstationsvergleiche: Nur Stationen mit tatsächlich vorhandenem
+    # DWD-Messwert und Modellwert werden berücksichtigt.
+    for forecast in model_rows:
+        if forecast["record_type"] != "station":
+            continue
+
+        station_id = forecast["station_id"]
+        observation_key = ("station", station_id, forecast["parameter"])
+        observation = observations.get(observation_key)
+        if observation is None:
+            continue
+
+        point_info = station_metadata.get(station_id)
+        if point_info is None:
+            point_info = default_model_point_metadata(model_name)
+
+        output_row = base_output_row(
+            forecast=forecast,
+            record_type="station",
+            region=forecast["bundesland"],
+            station_id=station_id,
+            name=observation["name"] or forecast["name"],
+            dwd_value=observation["value"],
+            model_value=forecast["value"],
+            dwd_count=1,
+            model_count=1,
+            comparison_basis="direkter Stationsvergleich",
+            point_info=point_info,
+        )
+        if append_unique(output_row):
+            run_parameter_key = (
+                forecast["run_date"].isoformat(),
+                forecast["run_identity"],
+                forecast["parameter"],
+            )
+            item = {
+                "forecast": forecast,
+                "station_id": station_id,
+                "bundesland": observation["bundesland"] or forecast["bundesland"],
+                "dwd_value": observation["value"],
+                "model_value": forecast["value"],
+                "distance_km": point_info.get("distance_km"),
+                "grid_type": point_info.get("grid_type", ""),
+            }
+            grouped_station_rows[run_parameter_key]["all"].append(item)
+            grouped_station_rows[run_parameter_key]["states"][item["bundesland"]].append(item)
+
+    # 2. Bundesland- und Deutschlandmittel aus exakt denselben Stationen
+    # bilden, die auch im jeweiligen Modell-DWD-Stationsvergleich vorkommen.
+    created_aggregates = set()
+
+    def aggregate_entries(entries):
+        count = len(entries)
+        if not count:
+            return None
+        dwd_mean = sum(item["dwd_value"] for item in entries) / count
+        model_mean = sum(item["model_value"] for item in entries) / count
+        distances = [
+            item["distance_km"] for item in entries
+            if item["distance_km"] is not None
+        ]
+        grid_types = sorted({item["grid_type"] for item in entries if item["grid_type"]})
+        return {
+            "count": count,
+            "dwd_mean": dwd_mean,
+            "model_mean": model_mean,
+            "distance_mean": (
+                round(sum(distances) / len(distances), 3) if distances else ""
+            ),
+            "distance_max": round(max(distances), 3) if distances else "",
+            "distance_count": len(distances),
+            "grid_type": " | ".join(grid_types),
+        }
+
+    for run_parameter_key, group in grouped_station_rows.items():
+        all_entries = group["all"]
+        if not all_entries:
+            continue
+        representative = all_entries[0]["forecast"]
+
+        for state, entries in group["states"].items():
+            aggregate = aggregate_entries(entries)
+            if aggregate is None:
+                continue
+            region_forecast = dict(representative)
+            region_forecast["record_type"] = "bundesland"
+            region_forecast["identity"] = state
+            region_forecast["region"] = state
+            region_forecast["bundesland"] = state
+            region_forecast["station_id"] = ""
+            point_info = {
+                "point_type": "stationsgleiche Regionalmittel aus Modellgitterpunkten",
+                "point_id": "",
+                "latitude": None,
+                "longitude": None,
+                "distance_km": None,
+                "grid_type": aggregate["grid_type"],
+            }
+            row = base_output_row(
+                forecast=region_forecast,
+                record_type="bundesland",
+                region=state,
+                station_id="",
+                name="",
+                dwd_value=aggregate["dwd_mean"],
+                model_value=aggregate["model_mean"],
+                dwd_count=aggregate["count"],
+                model_count=aggregate["count"],
+                comparison_basis="gemeinsame DWD-/Modellstationen",
+                point_info=point_info,
+                distance_summary={
+                    "mean": aggregate["distance_mean"],
+                    "max": aggregate["distance_max"],
+                    "count": aggregate["distance_count"],
+                },
+            )
+            append_unique(row)
+            created_aggregates.add((run_parameter_key, "bundesland", state))
+
+        germany_aggregate = aggregate_entries(all_entries)
+        if germany_aggregate is not None:
+            germany_forecast = dict(representative)
+            germany_forecast["record_type"] = "deutschland"
+            germany_forecast["identity"] = "Deutschland"
+            germany_forecast["region"] = "Deutschland"
+            germany_forecast["bundesland"] = "Deutschland"
+            germany_forecast["station_id"] = ""
+            point_info = {
+                "point_type": "stationsgleicher Deutschlandmittelwert aus Modellgitterpunkten",
+                "point_id": "",
+                "latitude": None,
+                "longitude": None,
+                "distance_km": None,
+                "grid_type": germany_aggregate["grid_type"],
+            }
+            row = base_output_row(
+                forecast=germany_forecast,
+                record_type="deutschland",
+                region="Deutschland",
+                station_id="",
+                name="",
+                dwd_value=germany_aggregate["dwd_mean"],
+                model_value=germany_aggregate["model_mean"],
+                dwd_count=germany_aggregate["count"],
+                model_count=germany_aggregate["count"],
+                comparison_basis="gemeinsame DWD-/Modellstationen",
+                point_info=point_info,
+                distance_summary={
+                    "mean": germany_aggregate["distance_mean"],
+                    "max": germany_aggregate["distance_max"],
+                    "count": germany_aggregate["distance_count"],
+                },
+            )
+            append_unique(row)
+            created_aggregates.add((run_parameter_key, "deutschland", "Deutschland"))
+
+    # 3. Fallback für Modellarchive, die nur voraggregierte Bundesland- oder
+    # Deutschlandwerte enthalten. Diese Zeilen werden als nicht stationsgleich
+    # gekennzeichnet und sind damit im späteren Ranking erkennbar.
+    for forecast in model_rows:
+        if forecast["record_type"] == "station":
+            continue
+
+        run_parameter_key = (
+            forecast["run_date"].isoformat(),
+            forecast["run_identity"],
+            forecast["parameter"],
+        )
+        record_type = forecast["record_type"]
+        identity = forecast["identity"]
+        if (run_parameter_key, record_type, identity) in created_aggregates:
+            continue
+
+        observation = observations.get((record_type, identity, forecast["parameter"]))
+        if observation is None:
+            continue
+
+        model_count = forecast["model_station_count"]
+        dwd_count = observation["anzahl_stationen"]
+        point_info = default_model_point_metadata(model_name)
+        output_row = base_output_row(
+            forecast=forecast,
+            record_type=record_type,
+            region=forecast["region"],
+            station_id="",
+            name="",
+            dwd_value=observation["value"],
+            model_value=forecast["value"],
+            dwd_count=dwd_count,
+            model_count=model_count,
+            comparison_basis="voraggregierte Werte; Stationsbasis nicht prüfbar",
+            point_info=point_info,
+        )
+        append_unique(output_row)
+        created_aggregates.add((run_parameter_key, record_type, identity))
 
     return rows
 
@@ -702,6 +1168,7 @@ def save_comparison_archive(new_rows, target_date):
         key=lambda row: (
             row.get("datum", ""),
             row.get("modell", ""),
+            float(row.get("vorlauf_stunden_bis_tagesmitte") or 0),
             int(row.get("vorlauf_kalendertage") or 0),
             row.get("record_type", ""),
             row.get("bundesland", ""),
@@ -751,6 +1218,8 @@ def main():
 
     log("=" * 78)
     log("DWD-MODELLVERGLEICH – VORTAG / ALLE MODELLVORLÄUFE")
+    log("Modellklassen: regional / global / mosmix; Regionalmittel aus gemeinsamer Stationsbasis")
+    log("Exakter Vorlauf: Stunden bis 12 UTC (Tagesmitte); run_timestamp bleibt Archivzeitstempel.")
     log("=" * 78)
     log(f"Mess-/Prognosetag:       {target_date:%d.%m.%Y}")
     log(f"Modellläufe ab:         {first_run_date:%d.%m.%Y}")
@@ -758,6 +1227,7 @@ def main():
     log("")
 
     observations = load_dwd_observations(target_date)
+    grid_metadata = load_model_grid_metadata()
     all_comparisons = []
     model_summaries = Counter()
 
@@ -771,6 +1241,7 @@ def main():
             model_rows,
             observations,
             target_date,
+            grid_metadata=grid_metadata,
         )
         all_comparisons.extend(comparisons)
         model_summaries[model_name] = len(comparisons)
@@ -793,6 +1264,10 @@ def main():
         (row["modell"], row["vorlauf_kalendertage"])
         for row in all_comparisons
     )
+    exact_lead_counts = Counter(
+        row["modell"] for row in all_comparisons
+        if row.get("vorlauf_stunden_bis_tagesmitte") not in (None, "")
+    )
 
     log("")
     log("ERGEBNIS")
@@ -804,8 +1279,9 @@ def main():
                 lead for model, lead in lead_counts if model == model_name
             )
             log(
-                f"{model_name:14s}: {count:7d} Vergleiche; "
-                f"Vorlauf {min(leads)} bis {max(leads)} Tage"
+                f"{model_name:14s} ({model_class(model_name):8s}): "
+                f"{count:7d} Vergleiche; Vorlauf {min(leads)} bis {max(leads)} "
+                f"Kalendertage; exakte Stundenwerte: {exact_lead_counts.get(model_name, 0)}"
             )
     log("")
     log(f"DWD-Messwerte:             {len(observations)}")
