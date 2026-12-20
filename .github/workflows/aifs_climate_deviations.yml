@@ -71,9 +71,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          CLIMATE_FILE="deviations/against_climate/mittelwerte.csv"
-          ARCHIVE_DIR="aifs/code/aifs_archive"
-          SHAPEFILE="aifs/code/gadm41_DEU_1.json"
+          CLIMATE_FILE="data/reference/climate/mittelwerte.csv"
+          ARCHIVE_DIR="models/aifs/code/aifs_archive"
+          SHAPEFILE="data/reference/germany/gadm41_DEU_1.json"
 
           if [ ! -f "$CLIMATE_FILE" ]; then
             echo "Klimadatei fehlt: $CLIMATE_FILE"
@@ -98,7 +98,7 @@ jobs:
 
       - name: AIFS-Abweichungskarten gegen Klimamittel erstellen
         run: |
-          python -u deviations/against_climate/aifs/main_germany.py
+          python -u analysis/climate_deviations/engine.py --model aifs
 
       # ------------------------------------------------------
       # 6. ERZEUGTE KARTEN PRÜFEN
@@ -108,7 +108,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          OUTPUT_DIR="deviations/against_climate/aifs/aifs_maps"
+          OUTPUT_DIR="output/maps/climate_deviations/aifs"
 
           if [ ! -d "$OUTPUT_DIR" ]; then
             echo "Ausgabeverzeichnis fehlt: $OUTPUT_DIR"
@@ -164,7 +164,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git add -f -A -- deviations/against_climate/aifs/aifs_maps/
+          git add -f -A -- output/maps/climate_deviations/aifs/
 
           if git diff --cached --quiet; then
             echo "Keine Änderungen an den AIFS-Abweichungskarten."

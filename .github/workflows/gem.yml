@@ -56,7 +56,7 @@ jobs:
 
       - name: GEM-Prognose und Karten erstellen
         run: |
-          python gem/code/main_germany.py
+          python models/gem/code/main_germany.py
 
       # ------------------------------------------------------
       # 5. ERZEUGTE DATEIEN PRÜFEN
@@ -66,8 +66,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARCHIVE_DIR="gem/code/gem_archive"
-          OUTPUT_DIR="gem/code/gem_maps"
+          ARCHIVE_DIR="models/gem/code/gem_archive"
+          OUTPUT_DIR="models/gem/code/gem_maps"
 
           if [ ! -d "$ARCHIVE_DIR" ]; then
             echo "Archivordner fehlt."
@@ -118,7 +118,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git add -f -A -- gem/code/gem_archive/ gem/code/gem_maps/
+          git add -f -A -- models/gem/code/gem_archive/ models/gem/code/gem_maps/
 
           if git diff --cached --quiet; then
             echo "Keine Änderungen an Archiv oder Prognosekarten."

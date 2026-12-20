@@ -59,11 +59,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          OUTPUT_DIR="icon-eu/code/icon_eu_maps"
+          OUTPUT_DIR="models/icon-eu/code/icon_eu_maps"
           mkdir -p "$OUTPUT_DIR"
           find "$OUTPUT_DIR" -maxdepth 1 -type f -name '*.png' -delete
 
-          python icon-eu/code/main_germany.py
+          python models/icon-eu/code/main_germany.py
 
       # ------------------------------------------------------
       # 5. ERZEUGTE DATEIEN PRÜFEN
@@ -73,8 +73,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARCHIVE_DIR="icon-eu/code/icon_eu_archive"
-          OUTPUT_DIR="icon-eu/code/icon_eu_maps"
+          ARCHIVE_DIR="models/icon-eu/code/icon_eu_archive"
+          OUTPUT_DIR="models/icon-eu/code/icon_eu_maps"
 
           if [ ! -d "$ARCHIVE_DIR" ]; then
             echo "Archivordner fehlt."
@@ -156,7 +156,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git add -f -A -- icon-eu/code/icon_eu_archive/ icon-eu/code/icon_eu_maps/
+          git add -f -A -- models/icon-eu/code/icon_eu_archive/ models/icon-eu/code/icon_eu_maps/
 
           if git diff --cached --quiet; then
             echo "Keine Änderungen an Archiv oder Prognosekarten."

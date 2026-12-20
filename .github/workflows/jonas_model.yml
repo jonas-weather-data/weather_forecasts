@@ -51,7 +51,7 @@ jobs:
           python -c "import numpy, pandas, matplotlib, geopandas, scipy, pyproj, shapely; from shapely import vectorized; print('Alle Python-Abhängigkeiten erfolgreich importiert.')"
 
       - name: JONAS-Prognosen, Karten und Meteogramme erstellen
-        run: python jonas/code/jonas_model.py
+        run: python analysis/jonas/code/jonas_model.py
 
       - name: JONAS-Ergebnisse sicher committen und pushen
         shell: bash
@@ -65,13 +65,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if [[ ! -d jonas/output ]]; then
-            echo "Das JONAS-Ausgabeverzeichnis jonas/output wurde nicht erzeugt."
+          if [[ ! -d analysis/jonas/output ]]; then
+            echo "Das JONAS-Ausgabeverzeichnis analysis/jonas/output wurde nicht erzeugt."
             exit 1
           fi
 
           # Zunächst feststellen, ob der Modelllauf überhaupt neue Ergebnisse erzeugt hat.
-          git add -f -A -- jonas/output/
+          git add -f -A -- analysis/jonas/output/
           if git diff --cached --quiet; then
             echo "Keine Änderungen an den JONAS-Ergebnissen."
             exit 0
@@ -79,7 +79,7 @@ jobs:
 
           # Alle erzeugten Ergebnisse sichern, bevor der lokale Stand aktualisiert wird.
           # Die Dateien werden nach jedem Fetch unverändert auf den neuesten Remote-Stand gelegt.
-          tar -cf "$snapshot_file" -C jonas output
+          tar -cf "$snapshot_file" -C analysis/jonas output
 
           sync_remote_and_restore_output() {
             echo "Hole ausschließlich den aktuellen Commit von ${branch} (shallow fetch)."
@@ -88,11 +88,11 @@ jobs:
 
             git reset --hard "refs/remotes/origin/${branch}"
 
-            rm -rf jonas/output
-            mkdir -p jonas
-            tar -xf "$snapshot_file" -C jonas
+            rm -rf analysis/jonas/output
+            mkdir -p analysis/jonas
+            tar -xf "$snapshot_file" -C analysis/jonas
 
-            git add -f -A -- jonas/output/
+            git add -f -A -- analysis/jonas/output/
           }
 
           # Bereits vor dem ersten Push auf den neuesten Remote-Stand wechseln.

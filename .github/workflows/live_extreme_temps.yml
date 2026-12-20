@@ -47,7 +47,7 @@ jobs:
       - name: Generate extreme temperature maps
         shell: pwsh
         run: |
-          .\.venv\Scripts\python.exe .\live\live_extrem_temps.py
+          .\.venv\Scripts\python.exe .\analysis\live\live_extrem_temps.py
 
       - name: Check generated files
         shell: pwsh
@@ -67,7 +67,7 @@ jobs:
           $totalBytes = 0
 
           foreach ($file in $files) {
-            $path = ".\live\output\$file"
+            $path = ".\analysis\live\output\$file"
 
             if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
               throw "$file wurde nicht erzeugt."
@@ -106,13 +106,13 @@ jobs:
           )
 
           $gitPaths = @(
-            "live/output/extrema_txk.png",
-            "live/output/extrema_tnk.png",
-            "live/output/extrema_tgk.png",
-            "live/output/extrema_ttt.png",
-            "live/output/extrema_sund1.png",
-            "live/output/extrema_rr1c.png",
-            "live/output/extrema_fx1.png"
+            "analysis/live/output/extrema_txk.png",
+            "analysis/live/output/extrema_tnk.png",
+            "analysis/live/output/extrema_tgk.png",
+            "analysis/live/output/extrema_ttt.png",
+            "analysis/live/output/extrema_sund1.png",
+            "analysis/live/output/extrema_rr1c.png",
+            "analysis/live/output/extrema_fx1.png"
           )
 
           # Erzeugte Karten außerhalb des Repositorys sichern.
@@ -125,7 +125,7 @@ jobs:
           New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
 
           foreach ($file in $files) {
-            $source = Join-Path ".\live\output" $file
+            $source = Join-Path ".\analysis\live\output" $file
             $destination = Join-Path $backupDirectory $file
 
             if (!(Test-Path -LiteralPath $source -PathType Leaf)) {
@@ -158,11 +158,11 @@ jobs:
             }
 
             # Die erzeugten Karten wiederherstellen.
-            New-Item -ItemType Directory -Path ".\live\output" -Force | Out-Null
+            New-Item -ItemType Directory -Path ".\analysis\live\output" -Force | Out-Null
 
             foreach ($file in $files) {
               $source = Join-Path $backupDirectory $file
-              $destination = Join-Path ".\live\output" $file
+              $destination = Join-Path ".\analysis\live\output" $file
 
               Copy-Item -LiteralPath $source -Destination $destination -Force
             }

@@ -27,23 +27,23 @@ jobs:
 
       - name: Generate monthly maps
         run: |
-          python ./monatsbilanz/dwd_monatskarten.py
+          python ./analysis/climate/monthly_balance/dwd_monatskarten.py
 
       - name: Check generated files
         run: |
-          Get-ChildItem .\monatsbilanz\output
-          test -f ./monatsbilanz/output/sdk_monat.png
-          test -f ./monatsbilanz/output/rsk_monat.png
-          test -f ./monatsbilanz/output/tmk_monat.png
+          Get-ChildItem .\analysis\climate\monthly_balance\output
+          test -f ./analysis/climate/monthly_balance/output/sdk_monat.png
+          test -f ./analysis/climate/monthly_balance/output/rsk_monat.png
+          test -f ./analysis/climate/monthly_balance/output/tmk_monat.png
 
       - name: Commit and push PNGs
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add ./monatsbilanz/output/sdk_monat.png
-          git add ./monatsbilanz/output/rsk_monat.png
-          git add ./monatsbilanz/output/tmk_monat.png
+          git add ./analysis/climate/monthly_balance/output/sdk_monat.png
+          git add ./analysis/climate/monthly_balance/output/rsk_monat.png
+          git add ./analysis/climate/monthly_balance/output/tmk_monat.png
 
           git commit -m "DWD Monatsbilanz aktualisieren" || echo "Keine Änderungen vorhanden."
-          git push --force origin HEAD:main
+          git push origin HEAD:refs/heads/main

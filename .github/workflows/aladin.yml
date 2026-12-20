@@ -56,7 +56,7 @@ jobs:
 
       - name: ALADIN-Prognose und Karten erstellen
         run: |
-          python aladin/code/main_germany.py
+          python models/aladin/code/main_germany.py
 
       # ------------------------------------------------------
       # 5. ERZEUGTE DATEIEN PRÜFEN
@@ -66,8 +66,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARCHIVE_DIR="aladin/code/aladin_archive"
-          OUTPUT_DIR="aladin/code/aladin_maps"
+          ARCHIVE_DIR="models/aladin/code/aladin_archive"
+          OUTPUT_DIR="models/aladin/code/aladin_maps"
 
           if [ ! -d "$ARCHIVE_DIR" ]; then
             echo "Archivordner fehlt."
@@ -118,7 +118,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git add -f -A -- aladin/code/aladin_archive/ aladin/code/aladin_maps/
+          git add -f -A -- models/aladin/code/aladin_archive/ models/aladin/code/aladin_maps/
 
           if git diff --cached --quiet; then
             echo "Keine Änderungen an Archiv oder Prognosekarten."

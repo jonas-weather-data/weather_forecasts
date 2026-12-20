@@ -1,10 +1,14 @@
-name: Cleanup Old Images and History
+name: Cleanup Old Images
 
 permissions:
   contents: write
 
 on:
   workflow_dispatch:
+
+concurrency:
+  group: cleanup-old-images
+  cancel-in-progress: false
 
 jobs:
   cleanup:
@@ -15,18 +19,39 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: main
+          fetch-depth: 1
 
-      - name: Remove date folders and reset git history
+      - name: Commit and push safely
+        shell: bash
         run: |
-          # Alle Datumsordner (YYYY-MM-DD) unter images/ loeschen, latest behalten
-          find images -maxdepth 2 -type d -regex '.*/[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}' -exec rm -rf {} +
-
-          # Komplette alte Historie (10.000 Commits) verwerfen und frischen Stand erzeugen
-          git checkout --orphan clean_main
+          set -Eeuo pipefail
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@://github.com"
-          git add -A
-          git commit -m "Clean repository and keep only latest images"
-          git branch -D main
-          git branch -m main
-          git push -f origin main
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3 4 5; do
+            git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+            git reset --hard origin/main
+
+            if [[ -d output/images ]]; then
+              find output/images -mindepth 1 -maxdepth 2 -type d -regextype posix-extended \
+                -regex '.*/[0-9]{4}-[0-9]{2}-[0-9]{2}' -prune -exec rm -rf {} +
+            fi
+
+            git add -A -- output/images
+            if git diff --cached --quiet; then
+              echo "Keine alten Datumsordner vorhanden."
+              exit 0
+            fi
+
+            git commit -m "Alte Wetterkarten entfernen"
+            if git push origin HEAD:refs/heads/main; then
+              echo "Bereinigung erfolgreich übertragen."
+              exit 0
+            fi
+
+            if [[ "$attempt" -eq 5 ]]; then
+              echo "Push nach fünf Versuchen fehlgeschlagen." >&2
+              exit 1
+            fi
+            echo "main wurde parallel geändert; neuer Versuch."
+          done

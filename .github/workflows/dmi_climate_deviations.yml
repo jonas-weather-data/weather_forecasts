@@ -54,9 +54,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          CLIMATE_FILE="deviations/against_climate/mittelwerte.csv"
-          ARCHIVE_DIR="dmi-harmonie/code/dmi_archive"
-          SHAPEFILE="dmi-harmonie/code/gadm41_DEU_1.json"
+          CLIMATE_FILE="data/reference/climate/mittelwerte.csv"
+          ARCHIVE_DIR="models/dmi-harmonie/code/dmi_archive"
+          SHAPEFILE="data/reference/germany/gadm41_DEU_1.json"
 
           if [ ! -f "$CLIMATE_FILE" ]; then
             echo "Klimadatei fehlt: $CLIMATE_FILE"
@@ -77,13 +77,13 @@ jobs:
 
       - name: DMI-HARMONIE-Abweichungskarten gegen Klimamittel erstellen
         run: |
-          python -u deviations/against_climate/dmi-harmonie/main_germany.py
+          python -u analysis/climate_deviations/engine.py --model dmi-harmonie
 
       - name: Erzeugte Karten prüfen
         run: |
           set -euo pipefail
 
-          OUTPUT_DIR="deviations/against_climate/dmi-harmonie/dmi_maps"
+          OUTPUT_DIR="output/maps/climate_deviations/dmi-harmonie"
 
           if [ ! -d "$OUTPUT_DIR" ]; then
             echo "Ausgabeverzeichnis fehlt: $OUTPUT_DIR"
@@ -108,7 +108,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git add -f -A -- deviations/against_climate/dmi-harmonie/dmi_maps/
+          git add -f -A -- output/maps/climate_deviations/dmi-harmonie/
 
           if git diff --cached --quiet; then
             echo "Keine Änderungen an den DMI-Abweichungskarten."

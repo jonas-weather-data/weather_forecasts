@@ -57,7 +57,7 @@ jobs:
 
       - name: MOSMIX-Karten erstellen
         run: |
-          python mosmix/code/main_germany.py
+          python models/mosmix/code/main_germany.py
 
       # ------------------------------------------------------
       # 5. ERZEUGTE GRAFIKEN PRÜFEN
@@ -66,7 +66,7 @@ jobs:
       - name: Erzeugte Grafiken prüfen
         run: |
 
-          OUTPUT_DIR="mosmix/output/germany"
+          OUTPUT_DIR="models/mosmix/output/germany"
 
           if [ ! -d "$OUTPUT_DIR" ]; then
             echo "Ausgabeordner fehlt."
@@ -104,7 +104,7 @@ jobs:
       - name: Grafiken committen und pushen
         run: |
 
-          git add mosmix/output/germany/
+          git add models/mosmix/output/germany/
 
           if git diff --cached --quiet; then
 

@@ -41,7 +41,7 @@ jobs:
       - name: Archive DWD observations from previous day
         shell: pwsh
         run: |
-          python .\dwd_daily_archive\dwd_tageswerte_archiv.py
+          python .\analysis\dwd\daily_archive\dwd_tageswerte_archiv.py
           if ($LASTEXITCODE -ne 0) {
             throw "Das DWD-Tageswertearchiv-Skript ist fehlgeschlagen."
           }
@@ -49,7 +49,7 @@ jobs:
       - name: Check generated monthly archive
         shell: pwsh
         run: |
-          $archiveDirectory = ".\dwd_daily_archive\output"
+          $archiveDirectory = ".\analysis\dwd\daily_archive\output"
           $timeZone = [TimeZoneInfo]::FindSystemTimeZoneById("W. Europe Standard Time")
           $berlinNow = [TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $timeZone)
           $targetDate = $berlinNow.Date.AddDays(-1)
@@ -80,7 +80,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           $archives = @(
-            Get-ChildItem -Path ".\dwd_daily_archive\output" -Filter "dwd_*.csv.gz" -File |
+            Get-ChildItem -Path ".\analysis\dwd\daily_archive\output" -Filter "dwd_*.csv.gz" -File |
               Where-Object { $_.Name -match '^dwd_\d{4}-\d{2}\.csv\.gz$' }
           )
 
@@ -89,7 +89,7 @@ jobs:
           }
 
           foreach ($archive in $archives) {
-            $relativePath = ".\dwd_daily_archive\output\$($archive.Name)"
+            $relativePath = ".\analysis\dwd\daily_archive\output\$($archive.Name)"
             git add -- $relativePath
             if ($LASTEXITCODE -ne 0) {
               throw "Git add fehlgeschlagen: $($archive.Name)"

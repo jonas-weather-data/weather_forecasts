@@ -28,26 +28,26 @@ jobs:
 
       - name: Generate summer and heat maps
         run: |
-          python ./kenntage_rekorde/sommerrekorde.py
+          python ./analysis/climate/records/sommerrekorde.py
 
       - name: Check generated files
         shell: pwsh
         run: |
-          Get-ChildItem .\kenntage_rekorde\output
+          Get-ChildItem .\analysis\climate\records\output
 
-          if (!(Test-Path .\kenntage_rekorde\output\karte_sommertage_2026.png)) {
+          if (!(Test-Path .\analysis\climate\records\output\karte_sommertage_2026.png)) {
             Write-Error "karte_sommertage_2026.png wurde nicht erzeugt."
           }
 
-          if (!(Test-Path .\kenntage_rekorde\output\karte_sommertage_diff.png)) {
+          if (!(Test-Path .\analysis\climate\records\output\karte_sommertage_diff.png)) {
             Write-Error "karte_sommertage_diff.png wurde nicht erzeugt."
           }
 
-          if (!(Test-Path .\kenntage_rekorde\output\karte_hitzetage_2026.png)) {
+          if (!(Test-Path .\analysis\climate\records\output\karte_hitzetage_2026.png)) {
             Write-Error "karte_hitzetage_2026.png wurde nicht erzeugt."
           }
 
-          if (!(Test-Path .\kenntage_rekorde\output\karte_hitzetage_diff.png)) {
+          if (!(Test-Path .\analysis\climate\records\output\karte_hitzetage_diff.png)) {
             Write-Error "karte_hitzetage_diff.png wurde nicht erzeugt."
           }
 
@@ -57,12 +57,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add ./kenntage_rekorde/output/karte_sommertage_2026.png
-          git add ./kenntage_rekorde/output/karte_sommertage_diff.png
-          git add ./kenntage_rekorde/output/karte_hitzetage_2026.png
-          git add ./kenntage_rekorde/output/karte_hitzetage_diff.png
+          git add ./analysis/climate/records/output/karte_sommertage_2026.png
+          git add ./analysis/climate/records/output/karte_sommertage_diff.png
+          git add ./analysis/climate/records/output/karte_hitzetage_2026.png
+          git add ./analysis/climate/records/output/karte_hitzetage_diff.png
 
           git commit -m "DWD Sommer- und Hitzetage-Karten aktualisieren" `
             || Write-Host "Keine Änderungen vorhanden."
 
-          git push --force origin HEAD:main
+          git push origin HEAD:refs/heads/main

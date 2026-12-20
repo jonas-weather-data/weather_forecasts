@@ -49,7 +49,7 @@ jobs:
           )
           $targetDate = $berlinNow.Date.AddDays(-1)
           $month = $targetDate.ToString("yyyy-MM")
-          $comparisonFile = ".\dwd_model_comparison\output\dwd_modellvergleich_$month.csv.gz"
+          $comparisonFile = ".\analysis\dwd\model_comparison\output\dwd_modellvergleich_$month.csv.gz"
 
           Write-Host "Auswertungstag: $($targetDate.ToString('dd.MM.yyyy'))"
           Write-Host "Vergleichsarchiv: $comparisonFile"
@@ -68,7 +68,7 @@ jobs:
       - name: Create daily and rolling verification reports
         shell: pwsh
         run: |
-          python .\dwd_model_comparison\create_verification_reports.py
+          python .\analysis\dwd\model_comparison\create_verification_reports.py
           if ($LASTEXITCODE -ne 0) {
             throw "Die Erstellung der DWD-Modellverifikationsberichte ist fehlgeschlagen."
           }
@@ -81,7 +81,7 @@ jobs:
             "W. Europe Standard Time"
           )
           $targetDate = $berlinNow.Date.AddDays(-1).ToString("yyyy-MM-dd")
-          $baseDir = ".\dwd_model_comparison\output\reports"
+          $baseDir = ".\analysis\dwd\model_comparison\output\reports"
 
           $dailyDir = Join-Path $baseDir "daily\$targetDate"
           $rollingDir = Join-Path $baseDir "rolling_30_days\$targetDate"
@@ -143,7 +143,7 @@ jobs:
             throw "Ausgangs-Commit konnte nicht ermittelt werden."
           }
 
-          git add -- .\dwd_model_comparison\output\reports\
+          git add -- .\analysis\dwd\model_comparison\output\reports\
           if ($LASTEXITCODE -ne 0) {
             throw "Git add für die Verifikationsberichte fehlgeschlagen."
           }
@@ -168,7 +168,7 @@ jobs:
           # Damit bleibt der bereits erzeugte Bericht erhalten, auch wenn main
           # während der PDF-Erstellung durch andere Actions weitergelaufen ist.
           $changedPaths = @(
-            git diff --name-only --diff-filter=ACMRT $baseCommit HEAD -- "dwd_model_comparison/output/reports/" |
+            git diff --name-only --diff-filter=ACMRT $baseCommit HEAD -- "analysis/dwd/model_comparison/output/reports/" |
               Where-Object { $_ -and $_.Trim() }
           )
 

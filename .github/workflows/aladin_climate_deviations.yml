@@ -71,9 +71,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          CLIMATE_FILE="deviations/against_climate/mittelwerte.csv"
-          ARCHIVE_DIR="aladin/code/aladin_archive"
-          SHAPEFILE="aladin/code/gadm41_DEU_1.json"
+          CLIMATE_FILE="data/reference/climate/mittelwerte.csv"
+          ARCHIVE_DIR="models/aladin/code/aladin_archive"
+          SHAPEFILE="data/reference/germany/gadm41_DEU_1.json"
 
           if [ ! -f "$CLIMATE_FILE" ]; then
             echo "Klimadatei fehlt: $CLIMATE_FILE"
@@ -98,7 +98,7 @@ jobs:
 
       - name: ALADIN-Abweichungskarten gegen Klimamittel erstellen
         run: |
-          python -u deviations/against_climate/aladin/main_germany.py
+          python -u analysis/climate_deviations/engine.py --model aladin
 
       # ------------------------------------------------------
       # 6. ERZEUGTE KARTEN PRÜFEN
@@ -108,7 +108,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          OUTPUT_DIR="deviations/against_climate/aladin/aladin_maps"
+          OUTPUT_DIR="output/maps/climate_deviations/aladin"
 
           if [ ! -d "$OUTPUT_DIR" ]; then
             echo "Ausgabeverzeichnis fehlt: $OUTPUT_DIR"
@@ -150,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git add -f -A -- deviations/against_climate/aladin/aladin_maps/
+          git add -f -A -- output/maps/climate_deviations/aladin/
 
           if git diff --cached --quiet; then
             echo "Keine Änderungen an den ALADIN-Abweichungskarten."

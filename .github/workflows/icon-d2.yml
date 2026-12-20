@@ -57,7 +57,7 @@ jobs:
 
       - name: ICON-D2-Prognose und Karten erstellen
         run: |
-          python icon-d2/code/main_germany.py
+          python models/icon-d2/code/main_germany.py
 
       # ------------------------------------------------------
       # 5. ERZEUGTE DATEIEN PRÜFEN
@@ -66,8 +66,8 @@ jobs:
       - name: Erzeugte Dateien prüfen
         run: |
 
-          ARCHIVE_DIR="icon-d2/code/icon_d2_archive"
-          OUTPUT_DIR="icon-d2/code/icon_d2_maps"
+          ARCHIVE_DIR="models/icon-d2/code/icon_d2_archive"
+          OUTPUT_DIR="models/icon-d2/code/icon_d2_maps"
 
           if [ ! -d "$ARCHIVE_DIR" ]; then
             echo "Archivordner fehlt."
@@ -122,8 +122,8 @@ jobs:
         shell: bash
         run: |
 
-          git add icon-d2/code/icon_d2_archive/
-          git add icon-d2/code/icon_d2_maps/
+          git add models/icon-d2/code/icon_d2_archive/
+          git add models/icon-d2/code/icon_d2_maps/
 
           if git diff --cached --quiet; then
 

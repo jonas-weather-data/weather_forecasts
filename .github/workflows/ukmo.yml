@@ -56,7 +56,7 @@ jobs:
 
       - name: UKMO-Prognose und Karten erstellen
         run: |
-          python ukmo/code/main_germany.py
+          python models/ukmo/code/main_germany.py
 
       # ------------------------------------------------------
       # 5. ERZEUGTE DATEIEN PRÜFEN
@@ -66,8 +66,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARCHIVE_DIR="ukmo/code/ukmo_archive"
-          OUTPUT_DIR="ukmo/code/ukmo_maps"
+          ARCHIVE_DIR="models/ukmo/code/ukmo_archive"
+          OUTPUT_DIR="models/ukmo/code/ukmo_maps"
 
           if [ ! -d "$ARCHIVE_DIR" ]; then
             echo "Archivordner fehlt."
@@ -118,7 +118,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git add -f -A -- ukmo/code/ukmo_archive/ ukmo/code/ukmo_maps/
+          git add -f -A -- models/ukmo/code/ukmo_archive/ models/ukmo/code/ukmo_maps/
 
           if git diff --cached --quiet; then
             echo "Keine Änderungen an Archiv oder Prognosekarten."

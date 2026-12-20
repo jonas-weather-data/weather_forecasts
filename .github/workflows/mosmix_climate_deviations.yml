@@ -56,9 +56,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          CLIMATE_FILE="deviations/against_climate/mittelwerte.csv"
-          ARCHIVE_DIR="mosmix/output/germany/forecast_values"
-          SHAPEFILE="mosmix/code/gadm41_DEU_1.json"
+          CLIMATE_FILE="data/reference/climate/mittelwerte.csv"
+          ARCHIVE_DIR="models/mosmix/output/germany/forecast_values"
+          SHAPEFILE="data/reference/germany/gadm41_DEU_1.json"
 
           if [ ! -f "$CLIMATE_FILE" ]; then
             echo "Klimadatei fehlt: $CLIMATE_FILE"
@@ -79,13 +79,13 @@ jobs:
 
       - name: MOSMIX-Abweichungskarten gegen Klimamittel erstellen
         run: |
-          python -u deviations/against_climate/mosmix/main_germany.py
+          python -u analysis/climate_deviations/mosmix/main_germany.py
 
       - name: Erzeugte Karten prüfen
         run: |
           set -euo pipefail
 
-          OUTPUT_DIR="deviations/against_climate/mosmix/mosmix_maps"
+          OUTPUT_DIR="output/maps/climate_deviations/mosmix"
 
           if [ ! -d "$OUTPUT_DIR" ]; then
             echo "Ausgabeverzeichnis fehlt: $OUTPUT_DIR"
@@ -110,7 +110,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git add -f -A -- deviations/against_climate/mosmix/mosmix_maps/
+          git add -f -A -- output/maps/climate_deviations/mosmix/
 
           if git diff --cached --quiet; then
             echo "Keine Änderungen an den MOSMIX-Abweichungskarten."

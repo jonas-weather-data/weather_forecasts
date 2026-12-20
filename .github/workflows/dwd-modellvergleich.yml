@@ -34,7 +34,7 @@ jobs:
           )
           $targetDate = $berlinNow.Date.AddDays(-1)
           $month = $targetDate.ToString("yyyy-MM")
-          $dwdFile = ".\dwd_daily_archive\output\dwd_$month.csv.gz"
+          $dwdFile = ".\analysis\dwd\daily_archive\output\dwd_$month.csv.gz"
 
           Write-Host "Auswertungstag: $($targetDate.ToString('dd.MM.yyyy'))"
           Write-Host "Erwartetes DWD-Archiv: $dwdFile"
@@ -53,7 +53,7 @@ jobs:
       - name: Compare DWD observations with model forecasts
         shell: pwsh
         run: |
-          python .\dwd_model_comparison\compare_dwd_model_forecasts.py
+          python .\analysis\dwd\model_comparison\compare_dwd_model_forecasts.py
           if ($LASTEXITCODE -ne 0) {
             throw "Das DWD-Modellvergleich-Skript ist fehlgeschlagen."
           }
@@ -67,7 +67,7 @@ jobs:
           )
           $targetDate = $berlinNow.Date.AddDays(-1)
           $month = $targetDate.ToString("yyyy-MM")
-          $comparisonFile = ".\dwd_model_comparison\output\dwd_modellvergleich_$month.csv.gz"
+          $comparisonFile = ".\analysis\dwd\model_comparison\output\dwd_modellvergleich_$month.csv.gz"
 
           if (!(Test-Path $comparisonFile)) {
             throw "Das Vergleichsarchiv wurde nicht erzeugt: $comparisonFile"
@@ -87,7 +87,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add -- .\dwd_model_comparison\output\
+          git add -- .\analysis\dwd\model_comparison\output\
 
           git diff --cached --quiet
           $diffExitCode = $LASTEXITCODE

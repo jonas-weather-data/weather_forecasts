@@ -39,14 +39,14 @@ jobs:
       - name: Generate sunshine map
         shell: pwsh
         run: |
-          .\.venv\Scripts\python.exe .\live\live_sunshine.py
+          .\.venv\Scripts\python.exe .\analysis\live\live_sunshine.py
 
       - name: Check generated file
         shell: pwsh
         run: |
-          Get-ChildItem .\live\output
+          Get-ChildItem .\analysis\live\output
 
-          if (!(Test-Path .\live\output\sonnenscheindauer.png)) {
+          if (!(Test-Path .\analysis\live\output\sonnenscheindauer.png)) {
             Write-Error "sonnenscheindauer.png wurde nicht erzeugt."
           }
 
@@ -56,9 +56,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add .\live\output\sonnenscheindauer.png
+          git add .\analysis\live\output\sonnenscheindauer.png
 
           git commit -m "DWD Live-Sonnenscheinkarte aktualisieren" `
             || Write-Host "Keine Änderungen vorhanden."
 
-          git push --force origin HEAD:main
+          git push origin HEAD:refs/heads/main
