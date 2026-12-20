@@ -1,4 +1,3 @@
-
 name: DWD Live Extremtemperaturen
 
 permissions:
@@ -9,6 +8,10 @@ on:
   repository_dispatch:
     types: [live-extrem-temps-update]
 
+concurrency:
+  group: dwd-live-extrem-temps
+  cancel-in-progress: false
+
 jobs:
   run-extreme-temperature-maps:
     runs-on: windows-latest
@@ -16,6 +19,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: true
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -45,7 +52,7 @@ jobs:
       - name: Check generated files
         shell: pwsh
         run: |
-          Get-ChildItem .\live\output
+          $ErrorActionPreference = "Stop"
 
           $files = @(
             "extrema_txk.png",
@@ -57,27 +64,189 @@ jobs:
             "extrema_fx1.png"
           )
 
+          $totalBytes = 0
+
           foreach ($file in $files) {
-            if (!(Test-Path ".\live\output\$file")) {
-              Write-Error "$file wurde nicht erzeugt."
+            $path = ".\live\output\$file"
+
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "$file wurde nicht erzeugt."
             }
+
+            $item = Get-Item -LiteralPath $path
+
+            if ($item.Length -gt 100MB) {
+              throw "$file ist größer als 100 MB ($($item.Length) Bytes)."
+            }
+
+            $totalBytes += $item.Length
+
+            Write-Host "$file : $($item.Length) Bytes"
           }
+
+          if ($totalBytes -gt 1GB) {
+            throw "Die sieben PNG-Dateien sind zusammen größer als 1 GB ($totalBytes Bytes)."
+          }
+
+          Write-Host "Gesamtgröße: $totalBytes Bytes"
 
       - name: Commit and push PNGs
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
+          $files = @(
+            "extrema_txk.png",
+            "extrema_tnk.png",
+            "extrema_tgk.png",
+            "extrema_ttt.png",
+            "extrema_sund1.png",
+            "extrema_rr1c.png",
+            "extrema_fx1.png"
+          )
+
+          $gitPaths = @(
+            "live/output/extrema_txk.png",
+            "live/output/extrema_tnk.png",
+            "live/output/extrema_tgk.png",
+            "live/output/extrema_ttt.png",
+            "live/output/extrema_sund1.png",
+            "live/output/extrema_rr1c.png",
+            "live/output/extrema_fx1.png"
+          )
+
+          # Erzeugte Karten außerhalb des Repositorys sichern.
+          $backupDirectory = Join-Path $env:RUNNER_TEMP "live-extreme-temps"
+
+          if (Test-Path -LiteralPath $backupDirectory) {
+            Remove-Item -LiteralPath $backupDirectory -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
+
+          foreach ($file in $files) {
+            $source = Join-Path ".\live\output" $file
+            $destination = Join-Path $backupDirectory $file
+
+            if (!(Test-Path -LiteralPath $source -PathType Leaf)) {
+              throw "Die erzeugte Datei fehlt: $source"
+            }
+
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+          }
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add .\live\output\extrema_txk.png
-          git add .\live\output\extrema_tnk.png
-          git add .\live\output\extrema_tgk.png
-          git add .\live\output\extrema_ttt.png
-          git add .\live\output\extrema_sund1.png
-          git add .\live\output\extrema_rr1c.png
-          git add .\live\output\extrema_fx1.png
+          $maxAttempts = 6
 
-          git commit -m "DWD Live-Extremtemperaturkarten aktualisieren" `
-            || Write-Host "Keine Änderungen vorhanden."
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            Write-Host "Push-Versuch $attempt von $maxAttempts"
 
-          git push --force origin HEAD:main
+            # Aktuellen Stand von main holen.
+            & git fetch --no-tags --depth=1 origin "+refs/heads/main:refs/remotes/origin/main"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Fetch von origin/main fehlgeschlagen."
+            }
+
+            # Lokalen Stand exakt auf den aktuellen Remote-Stand setzen.
+            & git reset --hard origin/main
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Reset auf origin/main fehlgeschlagen."
+            }
+
+            # Die erzeugten Karten wiederherstellen.
+            New-Item -ItemType Directory -Path ".\live\output" -Force | Out-Null
+
+            foreach ($file in $files) {
+              $source = Join-Path $backupDirectory $file
+              $destination = Join-Path ".\live\output" $file
+
+              Copy-Item -LiteralPath $source -Destination $destination -Force
+            }
+
+            # Ausschließlich die sieben Karten zum Commit hinzufügen.
+            & git add -- $gitPaths
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Git add fehlgeschlagen."
+            }
+
+            # Ohne Änderungen ist kein Commit erforderlich.
+            & git diff --cached --quiet
+            $diffExitCode = $LASTEXITCODE
+
+            if ($diffExitCode -eq 0) {
+              Write-Host "Keine Änderungen an den PNG-Dateien vorhanden."
+              exit 0
+            }
+
+            if ($diffExitCode -ne 1) {
+              throw "Prüfung der vorgemerkten Änderungen fehlgeschlagen."
+            }
+
+            # Einen einzelnen Commit auf dem frisch geholten main erstellen.
+            & git commit -m "DWD Live-Extremtemperaturkarten aktualisieren"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Git commit fehlgeschlagen."
+            }
+
+            # Sicherheitsprüfung: Der Push darf nur genau einen neuen Commit enthalten.
+            $aheadOutput = & git rev-list --count origin/main..HEAD
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Prüfung der Commit-Anzahl fehlgeschlagen."
+            }
+
+            $aheadCount = ($aheadOutput | Out-String).Trim()
+
+            if ($aheadCount -ne "1") {
+              throw "Unerwartete Anzahl neuer Commits: $aheadCount"
+            }
+
+            # Zusätzliche Sicherheitsprüfung: Keine anderen Dateien pushen.
+            $changedFiles = @(& git diff-tree --no-commit-id --name-only -r HEAD)
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Prüfung der geänderten Dateien fehlgeschlagen."
+            }
+
+            $unexpectedFiles = @(
+              $changedFiles | Where-Object { $gitPaths -notcontains $_ }
+            )
+
+            if ($unexpectedFiles.Count -gt 0) {
+              throw "Unerwartete Dateien im Commit: $($unexpectedFiles -join ', ')"
+            }
+
+            Write-Host "Geänderte Dateien:"
+            $changedFiles | ForEach-Object { Write-Host $_ }
+
+            # Normaler Push ohne Force.
+            $pushOutput = & git push origin "HEAD:refs/heads/main" 2>&1
+            $pushExitCode = $LASTEXITCODE
+
+            $pushOutput | ForEach-Object { Write-Host $_ }
+
+            if ($pushExitCode -eq 0) {
+              Write-Host "PNG-Dateien erfolgreich nach main übertragen."
+              exit 0
+            }
+
+            $pushText = ($pushOutput | Out-String)
+
+            # Nur bei einem zwischenzeitlich geänderten main erneut aufsetzen.
+            if ($pushText -match "(?i)non-fast-forward|fetch first|stale info|cannot lock ref") {
+              if ($attempt -lt $maxAttempts) {
+                Write-Host "main wurde zwischenzeitlich geändert. Commit wird auf aktuellem Stand neu erstellt."
+                continue
+              }
+            }
+
+            throw "Push fehlgeschlagen. Exitcode: $pushExitCode. Es wurde kein Force-Push ausgeführt."
+          }
+
+          throw "Push nach $maxAttempts Versuchen nicht erfolgreich."
