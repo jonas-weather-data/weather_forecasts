@@ -63,21 +63,9 @@ jobs:
             }
           }
 
-      - name: Commit and push PNGs
-        shell: pwsh
+      - name: Änderungen konfliktfrei veröffentlichen
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add .\analysis\live\output\deviation_txk.png
-          git add .\analysis\live\output\deviation_tnk.png
-          git add .\analysis\live\output\deviation_tgk.png
-          git add .\analysis\live\output\deviation_ttt.png
-          git add .\analysis\live\output\deviation_sund1.png
-          git add .\analysis\live\output\deviation_rr1c.png
-          git add .\analysis\live\output\deviation_fx1.png
-
-          git commit -m "DWD MOSMIX-Verifikationskarten aktualisieren" `
-            || Write-Host "Keine Änderungen vorhanden."
-
-          git push origin HEAD:main
+          bash .github/scripts/publish_generated.sh \
+            "DWD MOSMIX-Verifikationskarten aktualisieren" \
+            "analysis/live/output/"

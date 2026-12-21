@@ -87,45 +87,9 @@ jobs:
       # 6. METEOGRAMME COMMITTEN UND PUSHEN
       # ------------------------------------------------------
 
-      - name: Meteogramme aktualisieren und committen
+      - name: Änderungen konfliktfrei veröffentlichen
+        shell: bash
         run: |
-          set -euo pipefail
-
-          branch="${GITHUB_REF_NAME}"
-          OUTPUT_DIR="models/mosmix/output/meteogramme"
-
-          for attempt in 1 2 3 4 5; do
-            echo "Commit-/Push-Versuch ${attempt}/5 ..."
-
-            # Aktuellen Remote-Stand holen, ohne die gesamte Historie
-            # herunterzuladen.
-            git fetch --no-tags --depth=1 origin "$branch"
-
-            # Remote-Stand als neue Basis übernehmen.
-            # Die erzeugten Dateien im Arbeitsverzeichnis bleiben erhalten.
-            git reset --mixed FETCH_HEAD
-
-            # Ausschließlich die MOSMIX-Meteogramme zum Commit hinzufügen.
-            git add -f -A -- "$OUTPUT_DIR"
-
-            if git diff --cached --quiet; then
-              echo "Keine Änderungen an den MOSMIX-Meteogrammen."
-              exit 0
-            fi
-
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-            git commit -m "MOSMIX-Meteogramme aktualisieren"
-
-            if git push origin "HEAD:refs/heads/${branch}"; then
-              echo "MOSMIX-Meteogramme erfolgreich aktualisiert."
-              exit 0
-            fi
-
-            echo "Push abgelehnt. Neuer Remote-Stand wird übernommen."
-            sleep $((attempt * 2))
-          done
-
-          echo "Push nach fünf Versuchen fehlgeschlagen."
-          exit 1
+          bash .github/scripts/publish_generated.sh \
+            "MOSMIX-Meteogramme aktualisieren" \
+            "models/mosmix/output/meteogramme/"

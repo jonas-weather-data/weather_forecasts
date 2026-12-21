@@ -15,10 +15,9 @@ jobs:
       - name: Copy directory
         run: rm -rf apps/dwd_dashboard/next && cp -a apps/dwd_dashboard/current apps/dwd_dashboard/next
 
-      - name: Commit changes
+      - name: Änderungen konfliktfrei veröffentlichen
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A -- apps/dwd_dashboard/next
-          git diff --cached --quiet || git commit -m "Copy dashboard current to next"
-          git push
+          bash .github/scripts/publish_generated.sh \
+            "Copy dashboard current to next" \
+            "apps/dwd_dashboard/next"

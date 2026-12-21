@@ -81,31 +81,9 @@ jobs:
           Write-Host "Vergleichsarchiv vorhanden: $($item.FullName)"
           Write-Host "Dateigröße: $($item.Length) Bytes"
 
-      - name: Commit and push comparison archive
-        shell: pwsh
+      - name: Änderungen konfliktfrei veröffentlichen
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add -- .\analysis\dwd\model_comparison\output\
-
-          git diff --cached --quiet
-          $diffExitCode = $LASTEXITCODE
-
-          if ($diffExitCode -eq 0) {
-            Write-Host "Keine Änderungen am DWD-Modellvergleich vorhanden."
-          }
-          elseif ($diffExitCode -eq 1) {
-            git commit -m "DWD-Modellvergleich aktualisieren"
-            if ($LASTEXITCODE -ne 0) {
-              throw "Git-Commit fehlgeschlagen."
-            }
-
-            git push origin HEAD:main
-            if ($LASTEXITCODE -ne 0) {
-              throw "Git-Push fehlgeschlagen."
-            }
-          }
-          else {
-            throw "git diff --cached ist mit Fehlercode $diffExitCode fehlgeschlagen."
-          }
+          bash .github/scripts/publish_generated.sh \
+            "DWD-Modellvergleich aktualisieren" \
+            "analysis/dwd/model_comparison/output/"

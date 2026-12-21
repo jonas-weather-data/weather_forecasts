@@ -106,54 +106,10 @@ jobs:
       # 7. GRAFIKEN COMMITTEN
       # ------------------------------------------------------
 
-      - name: Grafiken committen
+      - name: Änderungen konfliktfrei veröffentlichen
+        shell: bash
         run: |
-
-          git add models/mosmix_ch_at/output/ch/
-          git add models/mosmix_ch_at/output/at/
-
-          if git diff --cached --quiet; then
-
-            echo "Keine Änderungen an den Prognosekarten."
-
-          else
-
-            git commit -m "DWD MOSMIX Schweiz und Österreich aktualisieren"
-
-          fi
-
-      # ------------------------------------------------------
-      # 8. AKTUELLEN REMOTE-STAND ÜBERNEHMEN
-      # ------------------------------------------------------
-
-      - name: Remote-Änderungen integrieren und pushen
-        run: |
-
-          BRANCH="${GITHUB_REF_NAME}"
-
-          # Mehrere Versuche, falls während des Pushens
-          # ein anderer Workflow ebenfalls Änderungen überträgt.
-
-          for attempt in 1 2 3 4 5; do
-
-            echo "Push-Versuch $attempt von 5"
-
-            git fetch origin "$BRANCH"
-
-            git rebase "origin/$BRANCH"
-
-            if git push origin "HEAD:$BRANCH"; then
-
-              echo "Prognosekarten erfolgreich übertragen."
-              exit 0
-
-            fi
-
-            echo "Push fehlgeschlagen. Neuer Versuch folgt."
-
-            sleep 3
-
-          done
-
-          echo "Push nach 5 Versuchen fehlgeschlagen."
-          exit 1
+          bash .github/scripts/publish_generated.sh \
+            "DWD MOSMIX Schweiz und Österreich aktualisieren" \
+            "models/mosmix_ch_at/output/ch/" \
+            "models/mosmix_ch_at/output/at/"

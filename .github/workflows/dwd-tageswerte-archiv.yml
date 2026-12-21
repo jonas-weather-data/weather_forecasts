@@ -73,46 +73,9 @@ jobs:
             Sort-Object Name |
             Select-Object Name, Length
 
-      - name: Commit and push updated monthly archives
-        shell: pwsh
+      - name: Änderungen konfliktfrei veröffentlichen
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          $archives = @(
-            Get-ChildItem -Path ".\analysis\dwd\daily_archive\output" -Filter "dwd_*.csv.gz" -File |
-              Where-Object { $_.Name -match '^dwd_\d{4}-\d{2}\.csv\.gz$' }
-          )
-
-          if ($archives.Count -eq 0) {
-            throw "Keine monatlichen DWD-Archive zum Committen gefunden."
-          }
-
-          foreach ($archive in $archives) {
-            $relativePath = ".\analysis\dwd\daily_archive\output\$($archive.Name)"
-            git add -- $relativePath
-            if ($LASTEXITCODE -ne 0) {
-              throw "Git add fehlgeschlagen: $($archive.Name)"
-            }
-          }
-
-          git diff --cached --quiet
-          $diffExitCode = $LASTEXITCODE
-
-          if ($diffExitCode -eq 1) {
-            git commit -m "DWD-Tageswertearchiv aktualisieren"
-            if ($LASTEXITCODE -ne 0) {
-              throw "Git-Commit fehlgeschlagen."
-            }
-
-            git push origin HEAD:main
-            if ($LASTEXITCODE -ne 0) {
-              throw "Git-Push fehlgeschlagen."
-            }
-          }
-          elseif ($diffExitCode -eq 0) {
-            Write-Host "Keine Änderungen an den monatlichen DWD-Archiven vorhanden."
-          }
-          else {
-            throw "git diff --cached konnte nicht zuverlässig ausgeführt werden (Exitcode $diffExitCode)."
-          }
+          bash .github/scripts/publish_generated.sh \
+            "DWD-Tageswertearchiv aktualisieren" \
+            "analysis/dwd/daily_archive/output/"

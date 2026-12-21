@@ -160,40 +160,9 @@ jobs:
       # 8. ABWEICHUNGSKARTEN COMMITTEN UND PUSHEN
       # ------------------------------------------------------
 
-      - name: Abweichungskarten committen und pushen
+      - name: Änderungen konfliktfrei veröffentlichen
+        shell: bash
         run: |
-          set -euo pipefail
-
-          git add -f -A -- output/maps/climate_deviations/icon-d2/
-
-          if git diff --cached --quiet; then
-            echo "Keine Änderungen an den ICON-D2-Abweichungskarten."
-            exit 0
-          fi
-
-          git commit -m "ICON-D2-Abweichungskarten gegen Klimamittel aktualisieren"
-
-          branch="${GITHUB_REF_NAME}"
-
-          for attempt in 1 2 3 4 5; do
-            echo "Push-Versuch ${attempt}/5 ..."
-
-            git fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
-
-            if ! git rebase -X theirs "refs/remotes/origin/${branch}"; then
-              echo "Rebase fehlgeschlagen. Abbruch statt Änderungen zu überschreiben."
-              git rebase --abort || true
-              exit 1
-            fi
-
-            if git push origin "HEAD:refs/heads/${branch}"; then
-              echo "ICON-D2-Abweichungskarten erfolgreich auf GitHub übertragen."
-              exit 0
-            fi
-
-            echo "Push abgelehnt; aktueller Remote-Stand wird erneut integriert."
-            sleep $((attempt * 2))
-          done
-
-          echo "Push nach fünf Versuchen fehlgeschlagen."
-          exit 1
+          bash .github/scripts/publish_generated.sh \
+            "ICON-D2-Abweichungskarten gegen Klimamittel aktualisieren" \
+            "output/maps/climate_deviations/icon-d2/"

@@ -50,15 +50,9 @@ jobs:
             Write-Error "sonnenscheindauer.png wurde nicht erzeugt."
           }
 
-      - name: Commit and push PNG
-        shell: pwsh
+      - name: Änderungen konfliktfrei veröffentlichen
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add .\analysis\live\output\sonnenscheindauer.png
-
-          git commit -m "DWD Live-Sonnenscheinkarte aktualisieren" `
-            || Write-Host "Keine Änderungen vorhanden."
-
-          git push origin HEAD:refs/heads/main
+          bash .github/scripts/publish_generated.sh \
+            "DWD Live-Sonnenscheinkarte aktualisieren" \
+            "analysis/live/output/"

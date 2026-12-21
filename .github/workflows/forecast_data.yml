@@ -101,21 +101,9 @@ jobs:
       # 7. GRAFIKEN COMMITTEN UND PUSHEN
       # ------------------------------------------------------
 
-      - name: Grafiken committen und pushen
+      - name: Änderungen konfliktfrei veröffentlichen
+        shell: bash
         run: |
-
-          git add models/mosmix/output/germany/
-
-          if git diff --cached --quiet; then
-
-            echo "Keine Änderungen an den Prognosekarten."
-
-          else
-
-            git commit -m "DWD MOSMIX-Prognosekarten aktualisieren"
-
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-
-            echo "Prognosekarten erfolgreich ins Repository übertragen."
-
-          fi
+          bash .github/scripts/publish_generated.sh \
+            "DWD MOSMIX-Prognosedaten aktualisieren" \
+            "models/mosmix/output/germany/"

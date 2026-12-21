@@ -47,17 +47,9 @@ jobs:
             Write-Error "sunshine_remaining.png wurde nicht erzeugt."
           }
 
-      - name: Commit and push PNGs
-        shell: pwsh
+      - name: Änderungen konfliktfrei veröffentlichen
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add ./analysis/climate/sunshine_records/output/sunshine_2026.png
-          git add ./analysis/climate/sunshine_records/output/sunshine_records.png
-          git add ./analysis/climate/sunshine_records/output/sunshine_remaining.png
-
-          git commit -m "DWD Sonnenschein-Karten aktualisieren" `
-            || Write-Host "Keine Änderungen vorhanden."
-
-          git push origin HEAD:refs/heads/main
+          bash .github/scripts/publish_generated.sh \
+            "DWD Sonnenschein-Rekordkarten aktualisieren" \
+            "analysis/climate/sunshine_records/output/"
