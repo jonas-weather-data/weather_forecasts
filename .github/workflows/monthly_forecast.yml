@@ -35,22 +35,57 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Morgenlauf prüfen
+        id: cycle
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MODEL_RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          if event_name == "workflow_dispatch":
+              run_monthly = True
+              print("Manueller Start: Monatsvorhersage wird ausgeführt.")
+          else:
+              value = os.environ.get("MODEL_RUN_STARTED_AT", "")
+              if not value:
+                  run_monthly = False
+                  print("Kein Startzeitpunkt des Modelllaufs vorhanden: übersprungen.")
+              else:
+                  started = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                  local = started.astimezone(ZoneInfo("Europe/Berlin"))
+                  run_monthly = 5 <= local.hour < 12
+                  print(f"Auslösendes Modell startete um {local:%H:%M} Uhr (Europe/Berlin).")
+                  print("Morgenzyklus: wird ausgeführt." if run_monthly else "Kein Morgenzyklus: übersprungen.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"run={str(run_monthly).lower()}\n")
+          PY
+
       - name: Repository auschecken
+        if: steps.cycle.outputs.run == 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
       - name: Python einrichten
+        if: steps.cycle.outputs.run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Monatsvorhersage-Abhängigkeiten installieren
+        if: steps.cycle.outputs.run == 'true'
         run: |
           python -m pip install --upgrade pip
           python -m pip install matplotlib numpy scipy pyproj "shapely>=2.0,<2.1"
 
       - name: Gerasterte Monatsdiagramme erzeugen
+        if: steps.cycle.outputs.run == 'true'
         env:
           FORECAST_DATE: ${{ github.event.inputs.date }}
         run: |
@@ -63,6 +98,7 @@ jobs:
           fi
 
       - name: Erzeugte Diagramme prüfen
+        if: steps.cycle.outputs.run == 'true'
         run: |
           set -euo pipefail
 
@@ -83,9 +119,15 @@ jobs:
           echo "3 Deutschlanddiagramme und 39 Bundesländerdiagramme vorhanden."
 
       - name: Diagramme konfliktfrei veröffentlichen
+        if: steps.cycle.outputs.run == 'true'
         shell: bash
         run: |
           bash .github/scripts/publish_generated.sh \
             "DWD-Monatsvorhersage aktualisieren" \
             "output/images/latest/" \
             "output/images/bundeslaender/monatsvorhersage/"
+
+      - name: Abendzyklus überspringen
+        if: steps.cycle.outputs.run != 'true'
+        run: |
+          echo "Keine Veröffentlichung: Monatsvorhersage ist auf den Morgenzyklus begrenzt."

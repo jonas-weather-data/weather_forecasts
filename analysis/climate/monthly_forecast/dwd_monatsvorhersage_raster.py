@@ -15,7 +15,7 @@ from __future__ import annotations
 import csv
 import gzip
 from collections import defaultdict
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 
 import dwd_monatsvorhersage as forecast
@@ -155,8 +155,10 @@ def load_model_forecasts(
 ) -> dict[str, dict[date, dict[str, dict[str, float]]]]:
     """Lädt Stationsprognosen; rastert je Modell/Tag ausschließlich TTT."""
     raster = _get_raster(root, stations, as_of.month)
-    first_run_date = as_of - timedelta(days=forecast.MAX_RUN_AGE_DAYS)
-    archive_months = forecast.month_sequence(first_run_date, as_of)
+    # Monatsdiagramme zeigen ausschließlich Läufe des aktuellen Kalendertags.
+    # Sonst würden z. B. alte IFS-Werte vom Vortag als heutige Verfügbarkeit
+    # erscheinen, obwohl der heutige IFS-Lauf noch gar nicht gelaufen ist.
+    archive_months = [as_of.strftime("%Y-%m")]
     now_utc = datetime.now(timezone.utc)
     cutoff_utc = now_utc if as_of == forecast.berlin_today() else datetime.combine(
         as_of, time(23, 59, 59), tzinfo=timezone.utc
@@ -168,6 +170,7 @@ def load_model_forecasts(
         tuple[str, date], dict[tuple[str, str], float]
     ] = defaultdict(dict)
     files_found = 0
+    models_with_current_temperature = set()
 
     for model, (directory, prefix) in forecast.MODEL_ARCHIVES.items():
         paths = [root / directory / f"{prefix}{month}.csv.gz" for month in archive_months]
@@ -177,6 +180,7 @@ def load_model_forecasts(
             continue
 
         model_rows = 0
+        model_temperature_rows = 0
         files_found += len(paths)
         for path in paths:
             try:
@@ -221,7 +225,7 @@ def load_model_forecasts(
                             forecast_date.year, forecast_date.month
                         ) != (as_of.year, as_of.month):
                             continue
-                        if run_date < first_run_date or run_date > as_of:
+                        if run_date != as_of:
                             continue
 
                         initialization = forecast.parse_issue_datetime(
@@ -243,6 +247,9 @@ def load_model_forecasts(
                             continue
                         selected_rows[key][(station_id, parameter)] = value
                         model_rows += 1
+                        if parameter == "TTT":
+                            model_temperature_rows += 1
+                            models_with_current_temperature.add(model)
             except (OSError, EOFError, gzip.BadGzipFile, UnicodeError, csv.Error) as exc:
                 forecast.log(
                     f"WARNUNG {forecast.MODEL_LABELS[model]}: "
@@ -251,14 +258,24 @@ def load_model_forecasts(
 
         forecast.log(
             f"{forecast.MODEL_LABELS[model]}: {len(paths)} Monatsarchive geprüft | "
-            f"{model_rows:,} passende Werte"
+            f"{model_rows:,} Werte aus heutigem Lauf | "
+            f"{model_temperature_rows:,} Temperaturwerte"
         )
 
-    if not selected_rows:
-        raise RuntimeError(
-            "Keine aktuellen Stationsprognosen gefunden. Prüfe Modellarchivpfade, "
-            "issue_time, run_date und den 10-Tage-Suchzeitraum."
-        )
+    available_labels = [
+        forecast.MODEL_LABELS[model]
+        for model in forecast.MODEL_ARCHIVES
+        if model in models_with_current_temperature
+    ]
+    forecast.log(
+        f"Aktuelle Temperaturmodelle: {len(available_labels)}/"
+        f"{len(forecast.MODEL_ARCHIVES)}"
+        + (f" ({', '.join(available_labels)})" if available_labels else " (noch keines verfügbar)")
+    )
+    forecast.log(
+        "Niederschlag und Sonnenschein: unverändert Stationsmittel × Klimafaktor; "
+        "keine Rasterung."
+    )
 
     model_daily: dict[str, dict[date, dict[str, dict[str, float]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(dict))
@@ -299,8 +316,7 @@ def load_model_forecasts(
 
     forecast.log(
         f"Modellprognosen: {len(selected_rows):,} Modell-/Prognosetage aus "
-        f"{files_found} Monatsarchiven | "
-        f"{len(forecast.MODEL_ARCHIVES)} Modelle zugelassen"
+        f"{files_found} Monatsarchiven | nur Laufdatum {as_of:%d.%m.%Y}"
     )
     return model_daily
 
@@ -308,6 +324,9 @@ def load_model_forecasts(
 def main() -> int:
     forecast.load_observations = load_observations
     forecast.load_model_forecasts = load_model_forecasts
+    forecast.log("Temperatur: 0,1°-IDW-Raster, flächengewichtet; ohne Klimafaktor.")
+    forecast.log("Niederschlag/Sonne: bisherige Stationsmittel mit Klimafaktoren.")
+    forecast.log("Modelllinien: ausschließlich Prognoseläufe vom heutigen Datum.")
     return forecast.main()
 
 
