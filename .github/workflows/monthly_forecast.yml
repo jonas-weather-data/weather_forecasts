@@ -45,17 +45,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Matplotlib installieren
+      - name: Monatsvorhersage-Abhängigkeiten installieren
         run: |
           python -m pip install --upgrade pip
-          python -m pip install matplotlib
+          python -m pip install matplotlib numpy scipy pyproj "shapely>=2.0,<2.1"
 
-      - name: Monatsdiagramme erzeugen
+      - name: Gerasterte Monatsdiagramme erzeugen
         env:
           FORECAST_DATE: ${{ github.event.inputs.date }}
         run: |
           set -euo pipefail
-          SCRIPT="analysis/climate/monthly_forecast/dwd_monatsvorhersage.py"
+          SCRIPT="analysis/climate/monthly_forecast/dwd_monatsvorhersage_raster.py"
           if [[ -n "${FORECAST_DATE}" ]]; then
             python "$SCRIPT" --date "$FORECAST_DATE"
           else
