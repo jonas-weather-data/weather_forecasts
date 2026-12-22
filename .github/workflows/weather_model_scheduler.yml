@@ -1,3 +1,4 @@
+
 name: Wettermodelle – täglicher Gesamtablauf
 
 on:
@@ -40,6 +41,44 @@ jobs:
 
           log() {
             printf '%s\n' "$*" >&2
+          }
+
+          # --------------------------------------------------
+          # ROBUSTE GITHUB-API-LESEZUGRIFFE
+          # --------------------------------------------------
+
+          gh_api_get() {
+            local endpoint="$1"
+            local attempt response error_file error_text
+
+            for attempt in 1 2 3 4 5; do
+              error_file=$(mktemp)
+
+              if response=$(gh api "$endpoint" 2>"$error_file"); then
+                if jq -e 'type == "object" and (has("message") | not)' \
+                  >/dev/null 2>&1 <<< "$response"; then
+                  rm -f "$error_file"
+                  printf '%s\n' "$response"
+                  return 0
+                fi
+
+                error_text="Ungültige API-Antwort"
+              else
+                error_text=$(tr '\n' ' ' < "$error_file")
+                [[ -n "$error_text" ]] || error_text="Unbekannter API-Fehler"
+              fi
+
+              rm -f "$error_file"
+
+              log "GitHub-API vorübergehend nicht verfügbar (${attempt}/5): ${error_text}"
+
+              if (( attempt < 5 )); then
+                sleep "$((attempt * 3))"
+              fi
+            done
+
+            log "GitHub-API nach fünf Versuchen weiterhin nicht erreichbar: ${endpoint}"
+            return 1
           }
 
           # --------------------------------------------------
@@ -164,9 +203,18 @@ jobs:
           # WORKFLOW-IDS ERMITTELN
           # --------------------------------------------------
 
-          workflow_list=$(gh api --paginate \
-            "repos/${GH_REPO}/actions/workflows?per_page=100" \
-            --jq '.workflows[] | select(.state == "active") | [.id, .name] | @tsv')
+          workflow_json=$(gh_api_get \
+            "repos/${GH_REPO}/actions/workflows?per_page=100") || exit 1
+
+          if ! jq -e '(.workflows | type) == "array"' \
+            >/dev/null 2>&1 <<< "$workflow_json"; then
+            log "FEHLER: GitHub hat keine gültige Workflow-Liste geliefert."
+            exit 1
+          fi
+
+          workflow_list=$(jq -r \
+            '.workflows[] | select(.state == "active") | [.id, .name] | @tsv' \
+            <<< "$workflow_json")
 
           find_workflow_id() {
             local wanted="$1"
@@ -223,8 +271,14 @@ jobs:
             local until_epoch="${3:-$cycle_end}"
             local runs_json
 
-            runs_json=$(gh api \
-              "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=100")
+            runs_json=$(gh_api_get \
+              "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=100") || return 1
+
+            if ! jq -e '(.workflow_runs | type) == "array"' \
+              >/dev/null 2>&1 <<< "$runs_json"; then
+              log "FEHLER: Ungültige Run-Liste für Workflow ${workflow_id}."
+              return 1
+            fi
 
             jq -r \
               --argjson from "$from_epoch" \
@@ -390,6 +444,7 @@ jobs:
             local label="$2"
             local not_before="$3"
             local phase="$4"
+            local baseline_json
             local baseline_id
             local request_epoch
             local runs_json
@@ -413,9 +468,16 @@ jobs:
               return 1
             fi
 
-            baseline_id=$(gh api \
-              "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=1" \
-              --jq '.workflow_runs[0].id // 0')
+            baseline_json=$(gh_api_get \
+              "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=1") || return 1
+
+            if ! jq -e '(.workflow_runs | type) == "array"' \
+              >/dev/null 2>&1 <<< "$baseline_json"; then
+              log "FEHLER: Ungültige Baseline-Run-Liste für ${label}."
+              return 1
+            fi
+
+            baseline_id=$(jq -r '.workflow_runs[0].id // 0' <<< "$baseline_json")
 
             log "Dispatch: ${label}"
             gh api --method POST \
@@ -424,8 +486,14 @@ jobs:
 
             # Die ID des tatsächlich neu angelegten Runs ermitteln.
             for attempt in $(seq 1 30); do
-              runs_json=$(gh api \
-                "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=20")
+              runs_json=$(gh_api_get \
+                "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=20") || return 1
+
+              if ! jq -e '(.workflow_runs | type) == "array"' \
+                >/dev/null 2>&1 <<< "$runs_json"; then
+                log "FEHLER: Ungültige Run-Liste nach Dispatch von ${label}."
+                return 1
+              fi
 
               new_run_id=$(jq -r \
                 --argjson baseline "$baseline_id" \
@@ -462,7 +530,9 @@ jobs:
 
             # Nicht nur den Dispatch, sondern den wirklichen Start abwarten.
             for attempt in $(seq 1 60); do
-              run_json=$(gh api "repos/${GH_REPO}/actions/runs/${new_run_id}")
+              run_json=$(gh_api_get \
+                "repos/${GH_REPO}/actions/runs/${new_run_id}") || return 1
+
               started_at=$(jq -r '.run_started_at // empty' <<< "$run_json")
               status=$(jq -r '.status // empty' <<< "$run_json")
 
@@ -602,7 +672,9 @@ jobs:
 
             for forecast_name in "${forecast_names[@]}"; do
               forecast_run="${forecast_run_ids[$forecast_name]}"
-              forecast_data=$(gh api "repos/${GH_REPO}/actions/runs/${forecast_run}")
+              forecast_data=$(gh_api_get \
+                "repos/${GH_REPO}/actions/runs/${forecast_run}") || exit 1
+
               forecast_status=$(jq -r '.status // empty' <<< "$forecast_data")
               forecast_conclusion=$(jq -r '.conclusion // empty' <<< "$forecast_data")
 
