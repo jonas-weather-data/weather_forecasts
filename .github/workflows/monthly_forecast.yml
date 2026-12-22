@@ -1,0 +1,91 @@
+name: DWD Monthly Forecast Charts
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Optionaler Stichtag im Format YYYY-MM-DD (leer = heute in Europe/Berlin)"
+        required: false
+        type: string
+  workflow_run:
+    workflows:
+      - DWD MOSMIX Forecast Maps
+      - DWD ICON Global Forecast Maps
+      - GFS Forecast Maps
+      - ECMWF IFS Forecast Maps
+      - ECMWF AIFS Forecast Maps
+      - UKMO Forecast Maps
+      - GEM Forecast Maps
+      - DWD ICON-EU Forecast Maps
+    types:
+      - completed
+    branches:
+      - main
+
+concurrency:
+  group: dwd-monthly-forecast-charts
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Matplotlib installieren
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install matplotlib
+
+      - name: Monatsdiagramme erzeugen
+        env:
+          FORECAST_DATE: ${{ github.event.inputs.date }}
+        run: |
+          set -euo pipefail
+          SCRIPT="analysis/climate/monthly_forecast/dwd_monatsvorhersage.py"
+          if [[ -n "${FORECAST_DATE}" ]]; then
+            python "$SCRIPT" --date "$FORECAST_DATE"
+          else
+            python "$SCRIPT"
+          fi
+
+      - name: Erzeugte Diagramme prüfen
+        run: |
+          set -euo pipefail
+
+          for file in temperatur_monat.png regen_monat.png sonne_monat.png; do
+            path="output/images/latest/$file"
+            if [[ ! -s "$path" ]]; then
+              echo "Deutschlanddiagramm fehlt oder ist leer: $path"
+              exit 1
+            fi
+          done
+
+          state_count=$(find output/images/bundeslaender/monatsvorhersage -type f -name '*.png' | wc -l)
+          if [[ "$state_count" -ne 39 ]]; then
+            echo "Erwartet wurden 39 Bundesländerdiagramme, gefunden: $state_count"
+            exit 1
+          fi
+
+          echo "3 Deutschlanddiagramme und 39 Bundesländerdiagramme vorhanden."
+
+      - name: Diagramme konfliktfrei veröffentlichen
+        shell: bash
+        run: |
+          bash .github/scripts/publish_generated.sh \
+            "DWD-Monatsvorhersage aktualisieren" \
+            "output/images/latest/" \
+            "output/images/bundeslaender/monatsvorhersage/"

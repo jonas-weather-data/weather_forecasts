@@ -1,0 +1,68 @@
+name: DWD 10-Minuten-Tageswerte – Vortagsarchiv
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Optionales Messdatum im Format YYYY-MM-DD (leer = UTC-Vortag)"
+        required: false
+        type: string
+  repository_dispatch:
+    types:
+      - dwd-10min-vortag-update
+
+concurrency:
+  group: dwd-10min-vortag-archiv
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: requests installieren
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests
+
+      - name: DWD-Vortagsdaten importieren
+        env:
+          OBSERVATION_DATE: ${{ github.event.inputs.date }}
+        run: |
+          set -euo pipefail
+          SCRIPT="analysis/dwd/observation_history/dwd_10min_vortag.py"
+          if [[ -n "${OBSERVATION_DATE}" ]]; then
+            python "$SCRIPT" --date "$OBSERVATION_DATE"
+            TARGET_MONTH="${OBSERVATION_DATE:0:7}"
+          else
+            python "$SCRIPT"
+            TARGET_MONTH="$(python -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc).date() - timedelta(days=1)).strftime("%Y-%m"))')"
+          fi
+
+          ARCHIVE="data/observations/dwd/daily/${TARGET_MONTH}.csv.gz"
+          if [[ ! -s "$ARCHIVE" ]]; then
+            echo "Erwartetes DWD-Monatsarchiv fehlt oder ist leer: $ARCHIVE"
+            exit 1
+          fi
+          echo "DWD-Monatsarchiv vorhanden: $ARCHIVE"
+          ls -lh "$ARCHIVE"
+
+      - name: DWD-Tagesarchiv konfliktfrei veröffentlichen
+        shell: bash
+        run: |
+          bash .github/scripts/publish_generated.sh \
+            "DWD-10-Minuten-Tagesarchiv aktualisieren" \
+            "data/observations/dwd/daily/"
