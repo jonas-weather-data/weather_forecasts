@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
@@ -21,6 +22,10 @@ GRID_STEP = 0.1
 NEIGHBOURS = 8
 IDW_POWER = 2.0
 STATE_EXCLUDE = {"Berlin", "Bremen", "Hamburg"}
+
+# Höhengewichtung ausschließlich für Sonnenschein.
+SUNSHINE_PARAMETER = "SunD1"
+SUNSHINE_HEIGHT_SCALE_M = 350.0
 
 
 class RasterInterpolator:
@@ -55,9 +60,7 @@ class RasterInterpolator:
                 geometries[name] = shape(geometry)
 
         if not geometries:
-            raise ValueError(
-                "Keine Bundeslandgeometrien gefunden."
-            )
+            raise ValueError("Keine Bundeslandgeometrien gefunden.")
 
         country = unary_union(list(geometries.values()))
 
@@ -77,16 +80,12 @@ class RasterInterpolator:
             lat_start, max_lat, GRID_STEP, dtype=float
         )
 
-        lon_grid, lat_grid = np.meshgrid(
-            longitudes, latitudes
-        )
+        lon_grid, lat_grid = np.meshgrid(longitudes, latitudes)
 
         flat_lon = lon_grid.ravel()
         flat_lat = lat_grid.ravel()
 
-        country_mask = contains_xy(
-            country, flat_lon, flat_lat
-        )
+        country_mask = contains_xy(country, flat_lon, flat_lat)
 
         self.grid_lon = flat_lon[country_mask]
         self.grid_lat = flat_lat[country_mask]
@@ -139,6 +138,95 @@ class RasterInterpolator:
         )
 
         grid_xy = np.column_stack((grid_x, grid_y))
+
+        # Höhenfläche aus allen verfügbaren Stationsnetzen aufbauen.
+        # Dadurch werden auch die zahlreichen Temperatur- und
+        # Niederschlagsstationen für die Höhenbestimmung genutzt.
+        all_stations = {}
+
+        for stations in station_networks.values():
+            all_stations.update(stations)
+
+        elevation_ids = []
+        elevation_coordinates = []
+        elevations = []
+
+        for station_id in sorted(all_stations):
+            station = all_stations[station_id]
+
+            try:
+                elevation = float(station["stationshoehe"])
+                longitude = float(station["longitude"])
+                latitude = float(station["latitude"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            if not all(
+                math.isfinite(value)
+                for value in (elevation, longitude, latitude)
+            ):
+                continue
+
+            elevation_ids.append(station_id)
+            elevation_coordinates.append([longitude, latitude])
+            elevations.append(elevation)
+
+        if len(elevations) < NEIGHBOURS:
+            raise ValueError(
+                "Zu wenige Stationen mit gültiger Stationshöhe "
+                "für die Sonnenschein-Höhengewichtung."
+            )
+
+        elevation_coordinates = np.asarray(
+            elevation_coordinates,
+            dtype=float,
+        )
+
+        elevation_x, elevation_y = transformer.transform(
+            elevation_coordinates[:, 0],
+            elevation_coordinates[:, 1],
+        )
+
+        elevation_xy = np.column_stack(
+            (elevation_x, elevation_y)
+        )
+
+        elevation_tree = cKDTree(elevation_xy)
+
+        elevation_k = min(NEIGHBOURS, len(elevations))
+
+        elevation_distances, elevation_indices = elevation_tree.query(
+            grid_xy,
+            k=elevation_k,
+            workers=-1,
+        )
+
+        if elevation_k == 1:
+            elevation_distances = elevation_distances[:, np.newaxis]
+            elevation_indices = elevation_indices[:, np.newaxis]
+
+        elevation_distances = np.maximum(
+            elevation_distances,
+            0.001,
+        )
+
+        elevation_weights = 1.0 / np.power(
+            elevation_distances,
+            IDW_POWER,
+        )
+
+        elevation_weights /= elevation_weights.sum(
+            axis=1,
+            keepdims=True,
+        )
+
+        elevation_values = np.asarray(elevations, dtype=float)
+
+        # Geschätzte Geländehöhe jedes Rasterpunkts.
+        self.grid_elevation = np.sum(
+            elevation_values[elevation_indices] * elevation_weights,
+            axis=1,
+        )
 
         self.networks = {}
         self.mean_nearest_distance_km = {}
@@ -198,6 +286,56 @@ class RasterInterpolator:
             if np.any(exact):
                 weights[exact, :] = 0.0
                 weights[exact, 0] = 1.0
+
+            # Zusätzliche Höhengewichtung ausschließlich für SunD1.
+            if parameter == SUNSHINE_PARAMETER:
+
+                station_elevations = np.full(
+                    len(station_ids),
+                    np.nan,
+                    dtype=float,
+                )
+
+                for index, station_id in enumerate(station_ids):
+                    try:
+                        station_elevations[index] = float(
+                            stations[station_id]["stationshoehe"]
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        continue
+
+                neighbour_elevations = station_elevations[indices]
+
+                valid_elevations = np.isfinite(
+                    neighbour_elevations
+                )
+
+                height_difference = np.where(
+                    valid_elevations,
+                    neighbour_elevations - self.grid_elevation[:, np.newaxis],
+                    0.0,
+                )
+
+                height_weights = np.exp(
+                    -0.5
+                    * np.square(
+                        height_difference / SUNSHINE_HEIGHT_SCALE_M
+                    )
+                )
+
+                # Stationen ohne Höhenangabe behalten ihr Distanzgewicht.
+                height_weights = np.where(
+                    valid_elevations,
+                    height_weights,
+                    1.0,
+                )
+
+                weights *= height_weights
+
+                # Exakte Stationspositionen bleiben unverändert.
+                if np.any(exact):
+                    weights[exact, :] = 0.0
+                    weights[exact, 0] = 1.0
 
             weights /= weights.sum(
                 axis=1,
