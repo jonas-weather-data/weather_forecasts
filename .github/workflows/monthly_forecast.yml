@@ -1,3 +1,4 @@
+
 name: DWD Monthly Forecast Charts
 
 permissions:
@@ -10,8 +11,10 @@ on:
         description: "Optionaler Stichtag im Format YYYY-MM-DD (leer = heute in Europe/Berlin)"
         required: false
         type: string
+
   workflow_run:
     workflows:
+      - DWD MOSMIX Forecast Data
       - DWD MOSMIX Forecast Maps
       - DWD ICON Global Forecast Maps
       - GFS Forecast Maps
@@ -47,20 +50,32 @@ jobs:
           from zoneinfo import ZoneInfo
 
           event_name = os.environ.get("EVENT_NAME", "")
+
           if event_name == "workflow_dispatch":
               run_monthly = True
               print("Manueller Start: Monatsvorhersage wird ausgeführt.")
           else:
               value = os.environ.get("MODEL_RUN_STARTED_AT", "")
+
               if not value:
                   run_monthly = False
                   print("Kein Startzeitpunkt des Modelllaufs vorhanden: übersprungen.")
               else:
                   started = datetime.fromisoformat(value.replace("Z", "+00:00"))
                   local = started.astimezone(ZoneInfo("Europe/Berlin"))
+
                   run_monthly = 5 <= local.hour < 12
-                  print(f"Auslösendes Modell startete um {local:%H:%M} Uhr (Europe/Berlin).")
-                  print("Morgenzyklus: wird ausgeführt." if run_monthly else "Kein Morgenzyklus: übersprungen.")
+
+                  print(
+                      f"Auslösendes Modell startete um "
+                      f"{local:%H:%M} Uhr (Europe/Berlin)."
+                  )
+
+                  print(
+                      "Morgenzyklus: wird ausgeführt."
+                      if run_monthly
+                      else "Kein Morgenzyklus: übersprungen."
+                  )
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"run={str(run_monthly).lower()}\n")
@@ -90,7 +105,9 @@ jobs:
           FORECAST_DATE: ${{ github.event.inputs.date }}
         run: |
           set -euo pipefail
+
           SCRIPT="analysis/climate/monthly_forecast/dwd_monatsvorhersage_raster.py"
+
           if [[ -n "${FORECAST_DATE}" ]]; then
             python "$SCRIPT" --date "$FORECAST_DATE"
           else
@@ -104,19 +121,37 @@ jobs:
 
           for file in temperatur_monat.png regen_monat.png sonne_monat.png; do
             path="output/images/latest/$file"
+
             if [[ ! -s "$path" ]]; then
-              echo "Deutschlanddiagramm fehlt oder ist leer: $path"
+              echo "Aktuelles Deutschlanddiagramm fehlt oder ist leer: $path"
+              exit 1
+            fi
+
+            next_path="output/images/next_month/$file"
+
+            if [[ ! -s "$next_path" ]]; then
+              echo "Folgemonatsdiagramm fehlt oder ist leer: $next_path"
               exit 1
             fi
           done
 
           state_count=$(find output/images/bundeslaender/monatsvorhersage -type f -name '*.png' | wc -l)
+          next_state_count=$(find output/images/next_month/bundeslaender -type f -name '*.png' | wc -l)
+
           if [[ "$state_count" -ne 39 ]]; then
-            echo "Erwartet wurden 39 Bundesländerdiagramme, gefunden: $state_count"
+            echo "Erwartet wurden 39 aktuelle Bundesländerdiagramme, gefunden: $state_count"
             exit 1
           fi
 
-          echo "3 Deutschlanddiagramme und 39 Bundesländerdiagramme vorhanden."
+          if [[ "$next_state_count" -ne 39 ]]; then
+            echo "Erwartet wurden 39 Folgemonats-Bundesländerdiagramme, gefunden: $next_state_count"
+            exit 1
+          fi
+
+          echo "3 aktuelle Deutschlanddiagramme vorhanden."
+          echo "39 aktuelle Bundesländerdiagramme vorhanden."
+          echo "3 Folgemonats-Deutschlanddiagramme vorhanden."
+          echo "39 Folgemonats-Bundesländerdiagramme vorhanden."
 
       - name: Diagramme konfliktfrei veröffentlichen
         if: steps.cycle.outputs.run == 'true'
@@ -125,7 +160,8 @@ jobs:
           bash .github/scripts/publish_generated.sh \
             "DWD-Monatsvorhersage aktualisieren" \
             "output/images/latest/" \
-            "output/images/bundeslaender/monatsvorhersage/"
+            "output/images/bundeslaender/monatsvorhersage/" \
+            "output/images/next_month/"
 
       - name: Abendzyklus überspringen
         if: steps.cycle.outputs.run != 'true'

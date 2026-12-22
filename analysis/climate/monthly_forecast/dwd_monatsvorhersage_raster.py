@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
@@ -5,6 +6,7 @@
 
 from __future__ import annotations
 
+import calendar
 import csv
 import gzip
 
@@ -20,19 +22,52 @@ from monthly_raster import RasterInterpolator
 _RASTER = None
 _RASTER_ROOT = None
 
+_ORIGINAL_MAKE_OUTPUTS = forecast.make_outputs
+
+
+def next_month_bounds(as_of: date) -> tuple[date, date]:
+
+    year = as_of.year + (1 if as_of.month == 12 else 0)
+    month = 1 if as_of.month == 12 else as_of.month + 1
+
+    first = date(year, month, 1)
+    last = date(
+        year,
+        month,
+        calendar.monthrange(year, month)[1]
+    )
+
+    return first, last
+
+
+def filter_model_daily(
+    model_daily: dict,
+    first: date,
+    last: date
+) -> dict:
+
+    return {
+        area: {
+            forecast_date: parameter_values
+            for forecast_date, parameter_values in area_data.items()
+            if first <= forecast_date <= last
+        }
+        for area, area_data in model_daily.items()
+    }
+
 
 def build_raster(
     root: Path,
     stations: dict,
     month: int,
-    station_ids_by_parameter: dict[str, set[str]],
+    station_ids_by_parameter: dict[str, set[str]]
 ) -> RasterInterpolator:
 
     global _RASTER, _RASTER_ROOT
 
     _, states = forecast.load_monthly_averages(
         root,
-        month,
+        month
     )
 
     station_networks = {}
@@ -41,7 +76,7 @@ def build_raster(
 
         available = station_ids_by_parameter.get(
             parameter,
-            set(),
+            set()
         )
 
         available = {
@@ -63,7 +98,7 @@ def build_raster(
     _RASTER = RasterInterpolator(
         root,
         station_networks,
-        states,
+        states
     )
 
     _RASTER_ROOT = root.resolve()
@@ -89,7 +124,7 @@ def build_raster(
 def get_raster(
     root: Path,
     stations: dict,
-    month: int,
+    month: int
 ) -> RasterInterpolator:
 
     global _RASTER, _RASTER_ROOT
@@ -109,7 +144,7 @@ def load_observations(
     month_start: date,
     as_of: date,
     stations: dict,
-    factors: dict,
+    factors: dict
 ) -> dict:
 
     path = (
@@ -128,7 +163,7 @@ def load_observations(
         "station_id",
         "temperatur_mittel_c",
         "niederschlag_mm",
-        "sonnenscheindauer_h",
+        "sonnenscheindauer_h"
     }
 
     raw_values = defaultdict(
@@ -146,7 +181,7 @@ def load_observations(
         path,
         "rt",
         encoding="utf-8-sig",
-        newline="",
+        newline=""
     ) as handle:
 
         header = handle.readline()
@@ -162,7 +197,7 @@ def load_observations(
 
         reader = csv.DictReader(
             handle,
-            delimiter=delimiter,
+            delimiter=delimiter
         )
 
         columns = {
@@ -218,11 +253,12 @@ def load_observations(
 
     # Ein Stationsnetz je Parameter aus allen tatsächlich
     # verfügbaren Messstationen des bisherigen Monats bilden.
+
     raster = build_raster(
         root,
         stations,
         month_start.month,
-        station_ids_by_parameter,
+        station_ids_by_parameter
     )
 
     output = defaultdict(dict)
@@ -233,7 +269,7 @@ def load_observations(
 
             station_lists = parameter_values.get(
                 parameter,
-                {},
+                {}
             )
 
             if not station_lists:
@@ -247,14 +283,14 @@ def load_observations(
 
             area_values = raster.area_means(
                 station_values,
-                parameter,
+                parameter
             )
 
             for area, value in area_values.items():
 
                 output[area].setdefault(
                     obs_date,
-                    {},
+                    {}
                 )[parameter] = value
 
     forecast.log(
@@ -275,7 +311,7 @@ def load_model_forecasts(
     root: Path,
     as_of: date,
     stations: dict,
-    factors: dict,
+    factors: dict
 ) -> dict:
 
     # Klimafaktoren werden für die gerasterten Modellwerte nicht verwendet.
@@ -284,10 +320,12 @@ def load_model_forecasts(
     raster = get_raster(
         root,
         stations,
-        as_of.month,
+        as_of.month
     )
 
     archive_month = as_of.strftime("%Y-%m")
+
+    _, next_month_end = next_month_bounds(as_of)
 
     now_utc = datetime.now(timezone.utc)
 
@@ -297,7 +335,7 @@ def load_model_forecasts(
         else datetime.combine(
             as_of,
             time(23, 59, 59),
-            tzinfo=timezone.utc,
+            tzinfo=timezone.utc
         )
     )
 
@@ -305,6 +343,7 @@ def load_model_forecasts(
 
     selected_init = {}
     selected_rows = defaultdict(dict)
+    selected_parameter_priority = defaultdict(dict)
 
     files_found = 0
 
@@ -339,7 +378,7 @@ def load_model_forecasts(
                 path,
                 "rt",
                 encoding="utf-8-sig",
-                newline="",
+                newline=""
             ) as handle:
 
                 header = handle.readline()
@@ -355,7 +394,7 @@ def load_model_forecasts(
 
                 reader = csv.DictReader(
                     handle,
-                    delimiter=delimiter,
+                    delimiter=delimiter
                 )
 
                 columns = {
@@ -369,7 +408,7 @@ def load_model_forecasts(
                     "record_type",
                     "station_id",
                     "parameter",
-                    "value",
+                    "value"
                 }
 
                 missing = required - columns
@@ -400,8 +439,12 @@ def load_model_forecasts(
                     if station_id not in allowed_station_ids:
                         continue
 
+                    raw_parameter = str(
+                        row.get("parameter") or ""
+                    ).strip().casefold()
+
                     parameter = forecast.normalize_parameter(
-                        row.get("parameter")
+                        raw_parameter
                     )
 
                     if parameter not in forecast.PARAMETERS:
@@ -418,16 +461,8 @@ def load_model_forecasts(
                     if forecast_date is None or run_date is None:
                         continue
 
-                    if forecast_date < as_of:
-                        continue
-
-                    if (
-                        forecast_date.year,
-                        forecast_date.month,
-                    ) != (
-                        as_of.year,
-                        as_of.month,
-                    ):
+                    # Aktueller Monat und Folgemonat werden eingelesen.
+                    if not (as_of <= forecast_date <= next_month_end):
                         continue
 
                     # Ausschließlich heutige Modellläufe verwenden.
@@ -436,7 +471,7 @@ def load_model_forecasts(
 
                     initialization = forecast.parse_issue_datetime(
                         run_date,
-                        row.get("issue_time"),
+                        row.get("issue_time")
                     )
 
                     if (
@@ -455,7 +490,7 @@ def load_model_forecasts(
                     value = forecast.normalize_unit(
                         parameter,
                         value,
-                        row.get("unit"),
+                        row.get("unit")
                     )
 
                     key = (model, forecast_date)
@@ -470,13 +505,36 @@ def load_model_forecasts(
                         selected_init[key] = initialization
 
                         selected_rows[key] = {}
+                        selected_parameter_priority[key] = {}
 
                     elif initialization < previous_init:
                         continue
 
-                    selected_rows[key][
-                        (station_id, parameter)
-                    ] = value
+                    entry = (station_id, parameter)
+
+                    # SunD1 ist die aus Stundenwerten summierte
+                    # Tagesprognose. Der bisherige SunD-Tageswert
+                    # bleibt nur Rückfall, wenn SunD1 nicht vorhanden ist.
+                    source_priority = 0
+
+                    if parameter == "SunD1":
+                        source_priority = (
+                            2 if raw_parameter == "sund1" else 1
+                        )
+
+                        previous_priority = (
+                            selected_parameter_priority[key]
+                            .get(entry, 0)
+                        )
+
+                        if source_priority < previous_priority:
+                            continue
+
+                        selected_parameter_priority[key][
+                            entry
+                        ] = source_priority
+
+                    selected_rows[key][entry] = value
 
                     model_rows += 1
 
@@ -492,7 +550,7 @@ def load_model_forecasts(
             EOFError,
             gzip.BadGzipFile,
             UnicodeError,
-            csv.Error,
+            csv.Error
         ) as exc:
 
             forecast.log(
@@ -547,7 +605,7 @@ def load_model_forecasts(
 
             area_values = raster.area_means(
                 values_by_station,
-                parameter,
+                parameter
             )
 
             for area, value in area_values.items():
@@ -562,6 +620,27 @@ def load_model_forecasts(
         f"{files_found} Monatsarchiven."
     )
 
+    mosmix_sunshine_dates = [
+        forecast_date
+        for area_data in model_daily.values()
+        for forecast_date, parameter_values in area_data.items()
+        if "SunD1" in parameter_values
+        and "mosmix" in parameter_values["SunD1"]
+    ]
+
+    if mosmix_sunshine_dates:
+
+        forecast.log(
+            "MOSMIX-Sonnenschein (SunD1): bis "
+            f"{max(mosmix_sunshine_dates):%d.%m.%Y}"
+        )
+
+    else:
+
+        forecast.log(
+            "WARNUNG: Keine MOSMIX-Sonnenscheinwerte gefunden."
+        )
+
     forecast.log(
         "Klimafaktoren: für alle drei Modellparameter deaktiviert."
     )
@@ -569,10 +648,162 @@ def load_model_forecasts(
     return model_daily
 
 
+def make_next_month_outputs(
+    root: Path,
+    as_of: date,
+    daily_averages: dict,
+    model_daily: dict
+) -> int:
+
+    next_month_start, next_month_end = next_month_bounds(as_of)
+
+    monthly_averages, states = forecast.load_monthly_averages(
+        root,
+        next_month_start.month
+    )
+
+    month_days = [
+        next_month_start + timedelta(days=offset)
+        for offset in range(
+            (next_month_end - next_month_start).days + 1
+        )
+    ]
+
+    next_month_model_daily = filter_model_daily(
+        model_daily,
+        next_month_start,
+        next_month_end
+    )
+
+    output_base = root / "output/images/next_month"
+
+    count = 0
+
+    for area in ["Deutschland", *states]:
+
+        if area not in monthly_averages or area not in daily_averages:
+            forecast.log(
+                f"WARNUNG: Keine Januar-/Folgemonatsmittelwerte für "
+                f"{area}; übersprungen."
+            )
+            continue
+
+        for parameter, config in forecast.PARAMETERS.items():
+
+            daily_values = [
+                daily_averages[area][
+                    (next_month_start.month, day.day)
+                ][parameter]
+                for day in month_days
+            ]
+
+            series = forecast.build_chart_series(
+                area=area,
+                parameter=parameter,
+                month_days=month_days,
+                observations={},
+                model_daily=next_month_model_daily,
+                monthly_average=monthly_averages[area][parameter],
+                as_of=next_month_start,
+                daily_average_values=daily_values
+            )
+
+            if area == "Deutschland":
+
+                target = output_base / config["chart_file"]
+
+            else:
+
+                target = (
+                    output_base
+                    / "bundeslaender"
+                    / forecast.slugify(area)
+                    / config["chart_file"]
+                )
+
+            forecast.render_chart(
+                output_path=target,
+                area=area,
+                parameter=parameter,
+                as_of=next_month_start,
+                month_days=month_days,
+                monthly_average=monthly_averages[area][parameter],
+                series=series
+            )
+
+            count += 1
+
+            forecast.log(
+                f"  FOLGEMONAT {area:28s} {parameter:5s} | "
+                f"{series['model_count']:2d}/"
+                f"{len(forecast.MODEL_ARCHIVES)} Modelle | "
+                f"{target.relative_to(root)}"
+            )
+
+    return count
+
+
+def make_outputs_with_next_month(
+    root: Path,
+    as_of: date,
+    monthly_averages: dict,
+    daily_averages: dict,
+    states: list[str],
+    observations: dict,
+    model_daily: dict
+) -> int:
+
+    current_month_start = date(
+        as_of.year,
+        as_of.month,
+        1
+    )
+
+    current_month_end = date(
+        as_of.year,
+        as_of.month,
+        calendar.monthrange(as_of.year, as_of.month)[1]
+    )
+
+    current_month_model_daily = filter_model_daily(
+        model_daily,
+        current_month_start,
+        current_month_end
+    )
+
+    # Die bisherigen Monatsdiagramme erhalten ausschließlich
+    # Prognosedaten des aktuellen Monats. Dadurch können
+    # Januarwerte nicht auf den 1. Dezember springen.
+
+    current_count = _ORIGINAL_MAKE_OUTPUTS(
+        root=root,
+        as_of=as_of,
+        monthly_averages=monthly_averages,
+        daily_averages=daily_averages,
+        states=states,
+        observations=observations,
+        model_daily=current_month_model_daily
+    )
+
+    next_count = make_next_month_outputs(
+        root=root,
+        as_of=as_of,
+        daily_averages=daily_averages,
+        model_daily=model_daily
+    )
+
+    forecast.log(
+        f"Folgemonatsdiagramme: {next_count} erstellt."
+    )
+
+    return current_count
+
+
 def main() -> int:
 
     forecast.load_observations = load_observations
     forecast.load_model_forecasts = load_model_forecasts
+    forecast.make_outputs = make_outputs_with_next_month
 
     forecast.log(
         "Temperatur, Niederschlag und Sonnenschein: "
@@ -590,6 +821,10 @@ def main() -> int:
 
     forecast.log(
         "Modelllinien: ausschließlich Prognoseläufe vom heutigen Datum."
+    )
+
+    forecast.log(
+        "Modellprognosen: aktueller Monat und Folgemonat."
     )
 
     return forecast.main()

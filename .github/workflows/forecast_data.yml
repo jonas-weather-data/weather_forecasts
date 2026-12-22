@@ -11,9 +11,8 @@ on:
     types:
       - mosmix-forecast
 
-# Verhindert parallele Läufe, die sich beim Push überschneiden könnten.
 concurrency:
-  group: dwd-mosmix-germany
+  group: dwd-mosmix-forecast-data
   cancel-in-progress: false
 
 jobs:
@@ -21,19 +20,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-
-      # ------------------------------------------------------
-      # 1. REPOSITORY AUSCHECKEN
-      # ------------------------------------------------------
-
       - name: Repository auschecken
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
-
-      # ------------------------------------------------------
-      # 2. PYTHON EINRICHTEN
-      # ------------------------------------------------------
 
       - name: Python einrichten
         uses: actions/setup-python@v5
@@ -42,68 +32,103 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
-      # ------------------------------------------------------
-      # 3. ABHÄNGIGKEITEN INSTALLIEREN
-      # ------------------------------------------------------
-
       - name: Python-Abhängigkeiten installieren
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      # ------------------------------------------------------
-      # 4. MOSMIX-KARTEN ERSTELLEN
-      # ------------------------------------------------------
-
-      - name: MOSMIX-Karten erstellen
+      - name: MOSMIX-L-Prognosearchiv erzeugen
         run: |
           python models/mosmix/code/save_forecast_data.py
 
-      # ------------------------------------------------------
-      # 5. ERZEUGTE GRAFIKEN PRÜFEN
-      # ------------------------------------------------------
-
-      - name: Erzeugte Grafiken prüfen
+      - name: Prognosearchiv prüfen
+        shell: bash
         run: |
+          set -euo pipefail
 
-          OUTPUT_DIR="models/mosmix/output/germany"
+          archive_month="$(TZ=Europe/Berlin date +%Y-%m)"
+          run_date="$(TZ=Europe/Berlin date +%F)"
 
-          if [ ! -d "$OUTPUT_DIR" ]; then
-            echo "Ausgabeordner fehlt."
+          archive_path="models/mosmix/output/germany/forecast_values/mosmix_forecast_archive_${archive_month}.csv.gz"
+
+          if [[ ! -s "$archive_path" ]]; then
+            echo "MOSMIX-Prognosearchiv fehlt oder ist leer: $archive_path"
             exit 1
           fi
 
-          count=$(find "$OUTPUT_DIR" -maxdepth 1 -type f -name '*.png' | wc -l)
+          gzip -t "$archive_path"
 
-          if [ "$count" -eq 0 ]; then
-            echo "Keine Grafiken erzeugt."
-            exit 1
-          fi
+          export ARCHIVE_PATH="$archive_path"
+          export RUN_DATE="$run_date"
 
-          echo "$count Grafiken erfolgreich erzeugt."
+          python - <<'PY'
+          import csv
+          import gzip
+          import os
+          import sys
 
-          echo "Dateien:"
-          ls -lh "$OUTPUT_DIR"
+          archive_path = os.environ["ARCHIVE_PATH"]
+          run_date = os.environ["RUN_DATE"]
 
-      # ------------------------------------------------------
-      # 6. GITHUB IDENTITÄT KONFIGURIEREN
-      # ------------------------------------------------------
+          valid_sund1 = 0
+
+          with gzip.open(
+              archive_path,
+              "rt",
+              encoding="utf-8-sig",
+              newline=""
+          ) as handle:
+              reader = csv.DictReader(handle)
+
+              required = {
+                  "run_date",
+                  "record_type",
+                  "parameter",
+                  "value"
+              }
+
+              missing = required - set(reader.fieldnames or [])
+
+              if missing:
+                  raise RuntimeError(
+                      "Archivschema unvollständig: "
+                      + ", ".join(sorted(missing))
+                  )
+
+              for row in reader:
+                  if row.get("run_date") != run_date:
+                      continue
+
+                  if row.get("record_type") != "station":
+                      continue
+
+                  if (
+                      (row.get("parameter") or "").strip().casefold()
+                      != "sund1"
+                  ):
+                      continue
+
+                  if (row.get("value") or "").strip():
+                      valid_sund1 += 1
+
+          if valid_sund1 == 0:
+              print(
+                  "Keine gültigen SunD1-Stationswerte für den heutigen Lauf."
+              )
+              sys.exit(1)
+
+          print(f"Archiv geprüft: {archive_path}")
+          print(f"Gültige SunD1-Stationswerte: {valid_sund1:,}")
+          PY
 
       - name: Git konfigurieren
         run: |
-
           git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
-      # ------------------------------------------------------
-      # 7. GRAFIKEN COMMITTEN UND PUSHEN
-      # ------------------------------------------------------
-
-      - name: Änderungen konfliktfrei veröffentlichen
+      - name: Prognosearchiv veröffentlichen
         shell: bash
         run: |
           bash .github/scripts/publish_generated.sh \
             "DWD MOSMIX-Prognosedaten aktualisieren" \
-            "models/mosmix/output/germany/"
+            "models/mosmix/output/germany/forecast_values/"

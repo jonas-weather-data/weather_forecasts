@@ -1,3 +1,4 @@
+
 import os
 import math
 import zipfile
@@ -102,6 +103,14 @@ PARAMETERS = {
         "unit": "h",
         "aggregation": "value",
         "window_hours": 0,
+        "conversion": "seconds_to_hours"
+    },
+
+    "SunD1": {
+        "name": "Tages-Sonnenscheindauer aus stündlichen Werten",
+        "unit": "h",
+        "aggregation": "sum",
+        "window_hours": 1,
         "conversion": "seconds_to_hours"
     },
 
@@ -678,7 +687,9 @@ def process_station_day(
                     selected.append(value)
 
             # Stundenintervalle:
-            # 01:00 bis einschließlich 24:00 UTC
+            # 01:00 bis einschließlich 24:00 UTC.
+            # SunD1 wird dadurch aus den 24 Stundenwerten
+            # des betreffenden UTC-Kalendertages gebildet.
 
             else:
 
@@ -694,11 +705,12 @@ def process_station_day(
             result[parameter] = None
             continue
 
-        # RR1c:
-        # Zurückliegende Tage müssen 24 Werte besitzen.
-        # Für den aktuellen UTC-Tag gilt die Sonderbehandlung.
+        # RR1c und SunD1:
+        # Für vollständige vergangene Prognosetage müssen
+        # 24 Stundenwerte vorhanden sein.
+        # Der aktuelle UTC-Tag darf unvollständig sein.
 
-        if parameter == "RR1c":
+        if parameter in ("RR1c", "SunD1"):
 
             if (
                 len(selected) < 24
@@ -999,7 +1011,7 @@ def create_aggregate_rows(
 # BEREITS ARCHIVIERTEN MOSMIX-LAUF PRÜFEN
 # ============================================================
 
-def already_archived_run(
+def archived_run_status(
     issue_time,
     run_date
 ):
@@ -1007,25 +1019,60 @@ def already_archived_run(
     output_file = get_archive_file(run_date)
 
     if not os.path.exists(output_file):
-        return False
+        return False, False
 
     target_issue_time = pd.Timestamp(
         issue_time
     ).isoformat()
 
+    issue_found = False
+    sund1_found = False
+
     for chunk in pd.read_csv(
         output_file,
-        usecols=["issue_time"],
+        usecols=[
+            "issue_time",
+            "parameter",
+            "value"
+        ],
         dtype=str,
         encoding="utf-8",
         compression="gzip",
         chunksize=500_000
     ):
 
-        if chunk["issue_time"].eq(target_issue_time).any():
-            return True
+        matching = chunk.loc[
+            chunk["issue_time"].eq(target_issue_time)
+        ]
 
-    return False
+        if matching.empty:
+            continue
+
+        issue_found = True
+
+        sund1_rows = matching.loc[
+            matching["parameter"]
+            .fillna("")
+            .str.strip()
+            .str.casefold()
+            .eq("sund1")
+        ]
+
+        if not sund1_rows.empty:
+
+            valid_values = (
+                sund1_rows["value"]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+            )
+
+            if valid_values.ne("").any():
+
+                sund1_found = True
+                break
+
+    return issue_found, sund1_found
 
 
 # ============================================================
@@ -1175,13 +1222,29 @@ def main():
             station_data
         )
 
-        if already_archived_run(issue_time, run_date):
+        run_archived, sund1_archived = archived_run_status(
+            issue_time,
+            run_date
+        )
+
+        if run_archived and sund1_archived:
 
             log(
-                "Dieser MOSMIX-L-Lauf wurde bereits archiviert. Abbruch."
+                "Dieser MOSMIX-L-Lauf wurde bereits vollständig "
+                "inklusive SunD1 archiviert. Abbruch."
             )
 
             return
+
+        backfill_only_sund1 = run_archived
+
+        if backfill_only_sund1:
+
+            log(
+                "MOSMIX-L-Lauf existiert bereits. "
+                "Ergänze ausschließlich die bisher fehlenden "
+                "stündlich summierten SunD1-Werte."
+            )
 
         forecast_dates = get_forecast_dates(
             time_steps
@@ -1283,6 +1346,31 @@ def main():
                 "Es wurden keine Prognosedaten erzeugt."
             )
 
+        # Bei einem bereits archivierten Lauf nur SunD1 ergänzen.
+        # Alle bisherigen Modellparameter bleiben unangetastet.
+
+        if backfill_only_sund1:
+
+            all_rows = [
+                row
+                for row in all_rows
+                if row["parameter"] == "SunD1"
+            ]
+
+            valid_sund1 = sum(
+                1
+                for row in all_rows
+                if row["record_type"] == "station"
+                and row["value"] is not None
+            )
+
+            if valid_sund1 == 0:
+
+                raise RuntimeError(
+                    "Der vorhandene MOSMIX-L-Lauf konnte nicht um "
+                    "gültige SunD1-Werte ergänzt werden."
+                )
+
         # ----------------------------------------------------
         # 5. CSV ARCHIVIEREN
         # ----------------------------------------------------
@@ -1293,6 +1381,19 @@ def main():
         save_archive(
             all_rows,
             run_date
+        )
+
+        valid_sund1 = sum(
+            1
+            for row in all_rows
+            if row["record_type"] == "station"
+            and row["parameter"] == "SunD1"
+            and row["value"] is not None
+        )
+
+        log(
+            f"      Gültige stündlich summierte SunD1-Stationswerte: "
+            f"{valid_sund1:,}"
         )
 
         log("")
