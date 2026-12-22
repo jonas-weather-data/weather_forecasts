@@ -9,6 +9,7 @@ from __future__ import annotations
 import calendar
 import csv
 import gzip
+import shutil
 
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
@@ -24,6 +25,78 @@ _RASTER_ROOT = None
 
 _ORIGINAL_MAKE_OUTPUTS = forecast.make_outputs
 
+MONTHLY_OUTPUT_DIR = Path("output/images/monthly_forecast")
+
+MONTHLY_FILENAMES = {
+    "TTT": "temperatur.png",
+    "RR1c": "niederschlag.png",
+    "SunD1": "sonnenschein.png",
+}
+
+
+def copy_image(source: Path, target: Path) -> None:
+    """Kopiert ein erzeugtes Diagramm an einen weiteren Ablageort."""
+
+    if not source.is_file() or source.stat().st_size == 0:
+        raise FileNotFoundError(
+            f"Diagramm fehlt oder ist leer: {source}"
+        )
+
+    target.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    shutil.copy2(source, target)
+
+
+def copy_current_month_outputs(
+    root: Path,
+    states: list[str]
+) -> int:
+    """Kopiert die aktuellen Monatsdiagramme in die neue Struktur."""
+
+    legacy_germany = root / "output/images/latest"
+    legacy_states = (
+        root / "output/images/bundeslaender/monatsvorhersage"
+    )
+
+    new_base = root / MONTHLY_OUTPUT_DIR / "current_month"
+
+    count = 0
+
+    for area in ["Deutschland", *states]:
+
+        for parameter, config in forecast.PARAMETERS.items():
+
+            filename = MONTHLY_FILENAMES[parameter]
+
+            if area == "Deutschland":
+
+                source = legacy_germany / config["chart_file"]
+                target = new_base / "germany" / filename
+
+            else:
+
+                slug = forecast.slugify(area)
+
+                source = (
+                    legacy_states
+                    / slug
+                    / config["chart_file"]
+                )
+
+                target = (
+                    new_base
+                    / "bundeslaender"
+                    / slug
+                    / filename
+                )
+
+            copy_image(source, target)
+            count += 1
+
+    return count
 
 def next_month_bounds(as_of: date) -> tuple[date, date]:
 
@@ -675,7 +748,17 @@ def make_next_month_outputs(
         next_month_end
     )
 
-    output_base = root / "output/images/next_month"
+    output_base = (
+        root
+        / MONTHLY_OUTPUT_DIR
+        / "next_month"
+    )
+
+    # Alte Verzeichnisse als Kompatibilitätskopien beibehalten.
+    legacy_bases = [
+        root / "output/images/next_month",
+        root / "output/images/latest/next_month",
+    ]
 
     count = 0
 
@@ -683,12 +766,14 @@ def make_next_month_outputs(
 
         if area not in monthly_averages or area not in daily_averages:
             forecast.log(
-                f"WARNUNG: Keine Januar-/Folgemonatsmittelwerte für "
+                f"WARNUNG: Keine Folgemonatsmittelwerte für "
                 f"{area}; übersprungen."
             )
             continue
 
         for parameter, config in forecast.PARAMETERS.items():
+
+            filename = MONTHLY_FILENAMES[parameter]
 
             daily_values = [
                 daily_averages[area][
@@ -710,16 +795,35 @@ def make_next_month_outputs(
 
             if area == "Deutschland":
 
-                target = output_base / config["chart_file"]
+                target = (
+                    output_base
+                    / "germany"
+                    / filename
+                )
+
+                legacy_targets = [
+                    base / config["chart_file"]
+                    for base in legacy_bases
+                ]
 
             else:
+
+                slug = forecast.slugify(area)
 
                 target = (
                     output_base
                     / "bundeslaender"
-                    / forecast.slugify(area)
-                    / config["chart_file"]
+                    / slug
+                    / filename
                 )
+
+                legacy_targets = [
+                    base
+                    / "bundeslaender"
+                    / slug
+                    / config["chart_file"]
+                    for base in legacy_bases
+                ]
 
             forecast.render_chart(
                 output_path=target,
@@ -731,6 +835,10 @@ def make_next_month_outputs(
                 series=series
             )
 
+            # Bisherige URLs bleiben weiterhin bedienbar.
+            for legacy_target in legacy_targets:
+                copy_image(target, legacy_target)
+
             count += 1
 
             forecast.log(
@@ -739,6 +847,14 @@ def make_next_month_outputs(
                 f"{len(forecast.MODEL_ARCHIVES)} Modelle | "
                 f"{target.relative_to(root)}"
             )
+
+    expected = 3 * (1 + len(states))
+
+    if count != expected:
+        raise RuntimeError(
+            f"Folgemonatsdiagramme unvollständig: "
+            f"{count}/{expected} erstellt."
+        )
 
     return count
 
@@ -771,9 +887,8 @@ def make_outputs_with_next_month(
         current_month_end
     )
 
-    # Die bisherigen Monatsdiagramme erhalten ausschließlich
-    # Prognosedaten des aktuellen Monats. Dadurch können
-    # Januarwerte nicht auf den 1. Dezember springen.
+    # Bestehende Ausgabe zunächst unverändert erzeugen.
+    # Damit bleiben alle bisherigen Bild-URLs erhalten.
 
     current_count = _ORIGINAL_MAKE_OUTPUTS(
         root=root,
@@ -785,6 +900,32 @@ def make_outputs_with_next_month(
         model_daily=current_month_model_daily
     )
 
+    expected = 3 * (1 + len(states))
+
+    if current_count != expected:
+        raise RuntimeError(
+            f"Aktuelle Monatsdiagramme unvollständig: "
+            f"{current_count}/{expected} erstellt."
+        )
+
+    # Neue zentrale Ablage für den aktuellen Monat.
+    copied_count = copy_current_month_outputs(
+        root,
+        states
+    )
+
+    if copied_count != expected:
+        raise RuntimeError(
+            f"Aktuelle Monatsdiagramme unvollständig kopiert: "
+            f"{copied_count}/{expected}."
+        )
+
+    forecast.log(
+        f"Aktueller Monat: {copied_count} Diagramme in "
+        f"{MONTHLY_OUTPUT_DIR}/current_month/"
+    )
+
+    # Folgemonat ebenfalls in derselben Struktur erzeugen.
     next_count = make_next_month_outputs(
         root=root,
         as_of=as_of,
@@ -793,7 +934,8 @@ def make_outputs_with_next_month(
     )
 
     forecast.log(
-        f"Folgemonatsdiagramme: {next_count} erstellt."
+        f"Folgemonat: {next_count} Diagramme in "
+        f"{MONTHLY_OUTPUT_DIR}/next_month/"
     )
 
     return current_count
