@@ -152,7 +152,6 @@ jobs:
           bash .github/scripts/publish_generated.sh \
             "DWD-Monatsvorhersage aktualisieren" \
             "output/images/monthly_forecast/" \
-            "output/images/README.md" \
             "output/images/latest/" \
             "output/images/bundeslaender/monatsvorhersage/" \
             "output/images/next_month/"
