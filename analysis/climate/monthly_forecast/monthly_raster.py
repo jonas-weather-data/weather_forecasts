@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 from pathlib import Path
@@ -28,6 +29,20 @@ SUNSHINE_PARAMETER = "SunD1"
 SUNSHINE_HEIGHT_SCALE_M = 350.0
 
 
+def normalize_station_id(value: object) -> str:
+    """Normalisiert DWD-Stationsnummern auf fünf Stellen."""
+
+    station_id = str(value or "").strip()
+
+    if station_id.endswith(".0"):
+        station_id = station_id[:-2]
+
+    if station_id.isdigit():
+        return station_id.zfill(5)
+
+    return station_id
+
+
 class RasterInterpolator:
     """Gemeinsames Deutschlandraster mit eigenen Stationsnetzen je Parameter."""
 
@@ -37,7 +52,10 @@ class RasterInterpolator:
         station_networks: dict[str, dict[str, dict[str, str]]],
         expected_areas: list[str],
     ) -> None:
-        geometry_file = root / "data/reference/germany/gadm41_DEU_1.json"
+
+        geometry_file = (
+            root / "data/reference/germany/gadm41_DEU_1.json"
+        )
 
         if not geometry_file.is_file():
             raise FileNotFoundError(
@@ -50,6 +68,7 @@ class RasterInterpolator:
         geometries = {}
 
         for feature in geojson.get("features", []):
+
             name = str(
                 feature.get("properties", {}).get("NAME_1", "")
             ).strip()
@@ -60,7 +79,9 @@ class RasterInterpolator:
                 geometries[name] = shape(geometry)
 
         if not geometries:
-            raise ValueError("Keine Bundeslandgeometrien gefunden.")
+            raise ValueError(
+                "Keine Bundeslandgeometrien gefunden."
+            )
 
         country = unary_union(list(geometries.values()))
 
@@ -69,23 +90,38 @@ class RasterInterpolator:
         lon_start = (
             math.floor(min_lon * 10.0) / 10.0 + GRID_STEP / 2.0
         )
+
         lat_start = (
             math.floor(min_lat * 10.0) / 10.0 + GRID_STEP / 2.0
         )
 
         longitudes = np.arange(
-            lon_start, max_lon, GRID_STEP, dtype=float
-        )
-        latitudes = np.arange(
-            lat_start, max_lat, GRID_STEP, dtype=float
+            lon_start,
+            max_lon,
+            GRID_STEP,
+            dtype=float,
         )
 
-        lon_grid, lat_grid = np.meshgrid(longitudes, latitudes)
+        latitudes = np.arange(
+            lat_start,
+            max_lat,
+            GRID_STEP,
+            dtype=float,
+        )
+
+        lon_grid, lat_grid = np.meshgrid(
+            longitudes,
+            latitudes,
+        )
 
         flat_lon = lon_grid.ravel()
         flat_lat = lat_grid.ravel()
 
-        country_mask = contains_xy(country, flat_lon, flat_lat)
+        country_mask = contains_xy(
+            country,
+            flat_lon,
+            flat_lat,
+        )
 
         self.grid_lon = flat_lon[country_mask]
         self.grid_lat = flat_lat[country_mask]
@@ -97,11 +133,13 @@ class RasterInterpolator:
 
         self.area_masks = {
             "Deutschland": np.ones(
-                len(self.grid_lon), dtype=bool
+                len(self.grid_lon),
+                dtype=bool,
             )
         }
 
         for state, geometry in geometries.items():
+
             if state not in STATE_EXCLUDE:
                 self.area_masks[state] = contains_xy(
                     geometry,
@@ -137,96 +175,212 @@ class RasterInterpolator:
             self.grid_lat,
         )
 
-        grid_xy = np.column_stack((grid_x, grid_y))
+        grid_xy = np.column_stack(
+            (grid_x, grid_y)
+        )
 
-        # Höhenfläche aus allen verfügbaren Stationsnetzen aufbauen.
-        # Dadurch werden auch die zahlreichen Temperatur- und
-        # Niederschlagsstationen für die Höhenbestimmung genutzt.
+        # ---------------------------------------------------------
+        # Stationshöhen für die Sonnenschein-Höhengewichtung
+        # ---------------------------------------------------------
+
+        height_by_id = {}
+
+        # Zunächst Höhenangaben aus den übergebenen Stationsdaten
+        # übernehmen, sofern vorhanden.
         all_stations = {}
 
         for stations in station_networks.values():
             all_stations.update(stations)
 
-        elevation_ids = []
+        for station_id, station in all_stations.items():
+
+            try:
+                height = float(station["stationshoehe"])
+
+                if math.isfinite(height):
+                    height_by_id[
+                        normalize_station_id(station_id)
+                    ] = height
+
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        # Fehlende Höhen aus der zentralen Stationsdatei ergänzen.
+        height_file = (
+            root / "data/reference/germany/stations.csv"
+        )
+
+        if height_file.is_file():
+
+            try:
+                with height_file.open(
+                    "r",
+                    encoding="utf-8-sig",
+                    newline="",
+                ) as handle:
+
+                    sample = handle.read(4096)
+                    handle.seek(0)
+
+                    try:
+                        dialect = csv.Sniffer().sniff(
+                            sample,
+                            delimiters=",;\t",
+                        )
+                    except csv.Error:
+                        dialect = csv.excel
+
+                    reader = csv.DictReader(
+                        handle,
+                        dialect=dialect,
+                    )
+
+                    for row in reader:
+
+                        normalized = {
+                            str(key).strip().casefold(): value
+                            for key, value in row.items()
+                            if key is not None
+                        }
+
+                        station_id = normalize_station_id(
+                            normalized.get("station_id")
+                        )
+
+                        raw_height = normalized.get(
+                            "stationshoehe"
+                        )
+
+                        if not station_id or raw_height in (
+                            None,
+                            "",
+                        ):
+                            continue
+
+                        try:
+                            height = float(
+                                str(raw_height).strip().replace(",", ".")
+                            )
+
+                            if math.isfinite(height):
+                                height_by_id[station_id] = height
+
+                        except (TypeError, ValueError):
+                            continue
+
+            except (OSError, csv.Error, UnicodeError):
+                # Die Höhengewichtung ist optional.
+                # Ein Fehler beim Lesen darf die Monatsvorhersage
+                # nicht verhindern.
+                pass
+
+        self.station_height_by_id = height_by_id
+        self.grid_elevation = None
+
         elevation_coordinates = []
         elevations = []
 
-        for station_id in sorted(all_stations):
-            station = all_stations[station_id]
+        for station_id, station in all_stations.items():
+
+            height = height_by_id.get(
+                normalize_station_id(station_id)
+            )
+
+            if height is None:
+                continue
 
             try:
-                elevation = float(station["stationshoehe"])
                 longitude = float(station["longitude"])
                 latitude = float(station["latitude"])
+
             except (KeyError, TypeError, ValueError):
                 continue
 
             if not all(
                 math.isfinite(value)
-                for value in (elevation, longitude, latitude)
+                for value in (longitude, latitude, height)
             ):
                 continue
 
-            elevation_ids.append(station_id)
-            elevation_coordinates.append([longitude, latitude])
-            elevations.append(elevation)
-
-        if len(elevations) < NEIGHBOURS:
-            raise ValueError(
-                "Zu wenige Stationen mit gültiger Stationshöhe "
-                "für die Sonnenschein-Höhengewichtung."
+            elevation_coordinates.append(
+                [longitude, latitude]
             )
 
-        elevation_coordinates = np.asarray(
-            elevation_coordinates,
-            dtype=float,
-        )
+            elevations.append(height)
 
-        elevation_x, elevation_y = transformer.transform(
-            elevation_coordinates[:, 0],
-            elevation_coordinates[:, 1],
-        )
+        # Die Höhenfläche wird nur aufgebaut, wenn mindestens
+        # eine gültige Höhenstation vorhanden ist.
+        # Bei fehlenden Höhen bleibt die normale IDW-Rasterung aktiv.
+        if elevations:
 
-        elevation_xy = np.column_stack(
-            (elevation_x, elevation_y)
-        )
+            elevation_coordinates = np.asarray(
+                elevation_coordinates,
+                dtype=float,
+            )
 
-        elevation_tree = cKDTree(elevation_xy)
+            elevation_x, elevation_y = transformer.transform(
+                elevation_coordinates[:, 0],
+                elevation_coordinates[:, 1],
+            )
 
-        elevation_k = min(NEIGHBOURS, len(elevations))
+            elevation_xy = np.column_stack(
+                (elevation_x, elevation_y)
+            )
 
-        elevation_distances, elevation_indices = elevation_tree.query(
-            grid_xy,
-            k=elevation_k,
-            workers=-1,
-        )
+            elevation_tree = cKDTree(elevation_xy)
 
-        if elevation_k == 1:
-            elevation_distances = elevation_distances[:, np.newaxis]
-            elevation_indices = elevation_indices[:, np.newaxis]
+            elevation_k = min(
+                NEIGHBOURS,
+                len(elevations),
+            )
 
-        elevation_distances = np.maximum(
-            elevation_distances,
-            0.001,
-        )
+            elevation_distances, elevation_indices = (
+                elevation_tree.query(
+                    grid_xy,
+                    k=elevation_k,
+                    workers=-1,
+                )
+            )
 
-        elevation_weights = 1.0 / np.power(
-            elevation_distances,
-            IDW_POWER,
-        )
+            if elevation_k == 1:
 
-        elevation_weights /= elevation_weights.sum(
-            axis=1,
-            keepdims=True,
-        )
+                elevation_distances = (
+                    elevation_distances[:, np.newaxis]
+                )
 
-        elevation_values = np.asarray(elevations, dtype=float)
+                elevation_indices = (
+                    elevation_indices[:, np.newaxis]
+                )
 
-        # Geschätzte Geländehöhe jedes Rasterpunkts.
-        self.grid_elevation = np.sum(
-            elevation_values[elevation_indices] * elevation_weights,
-            axis=1,
-        )
+            elevation_distances = np.maximum(
+                elevation_distances,
+                0.001,
+            )
+
+            elevation_weights = 1.0 / np.power(
+                elevation_distances,
+                IDW_POWER,
+            )
+
+            elevation_weights /= elevation_weights.sum(
+                axis=1,
+                keepdims=True,
+            )
+
+            elevation_values = np.asarray(
+                elevations,
+                dtype=float,
+            )
+
+            self.grid_elevation = np.sum(
+                elevation_values[elevation_indices]
+                * elevation_weights,
+                axis=1,
+            )
+
+        # ---------------------------------------------------------
+        # Stationsnetze und IDW-Gewichte je Parameter
+        # ---------------------------------------------------------
 
         self.networks = {}
         self.mean_nearest_distance_km = {}
@@ -262,7 +416,10 @@ class RasterInterpolator:
 
             tree = cKDTree(station_xy)
 
-            k = min(NEIGHBOURS, len(station_ids))
+            k = min(
+                NEIGHBOURS,
+                len(station_ids),
+            )
 
             distances, indices = tree.query(
                 grid_xy,
@@ -271,10 +428,14 @@ class RasterInterpolator:
             )
 
             if k == 1:
+
                 distances = distances[:, np.newaxis]
                 indices = indices[:, np.newaxis]
 
-            distances = np.maximum(distances, 0.001)
+            distances = np.maximum(
+                distances,
+                0.001,
+            )
 
             weights = 1.0 / np.power(
                 distances,
@@ -284,27 +445,33 @@ class RasterInterpolator:
             exact = distances[:, 0] <= 1.0
 
             if np.any(exact):
+
                 weights[exact, :] = 0.0
                 weights[exact, 0] = 1.0
 
-            # Zusätzliche Höhengewichtung ausschließlich für SunD1.
-            if parameter == SUNSHINE_PARAMETER:
+            # -----------------------------------------------------
+            # Zusätzliche Höhengewichtung ausschließlich für SunD1
+            # -----------------------------------------------------
 
-                station_elevations = np.full(
-                    len(station_ids),
-                    np.nan,
+            if (
+                parameter == SUNSHINE_PARAMETER
+                and self.grid_elevation is not None
+            ):
+
+                station_elevations = np.asarray(
+                    [
+                        height_by_id.get(
+                            normalize_station_id(sid),
+                            np.nan,
+                        )
+                        for sid in station_ids
+                    ],
                     dtype=float,
                 )
 
-                for index, station_id in enumerate(station_ids):
-                    try:
-                        station_elevations[index] = float(
-                            stations[station_id]["stationshoehe"]
-                        )
-                    except (KeyError, TypeError, ValueError):
-                        continue
-
-                neighbour_elevations = station_elevations[indices]
+                neighbour_elevations = station_elevations[
+                    indices
+                ]
 
                 valid_elevations = np.isfinite(
                     neighbour_elevations
@@ -312,18 +479,21 @@ class RasterInterpolator:
 
                 height_difference = np.where(
                     valid_elevations,
-                    neighbour_elevations - self.grid_elevation[:, np.newaxis],
+                    neighbour_elevations
+                    - self.grid_elevation[:, np.newaxis],
                     0.0,
                 )
 
                 height_weights = np.exp(
                     -0.5
                     * np.square(
-                        height_difference / SUNSHINE_HEIGHT_SCALE_M
+                        height_difference
+                        / SUNSHINE_HEIGHT_SCALE_M
                     )
                 )
 
-                # Stationen ohne Höhenangabe behalten ihr Distanzgewicht.
+                # Stationen ohne Höhenangabe behalten
+                # ihr bisheriges Distanzgewicht.
                 height_weights = np.where(
                     valid_elevations,
                     height_weights,
@@ -334,6 +504,7 @@ class RasterInterpolator:
 
                 # Exakte Stationspositionen bleiben unverändert.
                 if np.any(exact):
+
                     weights[exact, :] = 0.0
                     weights[exact, 0] = 1.0
 
@@ -400,11 +571,15 @@ class RasterInterpolator:
             neighbour_indices
         ]
 
-        valid = np.isfinite(neighbour_values)
+        valid = np.isfinite(
+            neighbour_values
+        )
 
         effective_weights = base_weights * valid
 
-        weight_sum = effective_weights.sum(axis=1)
+        weight_sum = effective_weights.sum(
+            axis=1
+        )
 
         numerator = np.nansum(
             neighbour_values * effective_weights,
