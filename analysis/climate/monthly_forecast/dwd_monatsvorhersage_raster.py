@@ -11,7 +11,7 @@ import csv
 import gzip
 
 from collections import defaultdict
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 import dwd_monatsvorhersage as forecast
