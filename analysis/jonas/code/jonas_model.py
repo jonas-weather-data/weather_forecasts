@@ -47,11 +47,14 @@ import csv
 import gzip
 import json
 import math
+import multiprocessing
+import os
 import re
 import sys
 import time as time_module
 import warnings
-from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from collections import Counter, defaultdict, OrderedDict
 from itertools import groupby as itertools_groupby
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -59,6 +62,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+from PIL import Image, ImageDraw, ImageFont
 
 import matplotlib
 matplotlib.use("Agg")
@@ -73,7 +77,11 @@ import geopandas as gpd
 from scipy.spatial import cKDTree
 from pyproj import Transformer
 from shapely.ops import unary_union
-from shapely import vectorized
+try:
+    from shapely import contains_xy as shapely_contains_xy
+except ImportError:
+    from shapely import vectorized
+    shapely_contains_xy = vectorized.contains
 
 
 # ============================================================================
@@ -1591,15 +1599,32 @@ def save_forecast_archive(result_df: pd.DataFrame, run_timestamp: datetime) -> P
 # DEUTSCHLANDKARTEN – Layout und Farbcodierung wie in den Modellkarten
 # ============================================================================
 
+_MAP_CMAP_CACHE: dict[str, LinearSegmentedColormap] = {}
+_MAP_NORM_CACHE: dict[str, Normalize] = {}
+_MAP_GRID_CACHE: dict[tuple, dict] = {}
+_MAP_STATION_PROJECTION_CACHE: dict[tuple, np.ndarray] = {}
+_MAP_NEIGHBOR_CACHE: OrderedDict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
+_MAP_LABEL_POSITION_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
+_MAP_WORKER_GERMANY: gpd.GeoDataFrame | None = None
+
+
 def get_cmap(parameter: str) -> LinearSegmentedColormap:
-    return LinearSegmentedColormap.from_list(
-        parameter, PLOT_STYLES[parameter]["colors"]
-    )
+    cmap = _MAP_CMAP_CACHE.get(parameter)
+    if cmap is None:
+        cmap = LinearSegmentedColormap.from_list(
+            parameter, PLOT_STYLES[parameter]["colors"]
+        )
+        _MAP_CMAP_CACHE[parameter] = cmap
+    return cmap
 
 
 def get_norm(parameter: str) -> Normalize:
-    style = PLOT_STYLES[parameter]
-    return Normalize(vmin=style["vmin"], vmax=style["vmax"], clip=True)
+    norm = _MAP_NORM_CACHE.get(parameter)
+    if norm is None:
+        style = PLOT_STYLES[parameter]
+        norm = Normalize(vmin=style["vmin"], vmax=style["vmax"], clip=True)
+        _MAP_NORM_CACHE[parameter] = norm
+    return norm
 
 
 def format_value(value: object) -> str:
@@ -1644,6 +1669,67 @@ def create_map_geodata(
     return gpd.GeoDataFrame(data, geometry=geometry, crs="EPSG:4326")
 
 
+def _get_map_grid(
+    germany: gpd.GeoDataFrame,
+    resolution_x: int,
+    resolution_y: int,
+) -> dict:
+    bounds = tuple(float(value) for value in germany.total_bounds)
+    key = (str(germany.crs), bounds, resolution_x, resolution_y)
+    cached = _MAP_GRID_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    xmin, ymin, xmax, ymax = bounds
+    x_values = np.linspace(xmin, xmax, resolution_x)
+    y_values = np.linspace(ymin, ymax, resolution_y)
+    grid_x, grid_y = np.meshgrid(x_values, y_values)
+
+    transformer = Transformer.from_crs(
+        germany.crs,
+        "EPSG:3035",
+        always_xy=True,
+    )
+    projected_x, projected_y = transformer.transform(grid_x, grid_y)
+    grid_coordinates = np.column_stack(
+        (projected_x.ravel(), projected_y.ravel())
+    )
+
+    # Die Deutschlandmaske ist für alle Parameter und Prognosetage identisch.
+    germany_geometry = unary_union(germany.geometry)
+    inside = shapely_contains_xy(germany_geometry, grid_x, grid_y)
+
+    cached = {
+        "grid_x": grid_x,
+        "grid_y": grid_y,
+        "grid_coordinates": grid_coordinates,
+        "inside": inside,
+        "transformer": transformer,
+    }
+    _MAP_GRID_CACHE[key] = cached
+    return cached
+
+
+def _get_projected_station_coordinates(
+    gdf: gpd.GeoDataFrame,
+    transformer: Transformer,
+) -> tuple[np.ndarray, tuple]:
+    coordinates = np.column_stack((
+        gdf.geometry.x.to_numpy(dtype=float),
+        gdf.geometry.y.to_numpy(dtype=float),
+    ))
+    # Die Bytes bilden eine eindeutige, kompakte Kennung der Stationsgeometrien.
+    geometry_key = (str(gdf.crs), coordinates.shape, coordinates.tobytes())
+    projected = _MAP_STATION_PROJECTION_CACHE.get(geometry_key)
+    if projected is None:
+        station_x, station_y = transformer.transform(
+            coordinates[:, 0], coordinates[:, 1]
+        )
+        projected = np.column_stack((station_x, station_y))
+        _MAP_STATION_PROJECTION_CACHE[geometry_key] = projected
+    return projected, geometry_key
+
+
 def interpolate(
     germany: gpd.GeoDataFrame,
     gdf: gpd.GeoDataFrame,
@@ -1653,73 +1739,116 @@ def interpolate(
     neighbors: int = 8,
     power: float = 2.0,
 ):
-    valid = gdf[gdf[parameter].notna()].copy()
-    if len(valid) < 3:
+    values_all = pd.to_numeric(gdf[parameter], errors="coerce").to_numpy(dtype=float)
+    valid_mask = np.isfinite(values_all)
+    valid_positions = np.flatnonzero(valid_mask)
+    if len(valid_positions) < 3:
         return None
 
-    transformer = Transformer.from_crs(gdf.crs, "EPSG:3035", always_xy=True)
-    station_x, station_y = transformer.transform(
-        valid.geometry.x.to_numpy(), valid.geometry.y.to_numpy()
+    grid = _get_map_grid(germany, resolution_x, resolution_y)
+    projected_stations, geometry_key = _get_projected_station_coordinates(
+        gdf,
+        grid["transformer"],
     )
-    station_coordinates = np.column_stack((station_x, station_y))
-    station_values = valid[parameter].to_numpy(dtype=float)
 
-    xmin, ymin, xmax, ymax = germany.total_bounds
-    x_values = np.linspace(xmin, xmax, resolution_x)
-    y_values = np.linspace(ymin, ymax, resolution_y)
-    grid_x, grid_y = np.meshgrid(x_values, y_values)
-    projected_x, projected_y = transformer.transform(grid_x, grid_y)
-    grid_coordinates = np.column_stack((projected_x.ravel(), projected_y.ravel()))
+    k = min(neighbors, len(valid_positions))
+    neighbor_key = (
+        geometry_key,
+        valid_positions.tobytes(),
+        resolution_x,
+        resolution_y,
+        k,
+        float(power),
+    )
+    cached_neighbors = _MAP_NEIGHBOR_CACHE.get(neighbor_key)
 
-    tree = cKDTree(station_coordinates)
-    k = min(neighbors, len(valid))
-    distances, indices = tree.query(grid_coordinates, k=k)
-    if k == 1:
-        distances = distances[:, None]
-        indices = indices[:, None]
-    weights = 1.0 / np.maximum(distances, 0.001) ** power
-    exact = distances[:, 0] < 0.001
-    interpolated = np.sum(weights * station_values[indices], axis=1) / np.sum(weights, axis=1)
+    if cached_neighbors is None:
+        tree = cKDTree(projected_stations[valid_positions])
+        distances, indices = tree.query(
+            grid["grid_coordinates"],
+            k=k,
+        )
+        if k == 1:
+            distances = distances[:, None]
+            indices = indices[:, None]
+
+        weights = 1.0 / np.maximum(distances, 0.001) ** power
+        exact = distances[:, 0] < 0.001
+        cached_neighbors = (indices, weights, exact)
+        _MAP_NEIGHBOR_CACHE[neighbor_key] = cached_neighbors
+        _MAP_NEIGHBOR_CACHE.move_to_end(neighbor_key)
+        # Beschränkt den Speicher auch dann, wenn sich die Gültigkeitsmasken
+        # einzelner Parameter oder Tage unterscheiden.
+        while len(_MAP_NEIGHBOR_CACHE) > 4:
+            _MAP_NEIGHBOR_CACHE.popitem(last=False)
+    else:
+        _MAP_NEIGHBOR_CACHE.move_to_end(neighbor_key)
+
+    indices, weights, exact = cached_neighbors
+    station_values = values_all[valid_positions]
+    interpolated = np.sum(
+        weights * station_values[indices],
+        axis=1,
+    ) / np.sum(weights, axis=1)
     interpolated[exact] = station_values[indices[exact, 0]]
-    interpolated = interpolated.reshape(grid_x.shape)
+    interpolated = interpolated.reshape(grid["grid_x"].shape)
+    interpolated = np.ma.masked_where(~grid["inside"], interpolated)
 
-    geometry = unary_union(germany.geometry)
-    inside = vectorized.contains(geometry, grid_x, grid_y)
-    interpolated = np.ma.masked_where(~inside, interpolated)
-    return grid_x, grid_y, interpolated
-
+    return grid["grid_x"], grid["grid_y"], interpolated
 
 def calculate_label_positions(ax, gdf: gpd.GeoDataFrame, min_distance: float = 24, iterations: int = 7):
     if gdf.empty:
         return {}
-    xy = ax.transData.transform([(point.x, point.y) for point in gdf.geometry])
-    positions = xy.copy()
-    for _ in range(iterations):
-        moved = False
-        for i in range(len(positions)):
-            for j in range(i + 1, len(positions)):
-                dx = positions[i][0] - positions[j][0]
-                dy = positions[i][1] - positions[j][1]
-                distance_sq = dx * dx + dy * dy
-                if distance_sq >= min_distance ** 2:
-                    continue
-                if distance_sq < 0.01:
-                    dx, dy, distance_sq = 1.0, 0.0, 1.0
-                distance = math.sqrt(distance_sq)
-                push = (min_distance - distance) * 0.55
-                positions[i][0] += dx / distance * push
-                positions[i][1] += dy / distance * push
-                positions[j][0] -= dx / distance * push
-                positions[j][1] -= dy / distance * push
-                moved = True
-        if not moved:
-            break
-    inverse = ax.transData.inverted()
-    return {
-        index: inverse.transform(position)
-        for index, position in zip(gdf.index, positions)
-    }
 
+    coordinates = np.column_stack((
+        gdf.geometry.x.to_numpy(dtype=float),
+        gdf.geometry.y.to_numpy(dtype=float),
+    ))
+    transform_matrix = ax.transData.get_affine().get_matrix()
+    cache_key = (
+        coordinates.tobytes(),
+        transform_matrix.tobytes(),
+        float(min_distance),
+        int(iterations),
+    )
+
+    cached_positions = _MAP_LABEL_POSITION_CACHE.get(cache_key)
+    if cached_positions is None:
+        positions = ax.transData.transform(coordinates)
+        positions = positions.copy()
+        for _ in range(iterations):
+            moved = False
+            for i in range(len(positions)):
+                for j in range(i + 1, len(positions)):
+                    dx = positions[i][0] - positions[j][0]
+                    dy = positions[i][1] - positions[j][1]
+                    distance_sq = dx * dx + dy * dy
+                    if distance_sq >= min_distance ** 2:
+                        continue
+                    if distance_sq < 0.01:
+                        dx, dy, distance_sq = 1.0, 0.0, 1.0
+                    distance = math.sqrt(distance_sq)
+                    push = (min_distance - distance) * 0.55
+                    positions[i][0] += dx / distance * push
+                    positions[i][1] += dy / distance * push
+                    positions[j][0] -= dx / distance * push
+                    positions[j][1] -= dy / distance * push
+                    moved = True
+            if not moved:
+                break
+
+        cached_positions = ax.transData.inverted().transform(positions)
+        _MAP_LABEL_POSITION_CACHE[cache_key] = cached_positions
+        _MAP_LABEL_POSITION_CACHE.move_to_end(cache_key)
+        while len(_MAP_LABEL_POSITION_CACHE) > 8:
+            _MAP_LABEL_POSITION_CACHE.popitem(last=False)
+    else:
+        _MAP_LABEL_POSITION_CACHE.move_to_end(cache_key)
+
+    return {
+        index: position
+        for index, position in zip(gdf.index, cached_positions)
+    }
 
 def calculate_statistics(gdf: gpd.GeoDataFrame, parameter: str):
     rows = []
@@ -1838,7 +1967,9 @@ def plot_map(
     forecast_start: datetime,
 ) -> None:
     log(f"Erstelle Deutschlandkarte: {output_file.name}")
-    gdf = gdf.to_crs(germany.crs).copy()
+    if gdf.crs != germany.crs:
+        gdf = gdf.to_crs(germany.crs)
+    gdf = gdf.copy()
     gdf[parameter] = pd.to_numeric(gdf["value"], errors="coerce")
     state_df, germany_stats = calculate_statistics(gdf, parameter)
     cmap = get_cmap(parameter)
@@ -1866,9 +1997,27 @@ def plot_map(
     interpolation = interpolate(germany, gdf, parameter)
     if interpolation is not None:
         grid_x, grid_y, values = interpolation
-        ax.pcolormesh(
-            grid_x, grid_y, values, cmap=cmap, norm=norm,
-            shading="auto", alpha=0.96, zorder=2
+        # Das IDW-Ergebnis liegt auf einem regelmäßigen Raster. Eine
+        # AxesImage rendert dieses Raster deutlich schneller als 200.000
+        # einzelne QuadMesh-Zellen und bildet dieselben Zellgrenzen ab.
+        cell_width = grid_x[0, 1] - grid_x[0, 0]
+        cell_height = grid_y[1, 0] - grid_y[0, 0]
+        raster_extent = (
+            grid_x[0, 0] - cell_width / 2,
+            grid_x[0, -1] + cell_width / 2,
+            grid_y[0, 0] - cell_height / 2,
+            grid_y[-1, 0] + cell_height / 2,
+        )
+        ax.imshow(
+            values,
+            extent=raster_extent,
+            origin="lower",
+            cmap=cmap,
+            norm=norm,
+            interpolation="nearest",
+            alpha=0.96,
+            aspect=ax.get_aspect(),
+            zorder=2,
         )
         germany.boundary.plot(ax=ax, color="#555555", linewidth=0.55, zorder=4)
 
@@ -1912,6 +2061,36 @@ def plot_map(
     log(f"Fertig: {output_file}")
 
 
+def _init_map_worker(germany: gpd.GeoDataFrame) -> None:
+    global _MAP_WORKER_GERMANY
+    _MAP_WORKER_GERMANY = germany
+
+
+def _render_map_task(task: tuple) -> int:
+    if _MAP_WORKER_GERMANY is None:
+        raise RuntimeError("Karten-Worker wurde nicht initialisiert.")
+    (
+        gdf,
+        parameter,
+        forecast_date,
+        run_timestamp,
+        created_at,
+        output_file,
+        forecast_start,
+    ) = task
+    plot_map(
+        _MAP_WORKER_GERMANY,
+        gdf,
+        parameter,
+        forecast_date,
+        run_timestamp,
+        created_at,
+        output_file,
+        forecast_start,
+    )
+    return 1
+
+
 def create_all_maps(
     germany: gpd.GeoDataFrame,
     station_forecasts: pd.DataFrame,
@@ -1920,21 +2099,71 @@ def create_all_maps(
     MAP_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     created_at = datetime.now(LOCAL_TZ).replace(tzinfo=None)
     forecast_dates = sorted(station_forecasts["forecast_date"].unique())
-    station_rows = station_forecasts[station_forecasts["record_type"] == "station"].copy()
-    created = 0
+    station_rows = station_forecasts[
+        station_forecasts["record_type"] == "station"
+    ].copy()
+    tasks = []
 
     for day_number, forecast_date in enumerate(forecast_dates, start=1):
         log(f"\nJONAS-KARTEN – PROGNOSETAG {day_number}: {forecast_date}")
         forecast_start = run_timestamp + timedelta(days=day_number - 1)
         for parameter in REQUESTED_PARAMETERS:
             gdf = create_map_geodata(station_rows, forecast_date, parameter)
-            output_file = MAP_OUTPUT_DIR / f"{MAP_NAMES[parameter]}_tag{day_number}.png"
+            output_file = MAP_OUTPUT_DIR / (
+                f"{MAP_NAMES[parameter]}_tag{day_number}.png"
+            )
+            tasks.append((
+                gdf,
+                parameter,
+                forecast_date,
+                run_timestamp,
+                created_at,
+                output_file,
+                forecast_start,
+            ))
+
+    if not tasks:
+        return 0
+
+    # Matplotlib ist nicht threadsicher. Die Karten werden deshalb mit genau
+    # zwei getrennten Prozessen erstellt. Unter Windows bleibt es beim
+    # sequenziellen Pfad, damit kein unnötiges Spawn-/Pickle-Overhead entsteht.
+    if os.name == "posix" and len(tasks) > 1:
+        context = multiprocessing.get_context("fork")
+        with ProcessPoolExecutor(
+            max_workers=2,
+            mp_context=context,
+            initializer=_init_map_worker,
+            initargs=(germany,),
+        ) as executor:
+            for _ in executor.map(_render_map_task, tasks, chunksize=1):
+                pass
+        created = len(tasks)
+    else:
+        created = 0
+        for task in tasks:
+            (
+                gdf,
+                parameter,
+                forecast_date,
+                timestamp,
+                creation_time,
+                output_file,
+                forecast_start,
+            ) = task
             plot_map(
-                germany, gdf, parameter, forecast_date,
-                run_timestamp, created_at, output_file, forecast_start,
+                germany,
+                gdf,
+                parameter,
+                forecast_date,
+                timestamp,
+                creation_time,
+                output_file,
+                forecast_start,
             )
             created += 1
 
+    log(f"Deutschlandkarten erstellt: {created}")
     return created
 
 
@@ -2094,16 +2323,25 @@ def safe_filename(value: object) -> str:
     return text or "station"
 
 
-def create_all_meteograms(
+_METEOGRAM_WORKER_STATIONS = None
+_METEOGRAM_WORKER_MODEL_BY_STATION = None
+_METEOGRAM_WORKER_JONAS_BY_STATION = None
+_METEOGRAM_WORKER_RUN_TIMESTAMP = None
+
+
+def _init_meteogram_worker(
     stations: pd.DataFrame,
     model_forecasts: pd.DataFrame,
     jonas_forecasts: pd.DataFrame,
     run_timestamp: datetime,
-) -> int:
-    METEOGRAM_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    # Modellwerte einmal nach Station gruppieren. Ein erneuter Filter über die
-    # gesamte Modelltabelle für jede der 448 Stationen ist unnötig teuer.
-    model_by_station = {
+) -> None:
+    global _METEOGRAM_WORKER_STATIONS
+    global _METEOGRAM_WORKER_MODEL_BY_STATION
+    global _METEOGRAM_WORKER_JONAS_BY_STATION
+    global _METEOGRAM_WORKER_RUN_TIMESTAMP
+
+    _METEOGRAM_WORKER_STATIONS = stations.set_index("station_id")
+    _METEOGRAM_WORKER_MODEL_BY_STATION = {
         station_id: station_rows
         for station_id, station_rows in model_forecasts.groupby(
             "station_id",
@@ -2112,26 +2350,116 @@ def create_all_meteograms(
     }
     jonas_station_rows = jonas_forecasts[
         jonas_forecasts["record_type"] == "station"
-    ].copy()
-    station_lookup = stations.set_index("station_id")
-    created = 0
+    ]
+    _METEOGRAM_WORKER_JONAS_BY_STATION = {
+        station_id: station_rows
+        for station_id, station_rows in jonas_station_rows.groupby(
+            "station_id",
+            sort=False,
+        )
+    }
+    _METEOGRAM_WORKER_RUN_TIMESTAMP = run_timestamp
 
-    for station_id, jonas_data in jonas_station_rows.groupby("station_id", sort=True):
-        station = station_lookup.loc[station_id]
-        model_data = model_by_station.get(station_id)
-        if model_data is None or model_data.empty:
+
+def _render_meteogram_batch(station_ids: list) -> int:
+    if (
+        _METEOGRAM_WORKER_STATIONS is None
+        or _METEOGRAM_WORKER_MODEL_BY_STATION is None
+        or _METEOGRAM_WORKER_JONAS_BY_STATION is None
+        or _METEOGRAM_WORKER_RUN_TIMESTAMP is None
+    ):
+        raise RuntimeError("Meteogramm-Worker wurde nicht initialisiert.")
+
+    created = 0
+    for station_id in station_ids:
+        if station_id not in _METEOGRAM_WORKER_STATIONS.index:
             continue
-        filename = f"jonas_meteogramm_{station_id}_{safe_filename(station['name'])}.png"
+        station = _METEOGRAM_WORKER_STATIONS.loc[station_id]
+        model_data = _METEOGRAM_WORKER_MODEL_BY_STATION.get(station_id)
+        jonas_data = _METEOGRAM_WORKER_JONAS_BY_STATION.get(station_id)
+        if model_data is None or model_data.empty or jonas_data is None:
+            continue
+
+        filename = (
+            f"jonas_meteogramm_{station_id}_"
+            f"{safe_filename(station['name'])}.png"
+        )
         plot_station_meteogram(
             station,
             model_data,
             jonas_data,
             METEOGRAM_OUTPUT_DIR / filename,
-            run_timestamp,
+            _METEOGRAM_WORKER_RUN_TIMESTAMP,
         )
         created += 1
-        if created % 50 == 0:
-            log(f"  {created} Stationsmeteogramme erstellt.")
+    return created
+
+
+def create_all_meteograms(
+    stations: pd.DataFrame,
+    model_forecasts: pd.DataFrame,
+    jonas_forecasts: pd.DataFrame,
+    run_timestamp: datetime,
+) -> int:
+    METEOGRAM_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    jonas_station_rows = jonas_forecasts[
+        jonas_forecasts["record_type"] == "station"
+    ]
+    station_ids = sorted(jonas_station_rows["station_id"].dropna().unique())
+    if not station_ids:
+        log("Stationsmeteogramme erstellt: 0")
+        return 0
+
+    # Die Bildausgabe ist jetzt Pillow-basiert und threadsicher. Zwei Prozesse
+    # teilen die Stations-/Modelltabellen unter Linux per Copy-on-Write und
+    # erzeugen jeweils die Hälfte der Stationsbilder.
+    if os.name == "posix" and len(station_ids) > 1:
+        midpoint = (len(station_ids) + 1) // 2
+        batches = [station_ids[:midpoint], station_ids[midpoint:]]
+        batches = [batch for batch in batches if batch]
+        context = multiprocessing.get_context("fork")
+        with ProcessPoolExecutor(
+            max_workers=2,
+            mp_context=context,
+            initializer=_init_meteogram_worker,
+            initargs=(stations, model_forecasts, jonas_forecasts, run_timestamp),
+        ) as executor:
+            counts = list(executor.map(_render_meteogram_batch, batches))
+        created = sum(counts)
+    else:
+        model_by_station = {
+            station_id: station_rows
+            for station_id, station_rows in model_forecasts.groupby(
+                "station_id",
+                sort=False,
+            )
+        }
+        station_lookup = stations.set_index("station_id")
+        created = 0
+        for station_id, jonas_data in jonas_station_rows.groupby(
+            "station_id",
+            sort=True,
+        ):
+            if station_id not in station_lookup.index:
+                continue
+            station = station_lookup.loc[station_id]
+            model_data = model_by_station.get(station_id)
+            if model_data is None or model_data.empty:
+                continue
+            filename = (
+                f"jonas_meteogramm_{station_id}_"
+                f"{safe_filename(station['name'])}.png"
+            )
+            plot_station_meteogram(
+                station,
+                model_data,
+                jonas_data,
+                METEOGRAM_OUTPUT_DIR / filename,
+                run_timestamp,
+            )
+            created += 1
+            if created % 50 == 0:
+                log(f"  {created} Stationsmeteogramme erstellt.")
 
     log(f"Stationsmeteogramme erstellt: {created}")
     return created
@@ -3384,6 +3712,41 @@ def calculate_jonas_forecasts(
 # STATIONSMETEOGRAMME – TABELLENFORM
 # ============================================================================
 
+_PIL_FONT_CACHE: dict[tuple[int, bool], ImageFont.FreeTypeFont] = {}
+
+
+def _get_meteogram_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+    key = (int(size), bool(bold))
+    cached = _PIL_FONT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    filename = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    candidates = [
+        Path(matplotlib.get_data_path()) / "fonts" / "ttf" / filename,
+        Path("/usr/share/fonts/truetype/dejavu") / filename,
+        Path("/usr/share/fonts/dejavu") / filename,
+        Path("C:/Windows/Fonts") / ("arialbd.ttf" if bold else "arial.ttf"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            font = ImageFont.truetype(str(candidate), size=size)
+            _PIL_FONT_CACHE[key] = font
+            return font
+
+    # Pillow kann bei fehlender Systemschrift auf die eingebaute Bitmap-Schrift
+    # zurückfallen; in der normalen GitHub- und Matplotlib-Umgebung wird oben
+    # DejaVu Sans gefunden.
+    font = ImageFont.load_default()
+    _PIL_FONT_CACHE[key] = font
+    return font
+
+
+def _meteogram_value_text(value: object) -> str:
+    number = parse_number(value)
+    return "–" if number is None else f"{number:.1f}".replace(".", ",")
+
+
 def plot_station_meteogram(
     station: pd.Series,
     station_model_data: pd.DataFrame,
@@ -3391,7 +3754,7 @@ def plot_station_meteogram(
     output_file: Path,
     run_timestamp: datetime,
 ) -> None:
-    """Tabellarischer Modellvergleich für TX, TN, TG und TT."""
+    """Schnelle tabellarische Darstellung mit Pillow statt Matplotlib-Tabellen."""
     parameters = [
         ("TX", "TX", "Tageshöchsttemperatur", "°C"),
         ("TN", "TN", "Tagestiefsttemperatur", "°C"),
@@ -3399,241 +3762,180 @@ def plot_station_meteogram(
         ("TT", "TTT", "Tagesmitteltemperatur", "°C"),
     ]
 
-    dates = sorted(
-        station_jonas_data["forecast_date"].unique()
-    )
-
+    dates = sorted(station_jonas_data["forecast_date"].unique())
     if not dates:
         return
 
-    station_id = station.get(
-        "station_id",
-        station.name,
-    )
-
-    height = pd.to_numeric(
-        station.get("stationshoehe"),
-        errors="coerce",
-    )
-
+    station_id = station.get("station_id", station.name)
+    height = pd.to_numeric(station.get("stationshoehe"), errors="coerce")
     height_text = (
         f"{height:.0f} m ü. NHN"
         if pd.notna(height)
         else "Höhe unbekannt"
     )
 
-    fig, axes = plt.subplots(
-        2,
-        2,
-        figsize=(19.2, 11.0),
-        dpi=110,
+    # Etwa 57 % der bisherigen Pixelzahl bei identischem Seitenverhältnis.
+    # Das vermeidet einen Großteil der PNG-Arbeit und bleibt forumstauglich.
+    image = Image.new("RGB", (1600, 916), "white")
+    draw = ImageDraw.Draw(image)
+
+    title_font = _get_meteogram_font(21, bold=True)
+    subtitle_font = _get_meteogram_font(12)
+    panel_title_font = _get_meteogram_font(13, bold=True)
+    header_font = _get_meteogram_font(7, bold=True)
+    value_font = _get_meteogram_font(9)
+    date_font = _get_meteogram_font(9, bold=True)
+    footer_font = _get_meteogram_font(10)
+
+    title = f"JONAS – {station['name']}"
+    draw.text(
+        (800, 13),
+        title,
+        font=title_font,
+        fill="#263445",
+        anchor="mt",
+    )
+    subtitle = (
+        f"{station['bundesland']}  |  DWD-Station {station_id}  |  "
+        f"{height_text}  |  Prognoselauf "
+        f"{run_timestamp.strftime('%d.%m.%Y %H:%M')} UTC"
+    )
+    draw.text(
+        (800, 47),
+        subtitle,
+        font=subtitle_font,
+        fill="#687586",
+        anchor="mt",
     )
 
-    fig.suptitle(
-        f"JONAS – {station['name']}",
-        fontsize=17,
-        fontweight="bold",
-        color="#263445",
-        y=0.985,
-    )
+    column_labels = ["Datum"] + [
+        MODEL_LABELS[model] for model in MODEL_ORDER
+    ] + ["JONAS"]
+    model_column_widths = [64 if model == "dmi-harmonie" else 52 for model in MODEL_ORDER]
+    column_widths = [65] + model_column_widths + [73]
+    table_width = sum(column_widths)
+    panel_width = 744
+    panel_x_positions = [40, 816]
+    panel_y_positions = [82, 472]
+    row_height = 20
+    table_top_offset = 29
+    last_column = len(column_labels) - 1
 
-    fig.text(
-        0.5,
-        0.958,
-        (
-            f"{station['bundesland']}  |  "
-            f"DWD-Station {station_id}  |  "
-            f"{height_text}  |  "
-            f"Prognoselauf "
-            f"{run_timestamp.strftime('%d.%m.%Y %H:%M')} UTC"
-        ),
-        ha="center",
-        va="top",
-        fontsize=9,
-        color="#687586",
-    )
-
-    column_labels = (
-        ["Datum"]
-        + [
-            MODEL_LABELS[model]
-            for model in MODEL_ORDER
-        ]
-        + ["JONAS"]
-    )
-
-    for axis_index, (
+    # Nur die vier Tabellen wie bisher; Modelle und JONAS bleiben unverändert.
+    for panel_index, (
         display_parameter,
         archive_parameter,
         description,
         unit,
     ) in enumerate(parameters):
-        ax = axes.ravel()[axis_index]
-        ax.axis("off")
+        panel_x = panel_x_positions[panel_index % 2]
+        panel_y = panel_y_positions[panel_index // 2]
+        table_x = panel_x + (panel_width - table_width) // 2
+        table_y = panel_y + table_top_offset
+
+        panel_title = f"{display_parameter} – {description} ({unit})"
+        draw.text(
+            (panel_x + panel_width // 2, panel_y + 1),
+            panel_title,
+            font=panel_title_font,
+            fill="#344054",
+            anchor="mt",
+        )
 
         model_parameter = station_model_data[
             station_model_data["parameter"] == archive_parameter
         ]
-
         jonas_parameter = station_jonas_data[
             station_jonas_data["parameter"] == archive_parameter
         ]
 
-        model_values = {}
-
-        for row in model_parameter.itertuples(index=False):
-            model_values[
-                (
-                    str(row.forecast_date),
-                    str(row.modell),
-                )
-            ] = row.value
-
-        jonas_values = {}
-
-        for row in jonas_parameter.itertuples(index=False):
-            jonas_values[
-                str(row.forecast_date)
-            ] = row.prognose_jonas
+        model_values = {
+            (str(row.forecast_date), str(row.modell)): row.value
+            for row in model_parameter.itertuples(index=False)
+        }
+        jonas_values = {
+            str(row.forecast_date): row.prognose_jonas
+            for row in jonas_parameter.itertuples(index=False)
+        }
 
         table_rows = []
-
         for forecast_date in dates:
-            values = [
-                pd.to_datetime(
-                    forecast_date
-                ).strftime("%d.%m.")
-            ]
-
+            date_key = str(forecast_date)
+            values = [pd.to_datetime(forecast_date).strftime("%d.%m.")]
             for model in MODEL_ORDER:
-                value = parse_number(
-                    model_values.get(
-                        (
-                            str(forecast_date),
-                            model,
-                        )
-                    )
-                )
-
-                values.append(
-                    "–"
-                    if value is None
-                    else f"{value:.1f}".replace(".", ",")
-                )
-
-            jonas_value = parse_number(
-                jonas_values.get(
-                    str(forecast_date)
-                )
-            )
-
-            values.append(
-                "–"
-                if jonas_value is None
-                else f"{jonas_value:.1f}".replace(".", ",")
-            )
-
+                values.append(_meteogram_value_text(
+                    model_values.get((date_key, model))
+                ))
+            values.append(_meteogram_value_text(jonas_values.get(date_key)))
             table_rows.append(values)
 
-        ax.set_title(
-            f"{display_parameter} – {description} ({unit})",
-            fontsize=11,
-            fontweight="bold",
-            color="#344054",
-            pad=9,
-        )
+        for row_index in range(len(table_rows) + 1):
+            cell_y0 = table_y + row_index * row_height
+            cell_y1 = cell_y0 + row_height
+            for column_index, column_width in enumerate(column_widths):
+                cell_x0 = table_x + sum(column_widths[:column_index])
+                cell_x1 = cell_x0 + column_width
 
-        table = ax.table(
-            cellText=table_rows,
-            colLabels=column_labels,
-            cellLoc="center",
-            colLoc="center",
-            colWidths=(
-                [0.09]
-                + [0.073] * len(MODEL_ORDER)
-                + [0.107]
-            ),
-            bbox=[0.0, 0.0, 1.0, 0.88],
-        )
-
-        table.auto_set_font_size(False)
-        table.set_fontsize(7.0)
-        table.scale(1.0, 1.45)
-
-        last_column = len(column_labels) - 1
-
-        for (row_index, column_index), cell in table.get_celld().items():
-            cell.set_edgecolor("#d7dde4")
-            cell.set_linewidth(0.45)
-
-            if row_index == 0:
-                cell.set_text_props(
-                    weight="bold",
-                    color="#263445",
-                )
-
-                if column_index == last_column:
-                    cell.set_facecolor("#d9eee2")
-                    cell.set_text_props(
-                        weight="bold",
-                        color="#11623a",
-                    )
+                if row_index == 0:
+                    fill = "#d9eee2" if column_index == last_column else "#e9eff4"
+                elif column_index == 0:
+                    fill = "#f0f3f6"
+                elif column_index == last_column:
+                    fill = "#edf7f0"
                 else:
-                    cell.set_facecolor("#e9eff4")
+                    fill = "#f8fafc" if row_index % 2 == 0 else "#ffffff"
 
-            elif column_index == 0:
-                cell.set_facecolor("#f0f3f6")
-                cell.set_text_props(
-                    weight="bold",
-                    color="#344054",
+                draw.rectangle(
+                    (cell_x0, cell_y0, cell_x1, cell_y1),
+                    fill=fill,
+                    outline="#d7dde4",
+                    width=1,
+                )
+                text = (
+                    column_labels[column_index]
+                    if row_index == 0
+                    else table_rows[row_index - 1][column_index]
+                )
+                if row_index == 0:
+                    font = header_font
+                    color = "#11623a" if column_index == last_column else "#263445"
+                elif column_index == 0:
+                    font = date_font
+                    color = "#344054"
+                elif column_index == last_column:
+                    font = value_font
+                    color = "#11623a"
+                else:
+                    font = value_font
+                    color = "#344054"
+
+                draw.text(
+                    ((cell_x0 + cell_x1) // 2, (cell_y0 + cell_y1) // 2),
+                    text,
+                    font=font,
+                    fill=color,
+                    anchor="mm",
                 )
 
-            elif column_index == last_column:
-                cell.set_facecolor("#edf7f0")
-                cell.set_text_props(
-                    weight="bold",
-                    color="#11623a",
-                )
-
-            elif row_index % 2 == 0:
-                cell.set_facecolor("#f8fafc")
-            else:
-                cell.set_facecolor("#ffffff")
-
-    fig.text(
-        0.5,
-        0.018,
-        (
-            "TG entspricht TGK, TT entspricht TTT. "
-            "Leere Werte bedeuten, dass für das Modell "
-            "keine Stationsprognose vorliegt."
-        ),
-        ha="center",
-        va="bottom",
-        fontsize=8,
-        color="#687586",
+    footer = (
+        "TG entspricht TGK, TT entspricht TTT. "
+        "Leere Werte bedeuten, dass für das Modell keine Stationsprognose vorliegt."
+    )
+    draw.text(
+        (800, 884),
+        footer,
+        font=footer_font,
+        fill="#687586",
+        anchor="mt",
     )
 
-    fig.tight_layout(
-        rect=(0.025, 0.045, 0.985, 0.94),
-        h_pad=2.0,
-        w_pad=1.5,
-    )
-
-    output_file.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    fig.savefig(
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    image.save(
         output_file,
-        dpi=110,
-        facecolor="white",
-        edgecolor="none",
-        format="png",
+        format="PNG",
+        optimize=False,
+        compress_level=1,
     )
-
-    plt.close(fig)
 
 
 
