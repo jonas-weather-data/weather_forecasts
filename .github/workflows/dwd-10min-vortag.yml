@@ -1,4 +1,4 @@
-name: DWD 10-Minuten-Tageswerte – Vortagsarchiv
+name: DWD 10-Minuten-Tageswerte â€“ Vortagsarchiv
 
 permissions:
   contents: write
@@ -10,9 +10,18 @@ on:
         description: "Optionales Messdatum im Format YYYY-MM-DD (leer = UTC-Vortag)"
         required: false
         type: string
+
   repository_dispatch:
     types:
       - dwd-10min-vortag-update
+
+  workflow_run:
+    workflows:
+      - DWD Live Extremtemperaturen
+    types:
+      - completed
+    branches:
+      - main
 
 concurrency:
   group: dwd-10min-vortag-archiv
@@ -23,22 +32,55 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: NÃ¤chtlichen AuslÃ¶ser prÃ¼fen
+        id: trigger
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime, timezone
+
+          event_name = os.environ.get("EVENT_NAME", "")
+
+          if event_name == "workflow_run":
+              value = os.environ.get("SOURCE_RUN_STARTED_AT", "")
+
+              if not value:
+                  run_import = False
+                  print("Startzeit des auslÃ¶senden Live-Workflows fehlt: Ã¼bersprungen.")
+              else:
+                  started = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                  started = started.astimezone(timezone.utc)
+                  run_import = started.hour == 0 and 15 <= started.minute < 35
+
+                  print(
+                      f"AuslÃ¶sender DWD-Live-Lauf: {started:%H:%M} UTC. "
+                      f"Vortagsimport: {'ja' if run_import else 'nein'}."
+                  )
+          else:
+              run_import = True
+              print("Manueller oder direkter Dispatch: Vortagsimport wird ausgefÃ¼hrt.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"run={str(run_import).lower()}\n")
+          PY
+
       - name: Repository auschecken
+        if: steps.trigger.outputs.run == 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
       - name: Python einrichten
+        if: steps.trigger.outputs.run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: requests installieren
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install requests
-
       - name: DWD-Vortagsdaten importieren
+        if: steps.trigger.outputs.run == 'true'
         env:
           OBSERVATION_DATE: ${{ github.event.inputs.date }}
         run: |
@@ -60,9 +102,15 @@ jobs:
           echo "DWD-Monatsarchiv vorhanden: $ARCHIVE"
           ls -lh "$ARCHIVE"
 
-      - name: DWD-Tagesarchiv konfliktfrei veröffentlichen
+      - name: DWD-Tagesarchiv konfliktfrei verÃ¶ffentlichen
+        if: steps.trigger.outputs.run == 'true'
         shell: bash
         run: |
           bash .github/scripts/publish_generated.sh \
             "DWD-10-Minuten-Tagesarchiv aktualisieren" \
             "data/observations/dwd/daily/"
+
+      - name: Nachtlauf Ã¼berspringen
+        if: steps.trigger.outputs.run != 'true'
+        run: |
+          echo "Kein nÃ¤chtlicher 00:20-UTC-Lauf: Vortagsimport wird Ã¼bersprungen."

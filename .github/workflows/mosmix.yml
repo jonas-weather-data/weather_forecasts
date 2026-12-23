@@ -107,3 +107,11 @@ jobs:
           bash .github/scripts/publish_generated.sh \
             "DWD MOSMIX-Prognosekarten aktualisieren" \
             "models/mosmix/output/germany/"
+
+      - name: Monatsvorhersage nach Modelllauf auslÃ¶sen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST \
+            "repos/${GITHUB_REPOSITORY}/dispatches" \
+            -f event_type=monthly-forecast-update

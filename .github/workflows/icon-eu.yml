@@ -159,3 +159,11 @@ jobs:
             "DWD ICON-EU-Prognose und Karten aktualisieren" \
             "models/icon-eu/code/icon_eu_archive/" \
             "models/icon-eu/code/icon_eu_maps/"
+
+      - name: Monatsvorhersage nach Modelllauf auslÃ¶sen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST \
+            "repos/${GITHUB_REPOSITORY}/dispatches" \
+            -f event_type=monthly-forecast-update

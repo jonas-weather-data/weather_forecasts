@@ -11,21 +11,9 @@ on:
         required: false
         type: string
 
-  workflow_run:
-    workflows:
-      - DWD MOSMIX Forecast Data
-      - DWD MOSMIX Forecast Maps
-      - DWD ICON Global Forecast Maps
-      - GFS Forecast Maps
-      - ECMWF IFS Forecast Maps
-      - ECMWF AIFS Forecast Maps
-      - UKMO Forecast Maps
-      - GEM Forecast Maps
-      - DWD ICON-EU Forecast Maps
+  repository_dispatch:
     types:
-      - completed
-    branches:
-      - main
+      - monthly-forecast-update
 
 concurrency:
   group: dwd-monthly-forecast-charts
@@ -33,66 +21,25 @@ concurrency:
 
 jobs:
   generate:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
 
     steps:
-      - name: Morgenlauf prüfen
-        id: cycle
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          MODEL_RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
-        run: |
-          python - <<'PY'
-          import os
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
-
-          event_name = os.environ.get("EVENT_NAME", "")
-
-          if event_name == "workflow_dispatch":
-              run_monthly = True
-              print("Manueller Start: Monatsvorhersage wird ausgeführt.")
-          else:
-              value = os.environ.get("MODEL_RUN_STARTED_AT", "")
-
-              if not value:
-                  run_monthly = False
-                  print("Kein Startzeitpunkt vorhanden: übersprungen.")
-              else:
-                  started = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                  local = started.astimezone(ZoneInfo("Europe/Berlin"))
-                  run_monthly = 5 <= local.hour < 12
-
-                  print(
-                      f"Auslösender Modelllauf: {local:%H:%M} Uhr "
-                      "(Europe/Berlin)."
-                  )
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              handle.write(f"run={str(run_monthly).lower()}\n")
-          PY
-
       - name: Repository auschecken
-        if: steps.cycle.outputs.run == 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
       - name: Python einrichten
-        if: steps.cycle.outputs.run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Monatsvorhersage-Abhängigkeiten installieren
-        if: steps.cycle.outputs.run == 'true'
+      - name: Monatsvorhersage-AbhÃ¤ngigkeiten installieren
         run: |
           python -m pip install --upgrade pip
           python -m pip install matplotlib numpy scipy pyproj "shapely>=2.0,<2.1"
 
       - name: Gerasterte Monatsdiagramme erzeugen
-        if: steps.cycle.outputs.run == 'true'
         env:
           FORECAST_DATE: ${{ github.event.inputs.date }}
         run: |
@@ -106,8 +53,7 @@ jobs:
             python "$SCRIPT"
           fi
 
-      - name: Neue Verzeichnisstruktur prüfen
-        if: steps.cycle.outputs.run == 'true'
+      - name: Neue Verzeichnisstruktur prÃ¼fen
         shell: bash
         run: |
           set -euo pipefail
@@ -129,30 +75,24 @@ jobs:
           next_count=$(find "$BASE/next_month/bundeslaender" -type f -name '*.png' | wc -l)
 
           if [[ "$current_count" -ne 39 ]]; then
-            echo "Erwartet: 39 aktuelle Bundesländerdiagramme; gefunden: $current_count"
+            echo "Erwartet: 39 aktuelle BundeslÃ¤nderdiagramme; gefunden: $current_count"
             exit 1
           fi
 
           if [[ "$next_count" -ne 39 ]]; then
-            echo "Erwartet: 39 Folgemonats-Bundesländerdiagramme; gefunden: $next_count"
+            echo "Erwartet: 39 Folgemonats-BundeslÃ¤nderdiagramme; gefunden: $next_count"
             exit 1
           fi
 
-          echo "Neue Struktur vollständig:"
+          echo "Neue Struktur vollstÃ¤ndig:"
           echo "3 aktuelle Deutschlanddiagramme"
-          echo "39 aktuelle Bundesländerdiagramme"
+          echo "39 aktuelle BundeslÃ¤nderdiagramme"
           echo "3 Folgemonats-Deutschlanddiagramme"
-          echo "39 Folgemonats-Bundesländerdiagramme"
+          echo "39 Folgemonats-BundeslÃ¤nderdiagramme"
 
-      - name: Diagramme konfliktfrei veröffentlichen
-        if: steps.cycle.outputs.run == 'true'
+      - name: Diagramme konfliktfrei verÃ¶ffentlichen
         shell: bash
         run: |
           bash .github/scripts/publish_generated.sh \
             "DWD-Monatsvorhersage aktualisieren" \
             "output/images/monthly_forecast/"
-
-      - name: Abendzyklus überspringen
-        if: steps.cycle.outputs.run != 'true'
-        run: |
-          echo "Keine Veröffentlichung: Monatsvorhersage ist auf den Morgenzyklus begrenzt."
