@@ -819,12 +819,18 @@ def build_chart_series(
         # und echte Prognosewerte dieses Modells ab as_of. Fehlende
         # Prognosetage bleiben unberücksichtigt; weder Klimamittelwerte noch
         # sonstige DWD-Werte dürfen die Modellreihe auffüllen.
+        estimate_day = points[-1][0]
         estimate = points[-1][1]
+
         if kind == "mean":
             comparison = estimate - monthly_average
             label = f"{MODEL_LABELS[model]}={estimate:.2f} ({comparison:+.2f})"
         else:
-            percent = estimate / monthly_average * 100.0 if monthly_average > 0 else 0.0
+            average_to_date = dict(average_points)[estimate_day]
+            percent = (
+                estimate / average_to_date * 100.0
+                if average_to_date > 0 else 0.0
+            )
             label = f"{MODEL_LABELS[model]}={estimate:.1f} ({percent:.1f}%)"
 
         forecast_by_model[model] = points
