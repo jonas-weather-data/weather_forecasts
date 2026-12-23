@@ -1914,6 +1914,1491 @@ def create_all_meteograms(
     return created
 
 
+
+
+# ============================================================================
+# JONAS EVENT-BASED LEARNING – ERWEITERUNG
+# ============================================================================
+
+# Historische Ereignisse:
+# Ein Ereignis liegt vor, wenn der DWD-Messwert außerhalb der gesamten
+# verfügbaren Modellspanne liegt und gleichzeitig eine sonnige Wetterlage
+# prognostiziert wurde.
+#
+# Die Anzahl unabhängiger Ereignistage bestimmt die Gewichtung:
+# 1 Tag  = 66,7 %
+# 2 Tage = 80,0 %
+# 3 Tage = 85,7 %
+# 5 Tage = 90,9 %
+# 10 Tage = 95,2 %
+
+EVENT_MIN_MODELS = 3
+EVENT_HISTORY_SUNSHINE_FRACTION = 0.55
+
+EVENT_CURRENT_SUNSHINE_START = 0.45
+EVENT_CURRENT_SUNSHINE_FULL = 0.75
+
+EVENT_CONFIDENCE_PRIOR_DAYS = 0.5
+EVENT_MAX_CORRECTION_C = 12.0
+
+
+def _jonas_daylight_hours(target_date, latitude):
+    """Astronomisch mögliche Tageslänge in Stunden."""
+    import math
+
+    latitude = max(-89.8, min(89.8, float(latitude)))
+    day_of_year = target_date.timetuple().tm_yday
+    angle = 2.0 * math.pi / 365.0 * (day_of_year - 1)
+
+    declination = (
+        0.006918
+        - 0.399912 * math.cos(angle)
+        + 0.070257 * math.sin(angle)
+        - 0.006758 * math.cos(2.0 * angle)
+        + 0.000907 * math.sin(2.0 * angle)
+        - 0.002697 * math.cos(3.0 * angle)
+        + 0.001480 * math.sin(3.0 * angle)
+    )
+
+    latitude_rad = math.radians(latitude)
+    zenith_rad = math.radians(90.833)
+
+    denominator = (
+        math.cos(latitude_rad)
+        * math.cos(declination)
+    )
+
+    if abs(denominator) < 1e-10:
+        return (
+            24.0
+            if latitude * math.sin(declination) > 0
+            else 0.0
+        )
+
+    cos_hour_angle = (
+        math.cos(zenith_rad) / denominator
+        - math.tan(latitude_rad) * math.tan(declination)
+    )
+
+    if cos_hour_angle <= -1.0:
+        return 24.0
+
+    if cos_hour_angle >= 1.0:
+        return 0.0
+
+    return (
+        24.0
+        * math.acos(cos_hour_angle)
+        / math.pi
+    )
+
+
+def _jonas_sunshine_fraction(value, target_date, latitude):
+    """Sonnenscheindauer relativ zur astronomischen Tageslänge."""
+    from datetime import date as date_type
+
+    try:
+        sunshine = float(value)
+        latitude = float(latitude)
+    except (TypeError, ValueError, OverflowError):
+        return float("nan")
+
+    if not math.isfinite(sunshine):
+        return float("nan")
+
+    if isinstance(target_date, str):
+        target_date = parse_date(target_date)
+
+    if not isinstance(target_date, date_type):
+        return float("nan")
+
+    possible = _jonas_daylight_hours(
+        target_date,
+        latitude,
+    )
+
+    if not math.isfinite(possible) or possible <= 0:
+        return float("nan")
+
+    return float(
+        np.clip(sunshine / possible, 0.0, 1.0)
+    )
+
+
+def _jonas_season(target_date):
+    """Meteorologische Jahreszeit."""
+    month = target_date.month
+
+    if month in (12, 1, 2):
+        return "winter"
+    if month in (3, 4, 5):
+        return "fruehling"
+    if month in (6, 7, 8):
+        return "sommer"
+
+    return "herbst"
+
+
+def build_historical_ensemble_events(
+    history: pd.DataFrame,
+    stations: pd.DataFrame,
+) -> pd.DataFrame:
+    """Erkennt historische Tage mit Messwerten außerhalb der Modellspanne.
+
+    Die Berechnung erfolgt pro:
+    - Station
+    - Verifikationstag
+    - Parameter
+    - Vorlaufgruppe
+
+    Zunächst werden Modellwerte desselben Tages zusammengeführt.
+    Der DWD-Messwert wird mit dem Minimum und Maximum aller verfügbaren
+    Modelle verglichen.
+
+    Die historische Abweichung wird zusätzlich anhand der allgemeinen
+    Modellbias-Korrektur betrachtet. So lernt JONAS nicht einfach erneut
+    den ohnehin schon korrigierten allgemeinen Modellfehler.
+    """
+    columns = [
+        "station_id",
+        "bundesland",
+        "datum",
+        "parameter",
+        "lead_bucket",
+        "season",
+        "messwert_dwd",
+        "modell_min",
+        "modell_max",
+        "ensemble_korrigiert",
+        "modellanzahl",
+        "sunshine_fraction",
+        "outside_range",
+        "event_error",
+        "event_gap",
+    ]
+
+    if history.empty:
+        log(
+            "HINWEIS: Keine Historie für die Ereigniserkennung vorhanden."
+        )
+        return pd.DataFrame(columns=columns)
+
+    temperature = history[
+        history["parameter"].isin(["TX", "TN"])
+    ].copy()
+
+    sunshine = history[
+        history["parameter"] == "SunD1"
+    ].copy()
+
+    if temperature.empty or sunshine.empty:
+        log(
+            "HINWEIS: TX/TN oder historische Sonnenscheindaten fehlen. "
+            "Die Ereignislernung bleibt zunächst neutral."
+        )
+        return pd.DataFrame(columns=columns)
+
+    # Jeder historische Modellfehler wird zunächst um den allgemeinen
+    # Medianfehler des jeweiligen Modells, Parameters und Vorlaufs bereinigt.
+    temperature["modellbias"] = (
+        temperature
+        .groupby(
+            ["modell", "parameter", "lead_bucket"]
+        )["fehler"]
+        .transform("median")
+    )
+
+    temperature["prognose_korrigiert"] = (
+        temperature["prognose_modell"]
+        - temperature["modellbias"]
+    )
+
+    # Zunächst je Modell und historischem Verifikationstag aggregieren.
+    model_daily = (
+        temperature
+        .groupby(
+            [
+                "modell",
+                "station_id",
+                "bundesland",
+                "datum",
+                "parameter",
+                "lead_bucket",
+            ],
+            as_index=False,
+        )
+        .agg(
+            prognose_roh=("prognose_modell", "median"),
+            prognose_korrigiert=("prognose_korrigiert", "median"),
+            messwert_dwd=("messwert_dwd", "median"),
+        )
+    )
+
+    # Daraus wird die gesamte Modellspanne für den historischen Tag gebildet.
+    ensemble = (
+        model_daily
+        .groupby(
+            [
+                "station_id",
+                "bundesland",
+                "datum",
+                "parameter",
+                "lead_bucket",
+            ],
+            as_index=False,
+        )
+        .agg(
+            messwert_dwd=("messwert_dwd", "median"),
+            modell_min=("prognose_roh", "min"),
+            modell_max=("prognose_roh", "max"),
+            ensemble_korrigiert=("prognose_korrigiert", "median"),
+            modellanzahl=("modell", "nunique"),
+        )
+    )
+
+    # Sonnenscheinprognosen der einzelnen Modelle werden auf dieselbe
+    # Station, denselben Tag und dieselbe Vorlaufgruppe bezogen.
+    sunshine_daily = (
+        sunshine
+        .groupby(
+            [
+                "modell",
+                "station_id",
+                "datum",
+                "lead_bucket",
+            ],
+            as_index=False,
+        )
+        .agg(
+            sunshine_hours=("prognose_modell", "median")
+        )
+    )
+
+    latitude_lookup = (
+        stations
+        .set_index("station_id")["latitude"]
+        .to_dict()
+    )
+
+    sunshine_daily["latitude"] = (
+        sunshine_daily["station_id"]
+        .map(latitude_lookup)
+    )
+
+    sunshine_daily["sunshine_fraction"] = [
+        _jonas_sunshine_fraction(
+            row.sunshine_hours,
+            row.datum,
+            row.latitude,
+        )
+        for row in sunshine_daily.itertuples(index=False)
+    ]
+
+    sunshine_ensemble = (
+        sunshine_daily
+        .groupby(
+            [
+                "station_id",
+                "datum",
+                "lead_bucket",
+            ],
+            as_index=False,
+        )
+        .agg(
+            sunshine_fraction=("sunshine_fraction", "median")
+        )
+    )
+
+    ensemble = ensemble.merge(
+        sunshine_ensemble,
+        on=[
+            "station_id",
+            "datum",
+            "lead_bucket",
+        ],
+        how="left",
+        validate="many_to_one",
+    )
+
+    ensemble["outside_range"] = False
+    ensemble["event_gap"] = 0.0
+
+    tx_mask = ensemble["parameter"] == "TX"
+    tn_mask = ensemble["parameter"] == "TN"
+
+    # TX: Messwert liegt oberhalb des höchsten Modells.
+    ensemble.loc[
+        tx_mask,
+        "outside_range",
+    ] = (
+        ensemble.loc[tx_mask, "messwert_dwd"]
+        > ensemble.loc[tx_mask, "modell_max"]
+    )
+
+    ensemble.loc[
+        tx_mask,
+        "event_gap",
+    ] = (
+        ensemble.loc[tx_mask, "messwert_dwd"]
+        - ensemble.loc[tx_mask, "modell_max"]
+    )
+
+    # TN: Messwert liegt unterhalb des niedrigsten Modells.
+    ensemble.loc[
+        tn_mask,
+        "outside_range",
+    ] = (
+        ensemble.loc[tn_mask, "messwert_dwd"]
+        < ensemble.loc[tn_mask, "modell_min"]
+    )
+
+    ensemble.loc[
+        tn_mask,
+        "event_gap",
+    ] = (
+        ensemble.loc[tn_mask, "modell_min"]
+        - ensemble.loc[tn_mask, "messwert_dwd"]
+    )
+
+    # Vorzeichenbehafteter Fehler des bias-korrigierten Modellensembles:
+    # TX-Ausreißer werden positiv, TN-Ausreißer negativ.
+    ensemble["event_error"] = (
+        ensemble["messwert_dwd"]
+        - ensemble["ensemble_korrigiert"]
+    )
+
+    ensemble["season"] = (
+        ensemble["datum"]
+        .map(_jonas_season)
+    )
+
+    ensemble = ensemble[
+        (ensemble["modellanzahl"] >= EVENT_MIN_MODELS)
+        & ensemble["sunshine_fraction"].notna()
+        & ensemble["event_error"].notna()
+    ].copy()
+
+    if ensemble.empty:
+        log(
+            "HINWEIS: Keine ausreichend belegten historischen "
+            "Ensemble-Tage für die Ereignislernung."
+        )
+        return pd.DataFrame(columns=columns)
+
+    event_mask = (
+        ensemble["outside_range"]
+        & (
+            ensemble["sunshine_fraction"]
+            >= EVENT_HISTORY_SUNSHINE_FRACTION
+        )
+    )
+
+    event_count = int(event_mask.sum())
+    event_days = int(
+        ensemble.loc[event_mask, "datum"].nunique()
+    )
+
+    tx_events = int(
+        (
+            event_mask
+            & (ensemble["parameter"] == "TX")
+        ).sum()
+    )
+
+    tn_events = int(
+        (
+            event_mask
+            & (ensemble["parameter"] == "TN")
+        ).sum()
+    )
+
+    log(
+        "Historische Modellspannen-Ereignisse: "
+        f"{event_count} Stations-/Vorlaufereignisse an "
+        f"{event_days} unterschiedlichen Tagen "
+        f"(TX: {tx_events}, TN: {tn_events})"
+    )
+
+    return ensemble[columns].reset_index(drop=True)
+
+
+def _jonas_calculate_event_effect(
+    rows: pd.DataFrame,
+    parameter: str,
+) -> dict | None:
+    """Ermittelt den zusätzlichen Fehler an sonnigen Modellspannen-Ereignissen.
+
+    Die Ereignisfehler werden mit den normalen historischen Fehlern
+    derselben Saison und Vorlaufgruppe verglichen.
+
+    Jeder Verifikationstag zählt nur einmal, auch wenn mehrere Modelle
+    oder benachbarte Stationen am selben Tag ein Ereignis zeigen.
+    """
+    if rows.empty:
+        return None
+
+    event_mask = (
+        rows["outside_range"]
+        & (
+            rows["sunshine_fraction"]
+            >= EVENT_HISTORY_SUNSHINE_FRACTION
+        )
+    )
+
+    event_rows = rows[event_mask].copy()
+
+    if event_rows.empty:
+        return None
+
+    # Pro Verifikationstag wird über die betreffenden Stationen ein
+    # Tagesmedian gebildet. Damit werden räumlich korrelierte Stationswerte
+    # nicht als unabhängige Tage gezählt.
+    event_daily = (
+        event_rows
+        .groupby("datum")["event_error"]
+        .median()
+    )
+
+    non_event_rows = rows[~event_mask].copy()
+
+    if non_event_rows.empty:
+        baseline = 0.0
+    else:
+        baseline_daily = (
+            non_event_rows
+            .groupby("datum")["event_error"]
+            .median()
+        )
+
+        baseline = float(
+            baseline_daily.median()
+        )
+
+    event_error = float(
+        event_daily.median()
+    )
+
+    effect = event_error - baseline
+    independent_days = int(event_daily.shape[0])
+
+    # Keine Korrektur in der falschen Richtung:
+    # TX soll bei diesem Ereignistyp nach oben, TN nach unten korrigieren.
+    if parameter == "TX" and effect <= 0:
+        return None
+
+    if parameter == "TN" and effect >= 0:
+        return None
+
+    # Auch ein einzelner eindeutiger Tag erhält bereits 2/3 Gewicht.
+    confidence = (
+        independent_days
+        / (
+            independent_days
+            + EVENT_CONFIDENCE_PRIOR_DAYS
+        )
+    )
+
+    correction = effect * confidence
+
+    return {
+        "correction": float(correction),
+        "raw_effect": float(effect),
+        "baseline_error": float(baseline),
+        "event_error": float(event_error),
+        "event_days": independent_days,
+        "confidence": float(confidence),
+    }
+
+
+def estimate_ensemble_event_correction(
+    event_history: pd.DataFrame,
+    parameter: str,
+    bucket: str,
+    state: str,
+    station_id: str,
+    forecast_date: str,
+    current_sunshine_fraction: float,
+) -> dict:
+    """Schätzt eine zusätzliche JONAS-Korrektur aus historischen Ereignissen.
+
+    Räumliche Priorität:
+    1. Station
+    2. Bundesland
+    3. Deutschland
+
+    Sobald auf einer Ebene vergleichbare Ereignisse vorhanden sind, werden
+    diese genutzt. Die Zahl der unabhängigen Ereignistage bestimmt direkt
+    deren Gewichtung. Es gibt keine Mindestanzahl von acht oder zehn Tagen.
+    """
+    neutral = {
+        "correction": 0.0,
+        "event_days": 0,
+        "confidence": 0.0,
+        "raw_effect": 0.0,
+        "scope": "keine historischen Ereignisse",
+        "sunshine_fraction": current_sunshine_fraction,
+        "activation": 0.0,
+    }
+
+    if event_history.empty:
+        return neutral
+
+    try:
+        fraction = float(current_sunshine_fraction)
+    except (TypeError, ValueError, OverflowError):
+        return neutral
+
+    if not math.isfinite(fraction):
+        return neutral
+
+    # Bei einer aktuellen trüben Prognose wird keine sonnige
+    # Strahlungswetterlagen-Korrektur angewendet.
+    if fraction < EVENT_CURRENT_SUNSHINE_START:
+        return neutral
+
+    span = (
+        EVENT_CURRENT_SUNSHINE_FULL
+        - EVENT_CURRENT_SUNSHINE_START
+    )
+
+    activation = float(
+        np.clip(
+            (fraction - EVENT_CURRENT_SUNSHINE_START) / span,
+            0.0,
+            1.0,
+        )
+    )
+
+    target_date = parse_date(forecast_date)
+
+    if target_date is None:
+        return neutral
+
+    season = _jonas_season(target_date)
+
+    base = event_history[
+        (event_history["parameter"] == parameter)
+        & (event_history["lead_bucket"] == bucket)
+        & (event_history["season"] == season)
+    ].copy()
+
+    if base.empty:
+        return neutral
+
+    # Bei lokalen Ereignissen wird die Stationshistorie verwendet.
+    # Gibt es dort keine Ereignisse, wird auf Bundesland und Deutschland
+    # zurückgegriffen.
+    scopes = [
+        (
+            "Station",
+            base[
+                base["station_id"] == station_id
+            ],
+        ),
+        (
+            "Bundesland",
+            base[
+                base["bundesland"] == state
+            ],
+        ),
+        (
+            "Deutschland",
+            base,
+        ),
+    ]
+
+    selected = None
+
+    for scope_name, scope_rows in scopes:
+        if scope_rows.empty:
+            continue
+
+        effect = _jonas_calculate_event_effect(
+            scope_rows,
+            parameter,
+        )
+
+        if effect is not None:
+            selected = {
+                **effect,
+                "scope": scope_name,
+            }
+            break
+
+    if selected is None:
+        return neutral
+
+    correction = (
+        selected["correction"]
+        * activation
+    )
+
+    correction = float(
+        np.clip(
+            correction,
+            -EVENT_MAX_CORRECTION_C,
+            EVENT_MAX_CORRECTION_C,
+        )
+    )
+
+    return {
+        "correction": correction,
+        "event_days": selected["event_days"],
+        "confidence": selected["confidence"],
+        "raw_effect": selected["raw_effect"],
+        "scope": selected["scope"],
+        "sunshine_fraction": fraction,
+        "activation": activation,
+    }
+
+
+def derive_tgk_from_tx_tn(
+    forecast_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Leitet TGK für Stationen, Bundesländer und Deutschland aus TX - TN ab."""
+    result = forecast_df.copy()
+
+    identity_columns = [
+        "record_type",
+        "station_id",
+        "region",
+        "forecast_date",
+    ]
+
+    lookup = {}
+
+    for index, row in result.iterrows():
+        key = tuple(
+            row[column]
+            for column in identity_columns
+        )
+
+        lookup[
+            key + (str(row["parameter"]),)
+        ] = index
+
+    tgk_indices = result.index[
+        result["parameter"] == "TGK"
+    ]
+
+    derived = 0
+
+    for tgk_index in tgk_indices:
+        tgk_row = result.loc[tgk_index]
+
+        key = tuple(
+            tgk_row[column]
+            for column in identity_columns
+        )
+
+        tx_index = lookup.get(
+            key + ("TX",)
+        )
+
+        tn_index = lookup.get(
+            key + ("TN",)
+        )
+
+        if tx_index is None or tn_index is None:
+            continue
+
+        tx = result.loc[tx_index]
+        tn = result.loc[tn_index]
+
+        tx_value = parse_number(
+            tx["prognose_jonas"]
+        )
+
+        tn_value = parse_number(
+            tn["prognose_jonas"]
+        )
+
+        if tx_value is None or tn_value is None:
+            continue
+
+        tgk_value = max(
+            0.0,
+            tx_value - tn_value,
+        )
+
+        tx_lower = parse_number(
+            tx["unsicherheit_unten"]
+        )
+
+        tx_upper = parse_number(
+            tx["unsicherheit_oben"]
+        )
+
+        tn_lower = parse_number(
+            tn["unsicherheit_unten"]
+        )
+
+        tn_upper = parse_number(
+            tn["unsicherheit_oben"]
+        )
+
+        if all(
+            value is not None
+            for value in [
+                tx_lower,
+                tx_upper,
+                tn_lower,
+                tn_upper,
+            ]
+        ):
+            lower = max(
+                0.0,
+                tx_lower - tn_upper,
+            )
+
+            upper = max(
+                0.0,
+                tx_upper - tn_lower,
+            )
+
+            if lower > upper:
+                lower, upper = upper, lower
+
+            width = upper - lower
+
+        else:
+            lower = np.nan
+            upper = np.nan
+            width = np.nan
+
+        result.at[
+            tgk_index,
+            "prognose_jonas",
+        ] = tgk_value
+
+        result.at[
+            tgk_index,
+            "unsicherheit_unten",
+        ] = lower
+
+        result.at[
+            tgk_index,
+            "unsicherheit_oben",
+        ] = upper
+
+        result.at[
+            tgk_index,
+            "unsicherheit_breite",
+        ] = width
+
+        result.at[
+            tgk_index,
+            "unsicherheit_methode",
+        ] = "Aus JONAS-TX minus JONAS-TN abgeleitet"
+
+        derived += 1
+
+    log(
+        f"TGK aus TX minus TN abgeleitet: {derived:,} Werte"
+    )
+
+    return result
+
+
+# ============================================================================
+# JONAS-PROGNOSE – ereignisbasierte Erweiterung
+# ============================================================================
+
+def calculate_jonas_forecasts(
+    model_forecasts: pd.DataFrame,
+    history: pd.DataFrame,
+    run_timestamp: datetime,
+    stations: pd.DataFrame,
+    event_history: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Berechnet JONAS mit zusätzlicher ereignisbasierter TX-/TN-Korrektur."""
+    output_rows = []
+
+    detail_lookup = {}
+
+    if event_history is None:
+        event_history = build_historical_ensemble_events(
+            history,
+            stations,
+        )
+
+    # Aktuelle Sonnenscheinprognose: Median der astronomisch normierten
+    # Sonnenscheinanteile aller verfügbaren Modelle.
+    sun_rows = model_forecasts[
+        model_forecasts["parameter"] == "SunD1"
+    ].copy()
+
+    if not sun_rows.empty:
+        sun_rows["sunshine_fraction"] = [
+            _jonas_sunshine_fraction(
+                row.value,
+                parse_date(row.forecast_date),
+                row.latitude,
+            )
+            for row in sun_rows.itertuples(index=False)
+        ]
+
+        current_sunshine = (
+            sun_rows
+            .groupby(
+                [
+                    "station_id",
+                    "forecast_date",
+                ]
+            )["sunshine_fraction"]
+            .median()
+            .to_dict()
+        )
+    else:
+        current_sunshine = {}
+
+    event_adjustment_count = 0
+    event_adjustment_sum = 0.0
+    event_days_used = 0
+
+    for (
+        forecast_date,
+        station_id,
+        parameter,
+    ), group in model_forecasts.groupby(
+        [
+            "forecast_date",
+            "station_id",
+            "parameter",
+        ],
+        sort=True,
+    ):
+        station = group.iloc[0]
+        state = str(station["bundesland"])
+
+        bucket_by_model = {
+            str(row["modell"]): str(row["lead_bucket"])
+            for row in group.to_dict("records")
+        }
+
+        dominant_bucket = str(
+            group["lead_bucket"].mode().iloc[0]
+        )
+
+        available = []
+        corrected_values = []
+        model_weights = []
+
+        corrections = {}
+        model_value_map = {}
+        training_counts = {}
+
+        for row in group.to_dict("records"):
+            model = row["modell"]
+
+            bias, local_rows, local_days = estimate_model_bias(
+                history,
+                model,
+                parameter,
+                row["lead_bucket"],
+                state,
+                station_id,
+            )
+
+            corrected = apply_physical_bounds(
+                parameter,
+                float(row["value"]) - bias,
+            )
+
+            available.append(model)
+            corrected_values.append(corrected)
+
+            corrections[model] = bias
+            model_value_map[model] = float(row["value"])
+            training_counts[model] = local_days
+
+        weights_by_model = model_skill_weights(
+            history,
+            parameter,
+            bucket_by_model,
+            available,
+            state,
+            station_id,
+        )
+
+        for model in available:
+            model_weights.append(
+                weights_by_model.get(model, 0.0)
+            )
+
+        if parameter == "RR1c":
+            base_jonas_value = float(
+                np.average(
+                    corrected_values,
+                    weights=model_weights,
+                )
+            )
+
+            rain_probability = 100.0 * sum(
+                weights_by_model.get(model, 0.0)
+                for model, raw_value in model_value_map.items()
+                if raw_value >= 0.1
+            )
+
+        else:
+            base_jonas_value = weighted_quantile(
+                corrected_values,
+                model_weights,
+                0.50,
+            )
+
+            rain_probability = np.nan
+
+        # Erst wird der reguläre JONAS-Wert berechnet.
+        # Danach wird die aus tatsächlichen Modellspannen-Ereignissen
+        # gelernte Abweichung zusätzlich angewendet.
+        event_info = {
+            "correction": 0.0,
+            "event_days": 0,
+            "confidence": 0.0,
+            "raw_effect": 0.0,
+            "scope": "nicht anwendbar",
+            "sunshine_fraction": np.nan,
+            "activation": 0.0,
+        }
+
+        if parameter in {"TX", "TN"}:
+            current_fraction = current_sunshine.get(
+                (
+                    station_id,
+                    forecast_date,
+                ),
+                np.nan,
+            )
+
+            event_info = estimate_ensemble_event_correction(
+                event_history,
+                parameter,
+                dominant_bucket,
+                state,
+                station_id,
+                forecast_date,
+                current_fraction,
+            )
+
+        event_correction = float(
+            event_info["correction"]
+        )
+
+        jonas_value = (
+            float(base_jonas_value)
+            + event_correction
+        )
+
+        jonas_value = apply_physical_bounds(
+            parameter,
+            jonas_value,
+        )
+
+        if abs(event_correction) >= 0.05:
+            event_adjustment_count += 1
+            event_adjustment_sum += event_correction
+            event_days_used = max(
+                event_days_used,
+                int(event_info["event_days"]),
+            )
+
+        # Die Unsicherheit wird zunächst um den normalen JONAS-Wert
+        # berechnet und danach um dieselbe Ereigniskorrektur verschoben.
+        lower, upper, uncertainty_method, uncertainty_rows, uncertainty_days = (
+            estimate_uncertainty(
+                history,
+                parameter,
+                dominant_bucket,
+                float(base_jonas_value),
+                corrected_values,
+                model_weights,
+            )
+        )
+
+        if np.isfinite(lower):
+            lower += event_correction
+
+        if np.isfinite(upper):
+            upper += event_correction
+
+        lower = (
+            apply_physical_bounds(parameter, lower)
+            if np.isfinite(lower)
+            else np.nan
+        )
+
+        upper = (
+            apply_physical_bounds(parameter, upper)
+            if np.isfinite(upper)
+            else np.nan
+        )
+
+        if (
+            np.isfinite(lower)
+            and np.isfinite(upper)
+            and lower > upper
+        ):
+            lower, upper = upper, lower
+
+        lead_hours = float(
+            np.average(
+                group["lead_hours"].to_numpy(dtype=float)
+            )
+        )
+
+        run_init = group["modelllauf_utc"].max()
+
+        detail = {
+            "prognose_jonas": jonas_value,
+            "unsicherheit_unten": lower,
+            "unsicherheit_oben": upper,
+            "unsicherheit_breite": (
+                upper - lower
+                if np.isfinite(lower) and np.isfinite(upper)
+                else np.nan
+            ),
+            "unsicherheit_methode": uncertainty_method,
+            "unsicherheit_trainingsfaelle": uncertainty_rows,
+            "unsicherheit_verifikationstage": uncertainty_days,
+            "niederschlagswahrscheinlichkeit": rain_probability,
+            "modellanzahl": len(available),
+            "modelle": ",".join(
+                sorted(
+                    available,
+                    key=MODEL_ORDER.index,
+                )
+            ),
+            "modellgewichte_json": json.dumps(
+                {
+                    model: round(
+                        float(weights_by_model.get(model, 0.0)),
+                        6,
+                    )
+                    for model in sorted(
+                        available,
+                        key=MODEL_ORDER.index,
+                    )
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            "bias_korrekturen_json": json.dumps(
+                {
+                    model: round(
+                        float(corrections[model]),
+                        4,
+                    )
+                    for model in sorted(
+                        available,
+                        key=MODEL_ORDER.index,
+                    )
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            "ereigniskorrektur": event_correction,
+            "ereignis_rohe_abweichung": event_info["raw_effect"],
+            "ereignis_verifikationstage": event_info["event_days"],
+            "ereignis_vertrauen": event_info["confidence"],
+            "ereignis_ebene": event_info["scope"],
+            "sonnenscheinanteil_aktuell": event_info["sunshine_fraction"],
+            "sonnenschein_aktivierung": event_info["activation"],
+            "trainingsfaelle_station": int(
+                sum(training_counts.values())
+            ),
+            "vorlauf_stunden": lead_hours,
+            "vorlauf_tage": lead_hours / 24.0,
+            "modelllauf_utc_neuester": (
+                run_init.isoformat()
+                if pd.notna(run_init)
+                else ""
+            ),
+        }
+
+        detail_lookup[
+            (
+                station_id,
+                forecast_date,
+                parameter,
+            )
+        ] = {
+            **detail,
+            "model_values": model_value_map,
+            "model_weights": weights_by_model,
+        }
+
+        output_rows.append({
+            "run_timestamp_utc": run_timestamp.isoformat(
+                timespec="seconds"
+            ),
+            "forecast_date": str(forecast_date),
+            "forecast_day": (
+                date.fromisoformat(str(forecast_date))
+                - run_timestamp.astimezone(LOCAL_TZ).date()
+            ).days + 1,
+            "record_type": "station",
+            "region": state,
+            "station_id": station_id,
+            "name": station["name"],
+            "bundesland": state,
+            "latitude": float(station["latitude"]),
+            "longitude": float(station["longitude"]),
+            "stationshoehe": station["stationshoehe"],
+            "parameter": parameter,
+            "parameter_name": PARAMETERS[parameter]["name"],
+            "einheit": PARAMETERS[parameter]["unit"],
+            **detail,
+        })
+
+    if event_adjustment_count:
+        mean_adjustment = (
+            event_adjustment_sum
+            / event_adjustment_count
+        )
+
+        log(
+            "Ereignisbasierte TX-/TN-Korrekturen angewendet: "
+            f"{event_adjustment_count:,} Werte; "
+            f"mittlere Korrektur {mean_adjustment:+.2f} °C; "
+            f"maximale verwendete Zahl unabhängiger Ereignistage "
+            f"{event_days_used}"
+        )
+    else:
+        log(
+            "Keine ereignisbasierte TX-/TN-Korrektur angewendet. "
+            "Es lagen keine passenden historischen Ausreißer-Ereignisse "
+            "für die aktuelle sonnige Wetterlage vor."
+        )
+
+    station_df = pd.DataFrame(output_rows)
+
+    if station_df.empty:
+        raise RuntimeError(
+            "JONAS konnte aus den Modellwerten keine Stationsprognosen berechnen."
+        )
+
+    # TGK wird aus den fertigen JONAS-TX- und TN-Werten gebildet.
+    station_df = derive_tgk_from_tx_tn(
+        station_df
+    )
+
+    aggregate_rows = []
+
+    for (
+        forecast_date,
+        parameter,
+    ), parameter_rows in station_df.groupby(
+        [
+            "forecast_date",
+            "parameter",
+        ],
+        sort=True,
+    ):
+        for state, state_rows in parameter_rows.groupby(
+            "bundesland",
+            sort=True,
+        ):
+            aggregate_rows.append(
+                make_aggregate_row(
+                    state_rows,
+                    forecast_date,
+                    parameter,
+                    "bundesland",
+                    state,
+                    run_timestamp,
+                )
+            )
+
+        aggregate_rows.append(
+            make_aggregate_row(
+                parameter_rows,
+                forecast_date,
+                parameter,
+                "deutschland",
+                "Deutschland",
+                run_timestamp,
+            )
+        )
+
+    aggregate_df = pd.DataFrame(
+        aggregate_rows
+    )
+
+    result_df = pd.concat(
+        [
+            station_df,
+            aggregate_df,
+        ],
+        ignore_index=True,
+    )
+
+    # Auch die Bundesland- und Deutschlandwerte für TGK werden exakt
+    # aus den entsprechenden JONAS-TX- und TN-Werten abgeleitet.
+    result_df = derive_tgk_from_tx_tn(
+        result_df
+    )
+
+    return result_df, detail_lookup
+
+
+# ============================================================================
+# STATIONSMETEOGRAMME – TABELLENFORM
+# ============================================================================
+
+def plot_station_meteogram(
+    station: pd.Series,
+    station_model_data: pd.DataFrame,
+    station_jonas_data: pd.DataFrame,
+    output_file: Path,
+    run_timestamp: datetime,
+) -> None:
+    """Tabellarischer Modellvergleich für TX, TN, TG und TT."""
+    parameters = [
+        ("TX", "TX", "Tageshöchsttemperatur", "°C"),
+        ("TN", "TN", "Tagestiefsttemperatur", "°C"),
+        ("TG", "TGK", "Temperaturspanne", "K"),
+        ("TT", "TTT", "Tagesmitteltemperatur", "°C"),
+    ]
+
+    dates = sorted(
+        station_jonas_data["forecast_date"].unique()
+    )
+
+    if not dates:
+        return
+
+    station_id = station.get(
+        "station_id",
+        station.name,
+    )
+
+    height = pd.to_numeric(
+        station.get("stationshoehe"),
+        errors="coerce",
+    )
+
+    height_text = (
+        f"{height:.0f} m ü. NHN"
+        if pd.notna(height)
+        else "Höhe unbekannt"
+    )
+
+    fig, axes = plt.subplots(
+        2,
+        2,
+        figsize=(19.2, 11.0),
+        dpi=110,
+    )
+
+    fig.suptitle(
+        f"JONAS – {station['name']}",
+        fontsize=17,
+        fontweight="bold",
+        color="#263445",
+        y=0.985,
+    )
+
+    fig.text(
+        0.5,
+        0.958,
+        (
+            f"{station['bundesland']}  |  "
+            f"DWD-Station {station_id}  |  "
+            f"{height_text}  |  "
+            f"Prognoselauf "
+            f"{run_timestamp.strftime('%d.%m.%Y %H:%M')} UTC"
+        ),
+        ha="center",
+        va="top",
+        fontsize=9,
+        color="#687586",
+    )
+
+    column_labels = (
+        ["Datum"]
+        + [
+            MODEL_LABELS[model]
+            for model in MODEL_ORDER
+        ]
+        + ["JONAS"]
+    )
+
+    for axis_index, (
+        display_parameter,
+        archive_parameter,
+        description,
+        unit,
+    ) in enumerate(parameters):
+        ax = axes.ravel()[axis_index]
+        ax.axis("off")
+
+        model_parameter = station_model_data[
+            station_model_data["parameter"] == archive_parameter
+        ]
+
+        jonas_parameter = station_jonas_data[
+            station_jonas_data["parameter"] == archive_parameter
+        ]
+
+        model_values = {}
+
+        for row in model_parameter.itertuples(index=False):
+            model_values[
+                (
+                    str(row.forecast_date),
+                    str(row.modell),
+                )
+            ] = row.value
+
+        jonas_values = {}
+
+        for row in jonas_parameter.itertuples(index=False):
+            jonas_values[
+                str(row.forecast_date)
+            ] = row.prognose_jonas
+
+        table_rows = []
+
+        for forecast_date in dates:
+            values = [
+                pd.to_datetime(
+                    forecast_date
+                ).strftime("%d.%m.")
+            ]
+
+            for model in MODEL_ORDER:
+                value = parse_number(
+                    model_values.get(
+                        (
+                            str(forecast_date),
+                            model,
+                        )
+                    )
+                )
+
+                values.append(
+                    "–"
+                    if value is None
+                    else f"{value:.1f}".replace(".", ",")
+                )
+
+            jonas_value = parse_number(
+                jonas_values.get(
+                    str(forecast_date)
+                )
+            )
+
+            values.append(
+                "–"
+                if jonas_value is None
+                else f"{jonas_value:.1f}".replace(".", ",")
+            )
+
+            table_rows.append(values)
+
+        ax.set_title(
+            f"{display_parameter} – {description} ({unit})",
+            fontsize=11,
+            fontweight="bold",
+            color="#344054",
+            pad=9,
+        )
+
+        table = ax.table(
+            cellText=table_rows,
+            colLabels=column_labels,
+            cellLoc="center",
+            colLoc="center",
+            colWidths=(
+                [0.09]
+                + [0.073] * len(MODEL_ORDER)
+                + [0.107]
+            ),
+            bbox=[0.0, 0.0, 1.0, 0.88],
+        )
+
+        table.auto_set_font_size(False)
+        table.set_fontsize(7.0)
+        table.scale(1.0, 1.45)
+
+        last_column = len(column_labels) - 1
+
+        for (row_index, column_index), cell in table.get_celld().items():
+            cell.set_edgecolor("#d7dde4")
+            cell.set_linewidth(0.45)
+
+            if row_index == 0:
+                cell.set_text_props(
+                    weight="bold",
+                    color="#263445",
+                )
+
+                if column_index == last_column:
+                    cell.set_facecolor("#d9eee2")
+                    cell.set_text_props(
+                        weight="bold",
+                        color="#11623a",
+                    )
+                else:
+                    cell.set_facecolor("#e9eff4")
+
+            elif column_index == 0:
+                cell.set_facecolor("#f0f3f6")
+                cell.set_text_props(
+                    weight="bold",
+                    color="#344054",
+                )
+
+            elif column_index == last_column:
+                cell.set_facecolor("#edf7f0")
+                cell.set_text_props(
+                    weight="bold",
+                    color="#11623a",
+                )
+
+            elif row_index % 2 == 0:
+                cell.set_facecolor("#f8fafc")
+            else:
+                cell.set_facecolor("#ffffff")
+
+    fig.text(
+        0.5,
+        0.018,
+        (
+            "TG entspricht TGK, TT entspricht TTT. "
+            "Leere Werte bedeuten, dass für das Modell "
+            "keine Stationsprognose vorliegt."
+        ),
+        ha="center",
+        va="bottom",
+        fontsize=8,
+        color="#687586",
+    )
+
+    fig.tight_layout(
+        rect=(0.025, 0.045, 0.985, 0.94),
+        h_pad=2.0,
+        w_pad=1.5,
+    )
+
+    output_file.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    fig.savefig(
+        output_file,
+        dpi=110,
+        facecolor="white",
+        edgecolor="none",
+        format="png",
+    )
+
+    plt.close(fig)
+
+
+
 # ============================================================================
 # HAUPTPROGRAMM
 # ============================================================================
@@ -1940,6 +3425,7 @@ def main() -> None:
         model_forecasts,
         history,
         run_timestamp,
+        stations,
     )
 
     ARCHIVE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
