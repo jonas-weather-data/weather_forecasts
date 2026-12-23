@@ -599,7 +599,6 @@ def load_historical_comparisons(today: date) -> pd.DataFrame:
                 engine="python",
                 encoding="utf-8-sig",
                 dtype={"station_id": "string"},
-                low_memory=False,
             )
         except Exception as error:
             log(f"WARNUNG: Vergleichsarchiv {path.name} nicht lesbar: {error}")
@@ -1323,7 +1322,6 @@ def save_forecast_archive(result_df: pd.DataFrame, run_timestamp: datetime) -> P
             sep=None,
             engine="python",
             encoding="utf-8-sig",
-            low_memory=False,
         )
         existing.columns = existing.columns.astype(str).str.strip()
         result_df = pd.concat([existing, result_df], ignore_index=True, sort=False)
