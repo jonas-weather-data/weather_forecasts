@@ -288,10 +288,24 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
-def parse_number(value: object) -> float | None:
+def safe_text(value: object) -> str:
+    """Wandelt skalare CSV-Werte sicher in Text um; fehlende Werte werden leer."""
     if value is None:
-        return None
-    text = str(value).strip()
+        return ""
+
+    try:
+        missing = pd.isna(value)
+    except (TypeError, ValueError):
+        missing = False
+
+    if isinstance(missing, (bool, np.bool_)) and missing:
+        return ""
+
+    return str(value).strip()
+
+
+def parse_number(value: object) -> float | None:
+    text = safe_text(value)
     if not text or text.casefold() in {"nan", "none", "null", "na", "n/a"}:
         return None
     if "," in text and "." not in text:
@@ -306,7 +320,7 @@ def parse_number(value: object) -> float | None:
 
 
 def parse_date(value: object) -> date | None:
-    text = str(value or "").strip()
+    text = safe_text(value)
     if not text:
         return None
     match = re.match(r"^(\d{4}-\d{2}-\d{2})", text)
@@ -324,7 +338,7 @@ def parse_date(value: object) -> date | None:
 
 
 def normalize_station_id(value: object) -> str:
-    text = str(value or "").strip()
+    text = safe_text(value)
     if not text:
         return ""
     if re.fullmatch(r"\d+\.0+", text):
@@ -352,7 +366,7 @@ STATE_ALIASES = {
 
 
 def normalize_state(value: object) -> str:
-    text = str(value or "").strip()
+    text = safe_text(value)
     if not text:
         return ""
     if text.upper() in STATE_CODES:
@@ -361,7 +375,7 @@ def normalize_state(value: object) -> str:
 
 
 def normalize_record_type(value: object) -> str:
-    key = str(value or "").strip().casefold()
+    key = safe_text(value).casefold()
     if key in {"station", "stations", "stationen"}:
         return "station"
     if key in {"bundesland", "state", "region", "states"}:
@@ -372,7 +386,7 @@ def normalize_record_type(value: object) -> str:
 
 
 def normalize_parameter(value: object) -> str:
-    text = str(value or "").strip().casefold()
+    text = safe_text(value).casefold()
     for parameter in PARAMETERS:
         if parameter.casefold() == text:
             return parameter
@@ -380,7 +394,7 @@ def normalize_parameter(value: object) -> str:
 
 
 def normalize_model_unit(parameter: str, value: float, unit: object) -> float:
-    unit_text = str(unit or "").strip().casefold().replace(" ", "")
+    unit_text = safe_text(unit).casefold().replace(" ", "")
     if parameter == "FX1":
         if unit_text in {"km/h", "kmh", "kmh-1", "km·h-1", "kmh⁻¹"}:
             return value / 3.6
@@ -407,7 +421,7 @@ def parse_issue_datetime_utc(run_date: date, issue_time: object) -> datetime | N
     Ersatz für den Modelllauf verwendet werden. Ohne issue_time wird der
     Datensatz deshalb nicht für die aktuelle Laufwahl herangezogen.
     """
-    text = str(issue_time or "").strip()
+    text = safe_text(issue_time)
     if not text:
         return None
 
@@ -1018,7 +1032,7 @@ def load_current_model_forecasts(
                             "lead_hours": lead_hours,
                             "lead_bucket": lead_bucket(lead_hours),
                             "modelllauf_utc": initialization,
-                            "run_timestamp": str(row.get("run_timestamp") or "").strip(),
+                            "run_timestamp": safe_text(row.get("run_timestamp")),
                         }
                         row_count += 1
             except (OSError, EOFError, gzip.BadGzipFile, UnicodeError, csv.Error) as error:
@@ -1873,7 +1887,7 @@ def plot_station_meteogram(
 
 
 def safe_filename(value: object) -> str:
-    text = str(value or "").strip().casefold()
+    text = safe_text(value).casefold()
     text = text.encode("ascii", "ignore").decode("ascii")
     text = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
     return text or "station"
