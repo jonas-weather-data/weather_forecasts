@@ -146,18 +146,28 @@ jobs:
             fi
           }
 
-          # 1. Live-Extremtemperaturen: alle 30 Minuten.
-          # Bei 5-Minuten-Ticks bleibt jeweils ein 15-Minuten-Startfenster,
-          # damit kurze Verzögerungen bei GitHub Actions den Lauf nicht auslassen.
+          # 1. Live-Extremtemperaturen: Start um :20 und :50.
+          # Jeweils 15 Minuten Startfenster bei 5-Minuten-Ticks:
+          # :20 bis :34 sowie :50 bis :04 der folgenden Stunde.
           minute_number=$((10#$local_minute))
           live_slot=''
-          if (( minute_number <= 14 )); then
-            live_slot="${local_date}-${local_hour}00"
-          elif (( minute_number >= 30 && minute_number <= 44 )); then
-            live_slot="${local_date}-${local_hour}30"
+
+          if (( minute_number >= 20 && minute_number <= 34 )); then
+            live_slot="${local_date}-${local_hour}20"
+          elif (( minute_number >= 50 )); then
+            live_slot="${local_date}-${local_hour}50"
+          elif (( minute_number <= 4 )); then
+            # Das :50-Fenster reicht über den Stunden- und Tageswechsel.
+            slot_hour_start=$(TZ=Europe/Berlin date -d "$local_date ${local_hour}:00:00" +%s)
+            slot_start=$((slot_hour_start - 600))
+            live_slot=$(TZ=Europe/Berlin date -d "@$slot_start" +'%F-%H%M')
           fi
+
           if [[ -n "$live_slot" ]]; then
+            log "Live-Extremtemperaturen fällig: Slot ${live_slot}."
             start_once_or_retry live_extreme "$live_slot"
+          else
+            log "Live-Extremtemperaturen nicht fällig: lokale Zeit ${local_time}."
           fi
 
           # 2. Nächtliche DWD-Kette: 03:00 Uhr Europe/Berlin.
