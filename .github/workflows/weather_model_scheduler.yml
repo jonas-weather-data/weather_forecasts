@@ -389,7 +389,7 @@ jobs:
               echo "Modellarchiv fehlt: $archive_dir" >&2
               return 1
             }
-            find "$archive_dir" -type f -name '*.csv.gz' -size +0c | grep -q . || {
+            [[ -n "$(find "$archive_dir" -type f -name '*.csv.gz' -size +0c -print -quit)" ]] || {
               echo "Kein nichtleeres CSV-GZ-Modellarchiv gefunden: $archive_dir" >&2
               return 1
             }
@@ -397,7 +397,7 @@ jobs:
               echo "Kartenverzeichnis fehlt: $maps_dir" >&2
               return 1
             }
-            find "$maps_dir" -type f -name '*.png' -size +0c | grep -q . || {
+            [[ -n "$(find "$maps_dir" -type f -name '*.png' -size +0c -print -quit)" ]] || {
               echo "Keine nichtleere Modellkarte gefunden: $maps_dir" >&2
               return 1
             }
@@ -536,7 +536,7 @@ jobs:
                     echo "MOSMIX-Meteogrammverzeichnis fehlt." >&2
                     exit 1
                   }
-                  find models/mosmix/output/meteogramme -maxdepth 1 -type f -name '*.png' -size +0c | grep -q . || {
+                  [[ -n "$(find models/mosmix/output/meteogramme -maxdepth 1 -type f -name '*.png' -size +0c -print -quit)" ]] || {
                     echo "Keine nichtleeren MOSMIX-Meteogramme erzeugt." >&2
                     exit 1
                   }
@@ -617,7 +617,7 @@ jobs:
                 echo "Ausgabeverzeichnis für ${model} fehlt: $deviation_dir" >&2
                 exit 1
               }
-              find "$deviation_dir" -type f -name '*.png' -size +0c | grep -q . || {
+              [[ -n "$(find "$deviation_dir" -type f -name '*.png' -size +0c -print -quit)" ]] || {
                 echo "Keine nichtleere Klimaabweichungskarte für ${model} erzeugt." >&2
                 exit 1
               }
@@ -634,7 +634,7 @@ jobs:
                 echo "JONAS-Ausgabeverzeichnis fehlt." >&2
                 exit 1
               }
-              find analysis/jonas/output -type f -size +0c | grep -q . || {
+              [[ -n "$(find analysis/jonas/output -type f -size +0c -print -quit)" ]] || {
                 echo "JONAS hat keine nichtleeren Ausgabedateien erzeugt." >&2
                 exit 1
               }
