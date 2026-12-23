@@ -49,8 +49,10 @@ import json
 import math
 import re
 import sys
+import time as time_module
 import warnings
-from collections import defaultdict
+from collections import Counter, defaultdict
+from itertools import groupby as itertools_groupby
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -694,8 +696,45 @@ def estimate_model_bias(
     bucket: str,
     state: str,
     station_id: str,
+    history_lookup: dict | None = None,
 ) -> tuple[float, int, int]:
-    """Hierarchische Bias-Korrektur: global -> Bundesland -> Station."""
+    """Hierarchische Bias-Korrektur: global -> Bundesland -> Station.
+
+    Mit history_lookup werden die voraggregierten Statistiken in konstanter
+    Zeit nachgeschlagen. Ohne Lookup bleibt die ursprüngliche Berechnung als
+    Kompatibilitäts- und Referenzpfad erhalten.
+    """
+    if history_lookup is not None:
+        key = (model, parameter, bucket)
+        global_bias = history_lookup["bias_global"].get(key)
+        if global_bias is None:
+            return 0.0, 0, 0
+
+        state_info = history_lookup["bias_state"].get(key + (state,))
+        if state_info is None:
+            state_bias = global_bias
+        else:
+            state_raw, state_days = state_info
+            state_strength = state_days / (state_days + BIAS_SHRINK_DAYS_STATE)
+            state_bias = (
+                state_strength * state_raw
+                + (1.0 - state_strength) * global_bias
+            )
+
+        station_info = history_lookup["bias_station"].get(key + (station_id,))
+        if station_info is None:
+            return float(state_bias), 0, 0
+
+        station_raw, station_rows, station_days = station_info
+        station_strength = (
+            station_days / (station_days + BIAS_SHRINK_DAYS_STATION)
+        )
+        final_bias = (
+            station_strength * station_raw
+            + (1.0 - station_strength) * state_bias
+        )
+        return float(final_bias), int(station_rows), int(station_days)
+
     if history.empty:
         return 0.0, 0, 0
 
@@ -736,12 +775,14 @@ def model_skill_weights(
     available_models: list[str],
     state: str,
     station_id: str,
+    history_lookup: dict | None = None,
 ) -> dict[str, float]:
     """Lernt station-/bundeslandbezogene Gewichte mit hierarchischer Schrumpfung.
 
     Die Modellgüte wird zunächst global bestimmt. Regionale und lokale
     Fehlerstatistiken dürfen die Gewichte erst mit wachsender Zahl
-    unabhängiger Verifikationstage zunehmend beeinflussen.
+    unabhängiger Verifikationstage zunehmend beeinflussen. Bei gesetztem
+    history_lookup werden die voraggregierten Kennzahlen verwendet.
     """
     if not available_models:
         return {}
@@ -761,41 +802,66 @@ def model_skill_weights(
 
     for model in available_models:
         model_bucket = bucket_by_model.get(model, "")
-        if history.empty or not model_bucket:
-            rows = pd.DataFrame()
+        key = (model, parameter, model_bucket)
+
+        if history_lookup is not None:
+            global_info = history_lookup["skill_global"].get(key)
+            if not model_bucket or global_info is None:
+                global_mae = None
+                global_days = 0
+            else:
+                global_mae, global_days = global_info
+            state_info = history_lookup["skill_state"].get(key + (state,))
+            station_info = history_lookup["skill_station"].get(key + (station_id,))
         else:
-            rows = history[
-                (history["modell"] == model)
-                & (history["parameter"] == parameter)
-                & (history["lead_bucket"] == model_bucket)
-            ]
-        global_mae = bias_corrected_mae(rows)
+            if history.empty or not model_bucket:
+                global_mae = None
+                global_days = 0
+                state_info = None
+                station_info = None
+            else:
+                rows = history[
+                    (history["modell"] == model)
+                    & (history["parameter"] == parameter)
+                    & (history["lead_bucket"] == model_bucket)
+                ]
+                global_mae = bias_corrected_mae(rows)
+                global_days = int(rows["datum"].nunique()) if global_mae is not None else 0
+                state_rows = rows[rows["bundesland"] == state]
+                state_mae_raw = bias_corrected_mae(state_rows)
+                state_info = (
+                    (state_mae_raw, int(state_rows["datum"].nunique()))
+                    if state_mae_raw is not None else None
+                )
+                station_rows = rows[rows["station_id"] == station_id]
+                station_mae_raw = bias_corrected_mae(station_rows)
+                station_info = (
+                    (station_mae_raw, int(station_rows["datum"].nunique()))
+                    if station_mae_raw is not None else None
+                )
+
         if global_mae is None:
             local_mae_by_model[model] = 1.0
             raw_skill[model] = 1.0
             global_day_counts[model] = 0
             continue
 
-        global_days = int(rows["datum"].nunique())
-        global_day_counts[model] = global_days
-        state_rows = rows[rows["bundesland"] == state]
-        state_mae_raw = bias_corrected_mae(state_rows)
-        if state_mae_raw is None:
-            state_mae = global_mae
+        global_day_counts[model] = int(global_days)
+
+        if state_info is None:
+            state_mae = float(global_mae)
         else:
-            state_days = int(state_rows["datum"].nunique())
+            state_mae_raw, state_days = state_info
             state_strength = state_days / (state_days + SKILL_SHRINK_DAYS)
             state_mae = (
                 state_strength * state_mae_raw
                 + (1.0 - state_strength) * global_mae
             )
 
-        station_rows = rows[rows["station_id"] == station_id]
-        station_mae_raw = bias_corrected_mae(station_rows)
-        if station_mae_raw is None:
+        if station_info is None:
             local_mae = state_mae
         else:
-            station_days = int(station_rows["datum"].nunique())
+            station_mae_raw, station_days = station_info
             station_strength = station_days / (station_days + SKILL_SHRINK_DAYS)
             local_mae = (
                 station_strength * station_mae_raw
@@ -871,12 +937,21 @@ def estimate_uncertainty(
     jonas_value: float,
     corrected_values: list[float],
     corrected_weights: list[float],
+    history_lookup: dict | None = None,
 ) -> tuple[float, float, str, int, int]:
     """Vorläufiger Bereich aus historischen Einzelmodellfehlern oder Modellstreuung."""
-    residuals = pd.Series(dtype=float)
-    residual_rows = pd.DataFrame()
-
-    if not history.empty:
+    if history_lookup is not None:
+        # Im Produktionslauf liegen die Quantile bereits vor. Keine leeren
+        # DataFrames/Series pro Stationsgruppe mehr erzeugen.
+        residual_info = history_lookup["uncertainty"].get((parameter, bucket))
+        if residual_info is not None:
+            q10, q90, residual_count, residual_days = residual_info
+            if residual_count >= MIN_RESIDUAL_ROWS and residual_days >= MIN_RESIDUAL_DAYS:
+                lower = jonas_value - float(q90)
+                upper = jonas_value - float(q10)
+                method = "Fehlerpool Einzelmodelle – vorläufig, nicht JONAS-kalibriert"
+                return lower, upper, method, int(residual_count), int(residual_days)
+    elif not history.empty:
         residual_rows = history[
             (history["parameter"] == parameter)
             & (history["lead_bucket"] == bucket)
@@ -884,14 +959,13 @@ def estimate_uncertainty(
         if not residual_rows.empty:
             global_bias = residual_rows.groupby("modell")["fehler"].transform("median")
             residuals = residual_rows["fehler"] - global_bias
-
-    residual_days = int(residual_rows["datum"].nunique()) if not residual_rows.empty else 0
-    if len(residuals) >= MIN_RESIDUAL_ROWS and residual_days >= MIN_RESIDUAL_DAYS:
-        q10, q90 = np.nanquantile(residuals.to_numpy(dtype=float), [0.10, 0.90])
-        lower = jonas_value - float(q90)
-        upper = jonas_value - float(q10)
-        method = "Fehlerpool Einzelmodelle – vorläufig, nicht JONAS-kalibriert"
-        return lower, upper, method, int(len(residuals)), residual_days
+            residual_days = int(residual_rows["datum"].nunique())
+            if len(residuals) >= MIN_RESIDUAL_ROWS and residual_days >= MIN_RESIDUAL_DAYS:
+                q10, q90 = np.nanquantile(residuals.to_numpy(dtype=float), [0.10, 0.90])
+                lower = jonas_value - float(q90)
+                upper = jonas_value - float(q10)
+                method = "Fehlerpool Einzelmodelle – vorläufig, nicht JONAS-kalibriert"
+                return lower, upper, method, int(len(residuals)), residual_days
 
     if len(corrected_values) >= 2:
         values = np.asarray(corrected_values, dtype=float)
@@ -909,6 +983,133 @@ def estimate_uncertainty(
         return lower, upper, "Modellstreuung – unkalibriert", int(len(values)), 0
 
     return np.nan, np.nan, "Keine belastbare Unsicherheitsschätzung", 0, 0
+
+
+def build_history_lookup(history: pd.DataFrame) -> dict:
+    """Aggregiert Bias, Modellgüte und Unsicherheit einmal für den ganzen Lauf."""
+    lookup = {
+        "bias_global": {},
+        "bias_state": {},
+        "bias_station": {},
+        "skill_global": {},
+        "skill_state": {},
+        "skill_station": {},
+        "uncertainty": {},
+    }
+    if history.empty:
+        return lookup
+
+    base_columns = ["modell", "parameter", "lead_bucket"]
+    state_columns = base_columns + ["bundesland"]
+    station_columns = base_columns + ["station_id"]
+
+    work = history[
+        base_columns + ["bundesland", "station_id", "datum", "fehler"]
+    ].copy()
+    work["fehler"] = pd.to_numeric(work["fehler"], errors="coerce")
+
+    global_bias = work.groupby(base_columns, sort=False)["fehler"].median()
+    lookup["bias_global"] = {
+        tuple(key) if isinstance(key, tuple) else (key,): float(value)
+        for key, value in global_bias.items()
+    }
+
+    state_bias = work.groupby(state_columns, sort=False).agg(
+        bias=("fehler", "median"),
+        days=("datum", "nunique"),
+    )
+    lookup["bias_state"] = {
+        tuple(key) if isinstance(key, tuple) else (key,): (float(bias), int(days))
+        for key, bias, days in zip(
+            state_bias.index,
+            state_bias["bias"].to_numpy(),
+            state_bias["days"].to_numpy(),
+        )
+    }
+
+    station_bias = work.groupby(station_columns, sort=False).agg(
+        bias=("fehler", "median"),
+        rows=("fehler", "size"),
+        days=("datum", "nunique"),
+    )
+    lookup["bias_station"] = {
+        tuple(key) if isinstance(key, tuple) else (key,): (float(bias), int(rows), int(days))
+        for key, bias, rows, days in zip(
+            station_bias.index,
+            station_bias["bias"].to_numpy(),
+            station_bias["rows"].to_numpy(),
+            station_bias["days"].to_numpy(),
+        )
+    }
+
+    global_center = work.groupby(base_columns, sort=False)["fehler"].transform("median")
+    work["_global_abs"] = (work["fehler"] - global_center).abs()
+    state_center = work.groupby(state_columns, sort=False)["fehler"].transform("median")
+    work["_state_abs"] = (work["fehler"] - state_center).abs()
+    station_center = work.groupby(station_columns, sort=False)["fehler"].transform("median")
+    work["_station_abs"] = (work["fehler"] - station_center).abs()
+
+    global_skill = work.groupby(base_columns, sort=False).agg(
+        mae=("_global_abs", "mean"),
+        days=("datum", "nunique"),
+    )
+    lookup["skill_global"] = {
+        tuple(key) if isinstance(key, tuple) else (key,): (float(mae), int(days))
+        for key, mae, days in zip(
+            global_skill.index,
+            global_skill["mae"].to_numpy(),
+            global_skill["days"].to_numpy(),
+        )
+        if pd.notna(mae)
+    }
+
+    state_skill = work.groupby(state_columns, sort=False).agg(
+        mae=("_state_abs", "mean"),
+        days=("datum", "nunique"),
+    )
+    lookup["skill_state"] = {
+        tuple(key) if isinstance(key, tuple) else (key,): (float(mae), int(days))
+        for key, mae, days in zip(
+            state_skill.index,
+            state_skill["mae"].to_numpy(),
+            state_skill["days"].to_numpy(),
+        )
+        if pd.notna(mae)
+    }
+
+    station_skill = work.groupby(station_columns, sort=False).agg(
+        mae=("_station_abs", "mean"),
+        days=("datum", "nunique"),
+    )
+    lookup["skill_station"] = {
+        tuple(key) if isinstance(key, tuple) else (key,): (float(mae), int(days))
+        for key, mae, days in zip(
+            station_skill.index,
+            station_skill["mae"].to_numpy(),
+            station_skill["days"].to_numpy(),
+        )
+        if pd.notna(mae)
+    }
+
+    for key, rows in work.groupby(["parameter", "lead_bucket"], sort=False):
+        global_model_bias = rows.groupby("modell", sort=False)["fehler"].transform("median")
+        residuals = rows["fehler"] - global_model_bias
+        if residuals.notna().any():
+            q10, q90 = np.nanquantile(residuals.to_numpy(dtype=float), [0.10, 0.90])
+            lookup["uncertainty"][tuple(key)] = (
+                float(q10),
+                float(q90),
+                int(residuals.notna().sum()),
+                int(rows["datum"].nunique()),
+            )
+
+    log(
+        "Historische Kennzahlen vorbereitet: "
+        f"{len(lookup['bias_global']):,} Modell-/Parameter-/Vorlaufgruppen, "
+        f"{len(lookup['bias_station']):,} Stations-Biaswerte, "
+        f"{len(lookup['skill_station']):,} Stations-Gütewerte."
+    )
+    return lookup
 
 
 # ============================================================================
@@ -1900,15 +2101,25 @@ def create_all_meteograms(
     run_timestamp: datetime,
 ) -> int:
     METEOGRAM_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    model_station_rows = model_forecasts.copy()
-    jonas_station_rows = jonas_forecasts[jonas_forecasts["record_type"] == "station"].copy()
+    # Modellwerte einmal nach Station gruppieren. Ein erneuter Filter über die
+    # gesamte Modelltabelle für jede der 448 Stationen ist unnötig teuer.
+    model_by_station = {
+        station_id: station_rows
+        for station_id, station_rows in model_forecasts.groupby(
+            "station_id",
+            sort=False,
+        )
+    }
+    jonas_station_rows = jonas_forecasts[
+        jonas_forecasts["record_type"] == "station"
+    ].copy()
     station_lookup = stations.set_index("station_id")
     created = 0
 
     for station_id, jonas_data in jonas_station_rows.groupby("station_id", sort=True):
         station = station_lookup.loc[station_id]
-        model_data = model_station_rows[model_station_rows["station_id"] == station_id]
-        if model_data.empty:
+        model_data = model_by_station.get(station_id)
+        if model_data is None or model_data.empty:
             continue
         filename = f"jonas_meteogramm_{station_id}_{safe_filename(station['name'])}.png"
         plot_station_meteogram(
@@ -2422,6 +2633,39 @@ def _jonas_calculate_event_effect(
     }
 
 
+def build_event_effect_lookup(event_history: pd.DataFrame) -> dict:
+    """Berechnet Stations-, Bundesland- und Deutschlandeffekte einmalig."""
+    lookup = {"station": {}, "state": {}, "germany": {}}
+    if event_history.empty:
+        return lookup
+
+    group_columns = ["parameter", "lead_bucket", "season"]
+    for base_key, base_rows in event_history.groupby(group_columns, sort=False):
+        base_key = tuple(base_key)
+        parameter = str(base_key[0])
+        germany_effect = _jonas_calculate_event_effect(base_rows, parameter)
+        if germany_effect is not None:
+            lookup["germany"][base_key] = germany_effect
+
+        for state, state_rows in base_rows.groupby("bundesland", sort=False):
+            effect = _jonas_calculate_event_effect(state_rows, parameter)
+            if effect is not None:
+                lookup["state"][base_key + (str(state),)] = effect
+
+        for station_id, station_rows in base_rows.groupby("station_id", sort=False):
+            effect = _jonas_calculate_event_effect(station_rows, parameter)
+            if effect is not None:
+                lookup["station"][base_key + (str(station_id),)] = effect
+
+    log(
+        "Ereignis-Lookups vorbereitet: "
+        f"{len(lookup['station']):,} Stationen, "
+        f"{len(lookup['state']):,} Bundeslandgruppen, "
+        f"{len(lookup['germany']):,} Deutschlandgruppen."
+    )
+    return lookup
+
+
 def estimate_ensemble_event_correction(
     event_history: pd.DataFrame,
     parameter: str,
@@ -2430,6 +2674,7 @@ def estimate_ensemble_event_correction(
     station_id: str,
     forecast_date: str,
     current_sunshine_fraction: float,
+    event_lookup: dict | None = None,
 ) -> dict:
     """Schätzt eine zusätzliche JONAS-Korrektur aus historischen Ereignissen.
 
@@ -2488,54 +2733,47 @@ def estimate_ensemble_event_correction(
 
     season = _jonas_season(target_date)
 
-    base = event_history[
-        (event_history["parameter"] == parameter)
-        & (event_history["lead_bucket"] == bucket)
-        & (event_history["season"] == season)
-    ].copy()
-
-    if base.empty:
-        return neutral
-
-    # Bei lokalen Ereignissen wird die Stationshistorie verwendet.
-    # Gibt es dort keine Ereignisse, wird auf Bundesland und Deutschland
-    # zurückgegriffen.
-    scopes = [
-        (
-            "Station",
-            base[
-                base["station_id"] == station_id
-            ],
-        ),
-        (
-            "Bundesland",
-            base[
-                base["bundesland"] == state
-            ],
-        ),
-        (
-            "Deutschland",
-            base,
-        ),
-    ]
-
     selected = None
 
-    for scope_name, scope_rows in scopes:
-        if scope_rows.empty:
-            continue
-
-        effect = _jonas_calculate_event_effect(
-            scope_rows,
-            parameter,
-        )
-
+    if event_lookup is not None:
+        base_key = (parameter, bucket, season)
+        effect = event_lookup["station"].get(base_key + (station_id,))
         if effect is not None:
-            selected = {
-                **effect,
-                "scope": scope_name,
-            }
-            break
+            selected = {**effect, "scope": "Station"}
+        else:
+            effect = event_lookup["state"].get(base_key + (state,))
+            if effect is not None:
+                selected = {**effect, "scope": "Bundesland"}
+            else:
+                effect = event_lookup["germany"].get(base_key)
+                if effect is not None:
+                    selected = {**effect, "scope": "Deutschland"}
+    else:
+        base = event_history[
+            (event_history["parameter"] == parameter)
+            & (event_history["lead_bucket"] == bucket)
+            & (event_history["season"] == season)
+        ].copy()
+
+        if base.empty:
+            return neutral
+
+        # Bei lokalen Ereignissen wird die Stationshistorie verwendet.
+        # Gibt es dort keine Ereignisse, wird auf Bundesland und Deutschland
+        # zurückgegriffen.
+        scopes = [
+            ("Station", base[base["station_id"] == station_id]),
+            ("Bundesland", base[base["bundesland"] == state]),
+            ("Deutschland", base),
+        ]
+
+        for scope_name, scope_rows in scopes:
+            if scope_rows.empty:
+                continue
+            effect = _jonas_calculate_event_effect(scope_rows, parameter)
+            if effect is not None:
+                selected = {**effect, "scope": scope_name}
+                break
 
     if selected is None:
         return neutral
@@ -2577,138 +2815,81 @@ def derive_tgk_from_tx_tn(
         "forecast_date",
     ]
 
-    lookup = {}
+    # Der bisherige Lookup verwendete bei doppelten Schlüsseln den letzten
+    # Datensatz. drop_duplicates(keep="last") erhält genau dieses Verhalten.
+    tx_rows = (
+        result[result["parameter"] == "TX"]
+        .drop_duplicates(identity_columns, keep="last")
+        .set_index(identity_columns)
+    )
+    tn_rows = (
+        result[result["parameter"] == "TN"]
+        .drop_duplicates(identity_columns, keep="last")
+        .set_index(identity_columns)
+    )
+    tgk_indices = result.index[result["parameter"] == "TGK"]
+    if len(tgk_indices) == 0:
+        log("TGK aus TX minus TN abgeleitet: 0 Werte")
+        return result
 
-    for index, row in result.iterrows():
-        key = tuple(
-            row[column]
-            for column in identity_columns
-        )
+    tgk_rows = result.loc[tgk_indices]
+    tgk_keys = pd.MultiIndex.from_frame(tgk_rows[identity_columns])
+    tx = tx_rows.reindex(tgk_keys)
+    tn = tn_rows.reindex(tgk_keys)
 
-        lookup[
-            key + (str(row["parameter"]),)
-        ] = index
+    def numeric_values(series: pd.Series) -> pd.Series:
+        values = pd.to_numeric(series, errors="coerce")
+        return values.where(np.isfinite(values) & values.gt(-999))
 
-    tgk_indices = result.index[
-        result["parameter"] == "TGK"
-    ]
+    tx_value = numeric_values(tx["prognose_jonas"])
+    tn_value = numeric_values(tn["prognose_jonas"])
+    valid = tx_value.notna() & tn_value.notna()
 
-    derived = 0
+    if not valid.any():
+        log("TGK aus TX minus TN abgeleitet: 0 Werte")
+        return result
 
-    for tgk_index in tgk_indices:
-        tgk_row = result.loc[tgk_index]
+    valid_indices = tgk_indices[valid.to_numpy()]
+    tgk_value = (tx_value[valid] - tn_value[valid]).clip(lower=0.0)
 
-        key = tuple(
-            tgk_row[column]
-            for column in identity_columns
-        )
+    result.loc[valid_indices, "prognose_jonas"] = tgk_value.to_numpy(dtype=float)
 
-        tx_index = lookup.get(
-            key + ("TX",)
-        )
-
-        tn_index = lookup.get(
-            key + ("TN",)
-        )
-
-        if tx_index is None or tn_index is None:
-            continue
-
-        tx = result.loc[tx_index]
-        tn = result.loc[tn_index]
-
-        tx_value = parse_number(
-            tx["prognose_jonas"]
-        )
-
-        tn_value = parse_number(
-            tn["prognose_jonas"]
-        )
-
-        if tx_value is None or tn_value is None:
-            continue
-
-        tgk_value = max(
-            0.0,
-            tx_value - tn_value,
-        )
-
-        tx_lower = parse_number(
-            tx["unsicherheit_unten"]
-        )
-
-        tx_upper = parse_number(
-            tx["unsicherheit_oben"]
-        )
-
-        tn_lower = parse_number(
-            tn["unsicherheit_unten"]
-        )
-
-        tn_upper = parse_number(
-            tn["unsicherheit_oben"]
-        )
-
-        if all(
-            value is not None
-            for value in [
-                tx_lower,
-                tx_upper,
-                tn_lower,
-                tn_upper,
-            ]
-        ):
-            lower = max(
-                0.0,
-                tx_lower - tn_upper,
-            )
-
-            upper = max(
-                0.0,
-                tx_upper - tn_lower,
-            )
-
-            if lower > upper:
-                lower, upper = upper, lower
-
-            width = upper - lower
-
-        else:
-            lower = np.nan
-            upper = np.nan
-            width = np.nan
-
-        result.at[
-            tgk_index,
-            "prognose_jonas",
-        ] = tgk_value
-
-        result.at[
-            tgk_index,
-            "unsicherheit_unten",
-        ] = lower
-
-        result.at[
-            tgk_index,
-            "unsicherheit_oben",
-        ] = upper
-
-        result.at[
-            tgk_index,
-            "unsicherheit_breite",
-        ] = width
-
-        result.at[
-            tgk_index,
-            "unsicherheit_methode",
-        ] = "Aus JONAS-TX minus JONAS-TN abgeleitet"
-
-        derived += 1
-
-    log(
-        f"TGK aus TX minus TN abgeleitet: {derived:,} Werte"
+    tx_lower = numeric_values(tx["unsicherheit_unten"])
+    tx_upper = numeric_values(tx["unsicherheit_oben"])
+    tn_lower = numeric_values(tn["unsicherheit_unten"])
+    tn_upper = numeric_values(tn["unsicherheit_oben"])
+    uncertainty_valid = (
+        valid
+        & tx_lower.notna()
+        & tx_upper.notna()
+        & tn_lower.notna()
+        & tn_upper.notna()
     )
 
+    lower = pd.Series(np.nan, index=tgk_indices, dtype=float)
+    upper = pd.Series(np.nan, index=tgk_indices, dtype=float)
+    if uncertainty_valid.any():
+        lower_values = (tx_lower[uncertainty_valid] - tn_upper[uncertainty_valid]).clip(lower=0.0)
+        upper_values = (tx_upper[uncertainty_valid] - tn_lower[uncertainty_valid]).clip(lower=0.0)
+        swap = lower_values > upper_values
+        lower_values, upper_values = (
+            lower_values.where(~swap, upper_values),
+            upper_values.where(~swap, lower_values),
+        )
+        uncertainty_indices = tgk_indices[uncertainty_valid.to_numpy()]
+        lower.loc[uncertainty_indices] = lower_values.to_numpy(dtype=float)
+        upper.loc[uncertainty_indices] = upper_values.to_numpy(dtype=float)
+
+    result.loc[valid_indices, "unsicherheit_unten"] = lower.loc[valid_indices].to_numpy()
+    result.loc[valid_indices, "unsicherheit_oben"] = upper.loc[valid_indices].to_numpy()
+    result.loc[valid_indices, "unsicherheit_breite"] = (
+        upper.loc[valid_indices] - lower.loc[valid_indices]
+    ).to_numpy()
+    result.loc[valid_indices, "unsicherheit_methode"] = (
+        "Aus JONAS-TX minus JONAS-TN abgeleitet"
+    )
+
+    log(f"TGK aus TX minus TN abgeleitet: {len(valid_indices):,} Werte")
     return result
 
 
@@ -2733,6 +2914,11 @@ def calculate_jonas_forecasts(
             history,
             stations,
         )
+
+    # Die historische Vergleichstabelle wird nur einmal aggregiert. Sämtliche
+    # späteren Bias-, Güte- und Unsicherheitsabfragen laufen über Lookups.
+    history_lookup = build_history_lookup(history)
+    event_lookup = build_event_effect_lookup(event_history)
 
     # Aktuelle Sonnenscheinprognose: Median der astronomisch normierten
     # Sonnenscheinanteile aller verfügbaren Modelle.
@@ -2768,29 +2954,53 @@ def calculate_jonas_forecasts(
     event_adjustment_sum = 0.0
     event_days_used = 0
 
-    for (
-        forecast_date,
-        station_id,
-        parameter,
-    ), group in model_forecasts.groupby(
-        [
-            "forecast_date",
-            "station_id",
-            "parameter",
-        ],
-        sort=True,
+    group_columns = ["forecast_date", "station_id", "parameter"]
+    forecast_rows = model_forecasts.sort_values(
+        group_columns,
+        kind="stable",
+    )
+    total_groups = int(forecast_rows[group_columns].drop_duplicates().shape[0])
+    calculation_started = time_module.perf_counter()
+
+    column_index = {name: index for index, name in enumerate(forecast_rows.columns)}
+    date_index = column_index["forecast_date"]
+    station_id_index = column_index["station_id"]
+    parameter_index = column_index["parameter"]
+    model_index = column_index["modell"]
+    bucket_index = column_index["lead_bucket"]
+    state_index = column_index["bundesland"]
+    value_index = column_index["value"]
+    lead_hours_index = column_index["lead_hours"]
+    run_init_index = column_index["modelllauf_utc"]
+    name_index = column_index["name"]
+    latitude_index = column_index["latitude"]
+    longitude_index = column_index["longitude"]
+    height_index = column_index["stationshoehe"]
+
+    forecast_iterator = itertools_groupby(
+        forecast_rows.itertuples(index=False, name=None),
+        key=lambda row: (
+            row[date_index],
+            row[station_id_index],
+            row[parameter_index],
+        ),
+    )
+
+    for group_number, ((forecast_date, station_id, parameter), rows_iterator) in enumerate(
+        forecast_iterator,
+        start=1,
     ):
-        station = group.iloc[0]
-        state = str(station["bundesland"])
+        group_records = list(rows_iterator)
+        station = group_records[0]
+        state = str(station[state_index])
+
+        bucket_counts = Counter(str(row[bucket_index]) for row in group_records)
+        dominant_bucket = min(bucket_counts, key=lambda bucket: (-bucket_counts[bucket], bucket))
 
         bucket_by_model = {
-            str(row["modell"]): str(row["lead_bucket"])
-            for row in group.to_dict("records")
+            str(row[model_index]): str(row[bucket_index])
+            for row in group_records
         }
-
-        dominant_bucket = str(
-            group["lead_bucket"].mode().iloc[0]
-        )
 
         available = []
         corrected_values = []
@@ -2800,28 +3010,29 @@ def calculate_jonas_forecasts(
         model_value_map = {}
         training_counts = {}
 
-        for row in group.to_dict("records"):
-            model = row["modell"]
+        for row in group_records:
+            model = row[model_index]
 
             bias, local_rows, local_days = estimate_model_bias(
                 history,
                 model,
                 parameter,
-                row["lead_bucket"],
+                row[bucket_index],
                 state,
                 station_id,
+                history_lookup,
             )
 
             corrected = apply_physical_bounds(
                 parameter,
-                float(row["value"]) - bias,
+                float(row[value_index]) - bias,
             )
 
             available.append(model)
             corrected_values.append(corrected)
 
             corrections[model] = bias
-            model_value_map[model] = float(row["value"])
+            model_value_map[model] = float(row[value_index])
             training_counts[model] = local_days
 
         weights_by_model = model_skill_weights(
@@ -2831,6 +3042,7 @@ def calculate_jonas_forecasts(
             available,
             state,
             station_id,
+            history_lookup,
         )
 
         for model in available:
@@ -2891,6 +3103,7 @@ def calculate_jonas_forecasts(
                 station_id,
                 forecast_date,
                 current_fraction,
+                event_lookup,
             )
 
         event_correction = float(
@@ -2925,6 +3138,7 @@ def calculate_jonas_forecasts(
                 float(base_jonas_value),
                 corrected_values,
                 model_weights,
+                history_lookup,
             )
         )
 
@@ -2955,11 +3169,15 @@ def calculate_jonas_forecasts(
 
         lead_hours = float(
             np.average(
-                group["lead_hours"].to_numpy(dtype=float)
+                [float(row[lead_hours_index]) for row in group_records]
             )
         )
-
-        run_init = group["modelllauf_utc"].max()
+        run_init_values = [
+            row[run_init_index]
+            for row in group_records
+            if pd.notna(row[run_init_index])
+        ]
+        run_init = max(run_init_values) if run_init_values else pd.NaT
 
         detail = {
             "prognose_jonas": jonas_value,
@@ -3052,16 +3270,24 @@ def calculate_jonas_forecasts(
             "record_type": "station",
             "region": state,
             "station_id": station_id,
-            "name": station["name"],
+            "name": station[name_index],
             "bundesland": state,
-            "latitude": float(station["latitude"]),
-            "longitude": float(station["longitude"]),
-            "stationshoehe": station["stationshoehe"],
+            "latitude": float(station[latitude_index]),
+            "longitude": float(station[longitude_index]),
+            "stationshoehe": station[height_index],
             "parameter": parameter,
             "parameter_name": PARAMETERS[parameter]["name"],
             "einheit": PARAMETERS[parameter]["unit"],
             **detail,
         })
+
+        if group_number % 1000 == 0 or group_number == total_groups:
+            elapsed = time_module.perf_counter() - calculation_started
+            log(
+                f"JONAS-Berechnung: {group_number:,}/{total_groups:,} Gruppen "
+                f"({group_number / max(total_groups, 1):.0%}), "
+                f"{elapsed / 60.0:.1f} min."
+            )
 
     if event_adjustment_count:
         mean_adjustment = (
