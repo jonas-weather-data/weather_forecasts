@@ -2106,7 +2106,15 @@ def create_all_maps(
 
     for day_number, forecast_date in enumerate(forecast_dates, start=1):
         log(f"\nJONAS-KARTEN – PROGNOSETAG {day_number}: {forecast_date}")
-        forecast_start = run_timestamp + timedelta(days=day_number - 1)
+
+        # Jeder Prognosetag läuft als vollständiger Kalendertag
+        # von 00:00 UTC bis 00:00 UTC des Folgetages.
+        forecast_start = datetime.combine(
+            date.fromisoformat(str(forecast_date)),
+            time.min,
+            tzinfo=timezone.utc,
+        )
+
         for parameter in REQUESTED_PARAMETERS:
             gdf = create_map_geodata(station_rows, forecast_date, parameter)
             output_file = MAP_OUTPUT_DIR / (
