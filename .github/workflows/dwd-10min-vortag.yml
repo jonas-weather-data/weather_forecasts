@@ -1,4 +1,4 @@
-name: DWD 10-Minuten-Tageswerte â€“ Vortagsarchiv
+name: DWD 10-Minuten-Tageswerte – Vortagsarchiv
 
 permissions:
   contents: write
@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: NÃ¤chtlichen AuslÃ¶ser prÃ¼fen
+      - name: Nächtlichen Auslöser prüfen
         id: trigger
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -49,19 +49,19 @@ jobs:
 
               if not value:
                   run_import = False
-                  print("Startzeit des auslÃ¶senden Live-Workflows fehlt: Ã¼bersprungen.")
+                  print("Startzeit des auslösenden Live-Workflows fehlt: übersprungen.")
               else:
                   started = datetime.fromisoformat(value.replace("Z", "+00:00"))
                   started = started.astimezone(timezone.utc)
                   run_import = started.hour == 0 and 15 <= started.minute < 35
 
                   print(
-                      f"AuslÃ¶sender DWD-Live-Lauf: {started:%H:%M} UTC. "
+                      f"Auslösender DWD-Live-Lauf: {started:%H:%M} UTC. "
                       f"Vortagsimport: {'ja' if run_import else 'nein'}."
                   )
           else:
               run_import = True
-              print("Manueller oder direkter Dispatch: Vortagsimport wird ausgefÃ¼hrt.")
+              print("Manueller oder direkter Dispatch: Vortagsimport wird ausgeführt.")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"run={str(run_import).lower()}\n")
@@ -102,7 +102,7 @@ jobs:
           echo "DWD-Monatsarchiv vorhanden: $ARCHIVE"
           ls -lh "$ARCHIVE"
 
-      - name: DWD-Tagesarchiv konfliktfrei verÃ¶ffentlichen
+      - name: DWD-Tagesarchiv konfliktfrei veröffentlichen
         if: steps.trigger.outputs.run == 'true'
         shell: bash
         run: |
@@ -110,7 +110,7 @@ jobs:
             "DWD-10-Minuten-Tagesarchiv aktualisieren" \
             "data/observations/dwd/daily/"
 
-      - name: Nachtlauf Ã¼berspringen
+      - name: Nachtlauf überspringen
         if: steps.trigger.outputs.run != 'true'
         run: |
-          echo "Kein nÃ¤chtlicher 00:20-UTC-Lauf: Vortagsimport wird Ã¼bersprungen."
+          echo "Kein nächtlicher 00:20-UTC-Lauf: Vortagsimport wird übersprungen."

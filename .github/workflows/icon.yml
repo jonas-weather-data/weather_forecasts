@@ -160,7 +160,7 @@ jobs:
             "models/icon/code/icon_archive/" \
             "models/icon/code/icon_maps/"
 
-      - name: Monatsvorhersage nach Modelllauf auslÃ¶sen
+      - name: Monatsvorhersage nach Modelllauf auslösen
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -34,7 +34,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Monatsvorhersage-AbhÃ¤ngigkeiten installieren
+      - name: Monatsvorhersage-Abhängigkeiten installieren
         run: |
           python -m pip install --upgrade pip
           python -m pip install matplotlib numpy scipy pyproj "shapely>=2.0,<2.1"
@@ -53,7 +53,7 @@ jobs:
             python "$SCRIPT"
           fi
 
-      - name: Neue Verzeichnisstruktur prÃ¼fen
+      - name: Neue Verzeichnisstruktur prüfen
         shell: bash
         run: |
           set -euo pipefail
@@ -75,22 +75,22 @@ jobs:
           next_count=$(find "$BASE/next_month/bundeslaender" -type f -name '*.png' | wc -l)
 
           if [[ "$current_count" -ne 39 ]]; then
-            echo "Erwartet: 39 aktuelle BundeslÃ¤nderdiagramme; gefunden: $current_count"
+            echo "Erwartet: 39 aktuelle Bundesländerdiagramme; gefunden: $current_count"
             exit 1
           fi
 
           if [[ "$next_count" -ne 39 ]]; then
-            echo "Erwartet: 39 Folgemonats-BundeslÃ¤nderdiagramme; gefunden: $next_count"
+            echo "Erwartet: 39 Folgemonats-Bundesländerdiagramme; gefunden: $next_count"
             exit 1
           fi
 
-          echo "Neue Struktur vollstÃ¤ndig:"
+          echo "Neue Struktur vollständig:"
           echo "3 aktuelle Deutschlanddiagramme"
-          echo "39 aktuelle BundeslÃ¤nderdiagramme"
+          echo "39 aktuelle Bundesländerdiagramme"
           echo "3 Folgemonats-Deutschlanddiagramme"
-          echo "39 Folgemonats-BundeslÃ¤nderdiagramme"
+          echo "39 Folgemonats-Bundesländerdiagramme"
 
-      - name: Diagramme konfliktfrei verÃ¶ffentlichen
+      - name: Diagramme konfliktfrei veröffentlichen
         shell: bash
         run: |
           bash .github/scripts/publish_generated.sh \

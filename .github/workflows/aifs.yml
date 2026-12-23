@@ -122,7 +122,7 @@ jobs:
             "models/aifs/code/aifs_archive/" \
             "models/aifs/code/aifs_maps/"
 
-      - name: Monatsvorhersage nach Modelllauf auslÃ¶sen
+      - name: Monatsvorhersage nach Modelllauf auslösen
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
