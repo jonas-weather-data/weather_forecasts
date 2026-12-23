@@ -6,14 +6,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  workflow_run:
-    workflows:
-      - UKMO Forecast Maps
-    types:
-      - completed
-    branches:
-      - main
-
 concurrency:
   group: ukmo-climate-deviations
   cancel-in-progress: false

@@ -7,10 +7,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - mosmix-meteogramme-update
-
 concurrency:
   group: mosmix-meteogramme
   cancel-in-progress: false

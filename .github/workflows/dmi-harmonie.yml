@@ -6,10 +6,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - dmi-update
-
 concurrency:
   group: dmi-harmonie-germany
   cancel-in-progress: false

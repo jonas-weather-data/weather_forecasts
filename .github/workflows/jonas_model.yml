@@ -3,10 +3,6 @@ name: JONAS Multi-Modell-Prognose
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - jonas-update
-
 permissions:
   contents: write
 

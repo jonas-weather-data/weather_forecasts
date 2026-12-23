@@ -11,10 +11,6 @@ on:
         required: false
         type: string
 
-  repository_dispatch:
-    types:
-      - monthly-forecast-update
-
 concurrency:
   group: dwd-monthly-forecast-charts
   cancel-in-progress: false

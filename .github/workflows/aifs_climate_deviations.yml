@@ -6,18 +6,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - aifs-update
-
-  workflow_run:
-    workflows:
-      - ECMWF AIFS Forecast Maps
-    types:
-      - completed
-    branches:
-      - main
-
 concurrency:
   group: aifs-climate-deviations
   cancel-in-progress: false

@@ -7,10 +7,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - mosmix-update
-
 # Verhindert parallele Läufe, die sich beim Push überschneiden könnten.
 concurrency:
   group: dwd-mosmix-germany
@@ -107,11 +103,3 @@ jobs:
           bash .github/scripts/publish_generated.sh \
             "DWD MOSMIX-Prognosekarten aktualisieren" \
             "models/mosmix/output/germany/"
-
-      - name: Monatsvorhersage nach Modelllauf auslösen
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api --method POST \
-            "repos/${GITHUB_REPOSITORY}/dispatches" \
-            -f event_type=monthly-forecast-update

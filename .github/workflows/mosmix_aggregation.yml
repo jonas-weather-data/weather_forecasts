@@ -7,10 +7,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - mosmix-aggregation-update
-
 # Verhindert parallele Läufe, die sich beim Push überschneiden könnten.
 concurrency:
   group: dwd-mosmix-germany

@@ -7,10 +7,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - mosmix-forecast
-
 concurrency:
   group: dwd-mosmix-forecast-data
   cancel-in-progress: false

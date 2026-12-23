@@ -6,18 +6,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - aladin-update
-
-  workflow_run:
-    workflows:
-      - ALADIN Forecast Maps
-    types:
-      - completed
-    branches:
-      - main
-
 concurrency:
   group: aladin-climate-deviations
   cancel-in-progress: false

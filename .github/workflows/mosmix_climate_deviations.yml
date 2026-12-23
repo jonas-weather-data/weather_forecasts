@@ -6,19 +6,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - mosmix-update
-
-  workflow_run:
-    workflows:
-      - DWD MOSMIX Forecast Maps
-      - MOSMIX Forecast Maps
-    types:
-      - completed
-    branches:
-      - main
-
 concurrency:
   group: mosmix-climate-deviations
   cancel-in-progress: false

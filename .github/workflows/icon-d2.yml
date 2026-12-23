@@ -6,10 +6,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - icon-d2-update
-
 concurrency:
   group: dwd-icon-d2-germany
   cancel-in-progress: false

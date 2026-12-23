@@ -11,18 +11,6 @@ on:
         required: false
         type: string
 
-  repository_dispatch:
-    types:
-      - dwd-10min-vortag-update
-
-  workflow_run:
-    workflows:
-      - DWD Live Extremtemperaturen
-    types:
-      - completed
-    branches:
-      - main
-
 concurrency:
   group: dwd-10min-vortag-archiv
   cancel-in-progress: false

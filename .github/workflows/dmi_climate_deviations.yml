@@ -6,18 +6,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - dmi-update
-
-  workflow_run:
-    workflows:
-      - DMI HARMONIE DINI Forecast Maps
-    types:
-      - completed
-    branches:
-      - main
-
 concurrency:
   group: dmi-harmonie-climate-deviations
   cancel-in-progress: false

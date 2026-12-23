@@ -6,10 +6,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - icon-update
-
 concurrency:
   group: dwd-icon-global-germany
   cancel-in-progress: false
@@ -159,11 +155,3 @@ jobs:
             "DWD ICON-Global-Prognose und Karten aktualisieren" \
             "models/icon/code/icon_archive/" \
             "models/icon/code/icon_maps/"
-
-      - name: Monatsvorhersage nach Modelllauf auslösen
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api --method POST \
-            "repos/${GITHUB_REPOSITORY}/dispatches" \
-            -f event_type=monthly-forecast-update

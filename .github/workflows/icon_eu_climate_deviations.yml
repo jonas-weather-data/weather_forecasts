@@ -6,18 +6,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - icon-eu-update
-
-  workflow_run:
-    workflows:
-      - DWD ICON-EU Forecast Maps
-    types:
-      - completed
-    branches:
-      - main
-
 concurrency:
   group: icon-eu-climate-deviations
   cancel-in-progress: false

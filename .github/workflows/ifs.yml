@@ -6,10 +6,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  repository_dispatch:
-    types:
-      - ifs-update
-
 concurrency:
   group: ecmwf-ifs-germany
   cancel-in-progress: false
@@ -121,11 +117,3 @@ jobs:
             "ECMWF IFS-Prognose und Karten aktualisieren" \
             "models/ifs/code/ifs_archive/" \
             "models/ifs/code/ifs_maps/"
-
-      - name: Monatsvorhersage nach Modelllauf auslösen
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api --method POST \
-            "repos/${GITHUB_REPOSITORY}/dispatches" \
-            -f event_type=monthly-forecast-update

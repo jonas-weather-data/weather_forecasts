@@ -5,12 +5,12 @@
 
 Datenquellen:
 - DWD-Tagesarchiv: data/observations/dwd/daily/YYYY-MM.csv.gz
-- Modellarchive: bestehende Monatsarchive der acht zugelassenen Modelle
+- Modellarchive: bestehende Monatsarchive der sieben zugelassenen Modelle
 - Monats-Durchschnittswerte: data/reference/climate/monthly_averages_91_20.csv
 - Tages-Durchschnittswerte und Korrekturfaktoren: data/reference/climate/daily_averages_91_20.csv
 
-Es werden keine Wetter-APIs aufgerufen. ICON-D2, ALADIN und DMI-HARMONIE
-werden nicht berücksichtigt.
+Es werden keine Wetter-APIs aufgerufen. ICON-D2, ALADIN, DMI-HARMONIE
+und ICON-EU werden nicht berücksichtigt.
 
 Aufruf:
     python analysis/climate/monthly_forecast/dwd_monatsvorhersage.py
@@ -49,7 +49,7 @@ MAX_RUN_AGE_DAYS = 10
 STATE_EXCLUDE = {"Berlin", "Bremen", "Hamburg"}
 EXPECTED_STATE_COUNT = 13
 
-# ICON-D2, ALADIN und DMI-HARMONIE sind bewusst ausgeschlossen.
+# ICON-D2, ALADIN, DMI-HARMONIE und ICON-EU sind bewusst ausgeschlossen.
 # Die Dateipfade und Präfixe entsprechen dem tatsächlichen Repository-Aufbau.
 MODEL_ARCHIVES: dict[str, tuple[str, str]] = {
     "mosmix": (
@@ -62,7 +62,6 @@ MODEL_ARCHIVES: dict[str, tuple[str, str]] = {
     "aifs": ("models/aifs/code/aifs_archive", "aifs_"),
     "ukmo": ("models/ukmo/code/ukmo_archive", "ukmo_"),
     "gem": ("models/gem/code/gem_archive", "gem_"),
-    "icon-eu": ("models/icon-eu/code/icon_eu_archive", "icon_"),
 }
 
 MODEL_LABELS = {
@@ -73,7 +72,6 @@ MODEL_LABELS = {
     "aifs": "AIFS",
     "ukmo": "UKMO",
     "gem": "GEM",
-    "icon-eu": "ICON-EU",
 }
 
 # Farben der bisherigen C#-Diagramme (ModelColors.cs); für die vier
@@ -86,7 +84,6 @@ MODEL_COLORS = {
     "aifs": "#D77620",
     "ukmo": "#00A0A0",
     "gem": "#824B1E",
-    "icon-eu": "#00838F",
 }
 
 COLOR_OBS = "#009600"
@@ -817,24 +814,16 @@ def build_chart_series(
                 plotted_value = running_sum
             points.append((forecast_day.day, plotted_value))
 
-        # Modell-Endwert für die vollständige Monatsschätzung: fehlende
-        # Prognosetage werden mit dem Tages-Durchschnittswert ergänzt. Die
-        # gezeichnete Modelllinie selbst endet am letzten echten Modelltag.
-        estimated_values: list[float] = []
-        for day in month_days:
-            if day < as_of and day in obs_by_day:
-                estimated_values.append(obs_by_day[day])
-            elif day >= as_of and day in daily_forecasts:
-                estimated_values.append(daily_forecasts[day])
-            else:
-                estimated_values.append(daily_average_values[day.day - 1])
-
+        # Der Legendenwert ist exakt der letzte Punkt der Modelllinie.
+        # Grundlage sind ausschließlich echte DWD-Beobachtungen vor as_of
+        # und echte Prognosewerte dieses Modells ab as_of. Fehlende
+        # Prognosetage bleiben unberücksichtigt; weder Klimamittelwerte noch
+        # sonstige DWD-Werte dürfen die Modellreihe auffüllen.
+        estimate = points[-1][1]
         if kind == "mean":
-            estimate = sum(estimated_values) / len(estimated_values)
             comparison = estimate - monthly_average
             label = f"{MODEL_LABELS[model]}={estimate:.2f} ({comparison:+.2f})"
         else:
-            estimate = sum(estimated_values)
             percent = estimate / monthly_average * 100.0 if monthly_average > 0 else 0.0
             label = f"{MODEL_LABELS[model]}={estimate:.1f} ({percent:.1f}%)"
 
@@ -1257,7 +1246,7 @@ def main() -> int:
     log(f"Stichtag:   {as_of:%d.%m.%Y}")
     log(f"Monat:      {MONTH_NAMES_DE[as_of.month - 1]} {as_of.year}")
     log(f"Modelle:    {', '.join(MODEL_LABELS[model] for model in MODEL_ARCHIVES)}")
-    log("Ausgeschlossen: ICON-D2, ALADIN, DMI-HARMONIE")
+    log("Ausgeschlossen: ICON-D2, ALADIN, DMI-HARMONIE, ICON-EU")
 
     stations = load_stations(root)
     log(f"DWD-Stationen: {len(stations)}")

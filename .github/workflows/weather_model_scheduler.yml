@@ -1,16 +1,40 @@
-
 name: Wettermodelle – täglicher Gesamtablauf
+run-name: >-
+  Wettersteuerung | task=${{ inputs.task || 'scheduler' }} | cycle=${{ inputs.cycle || '-' }} | index=${{ inputs.index || '-' }} | slot=${{ inputs.slot || '-' }} | attempt=${{ inputs.attempt || '1' }}
 
 on:
   workflow_dispatch:
     inputs:
-      cycle:
-        description: Optional morgen oder abend
+      task:
+        description: Aufgabe (scheduler = Zeitsteuerung)
         required: false
         type: choice
+        default: scheduler
         options:
-          - morgen
-          - abend
+          - scheduler
+          - live_extreme
+          - nightly_dwd
+          - sunshine_record
+          - model
+          - climate
+          - jonas
+      cycle:
+        description: Modellzyklus (morgen oder abend)
+        required: false
+        type: string
+      index:
+        description: Modellindex 0–10
+        required: false
+        type: string
+      slot:
+        description: Eindeutiger Zeit-Slot der Tagesaufgabe
+        required: false
+        type: string
+      attempt:
+        description: Wiederholungsversuch
+        required: false
+        type: string
+        default: '1'
 
   repository_dispatch:
     types:
@@ -21,745 +45,562 @@ permissions:
   contents: write
 
 concurrency:
-  group: weather-model-scheduler
+  group: >-
+    ${{ (inputs.task == 'model' || inputs.task == 'climate' || inputs.task == 'jonas') && 'weather-model-cycle' || (inputs.task == 'live_extreme') && 'weather-live-extreme' || (inputs.task == 'nightly_dwd') && 'weather-nightly-dwd' || (inputs.task == 'sunshine_record') && 'weather-sunshine-record' || 'weather-scheduler-tick' }}
   cancel-in-progress: false
 
 jobs:
-  schedule:
+  scheduler:
+    if: github.event_name == 'repository_dispatch' || inputs.task == 'scheduler'
     runs-on: ubuntu-latest
-    timeout-minutes: 360
-
+    timeout-minutes: 5
     steps:
-      - name: Modellstarts steuern
+      - name: Fällige Aufgabe bestimmen und starten
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          CYCLE_INPUT: ${{ github.event.client_payload.cycle || inputs.cycle || '' }}
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          log() {
-            printf '%s\n' "$*" >&2
-          }
+          log() { printf '%s\n' "$*"; }
 
-          # --------------------------------------------------
-          # ROBUSTE GITHUB-API-LESEZUGRIFFE
-          # --------------------------------------------------
+          now_epoch=$(date +%s)
+          local_date=$(TZ=Europe/Berlin date -d "@$now_epoch" +%F)
+          local_time=$(TZ=Europe/Berlin date -d "@$now_epoch" +%H:%M)
+          local_hour=$(TZ=Europe/Berlin date -d "@$now_epoch" +%H)
+          local_minute=$(TZ=Europe/Berlin date -d "@$now_epoch" +%M)
+          day_start=$(TZ=Europe/Berlin date -d "$local_date 00:00:00" +%s)
 
-          gh_api_get() {
-            local endpoint="$1"
-            local attempt response error_file error_text
+          runs_json=$(gh api \
+            "repos/${GH_REPO}/actions/workflows/weather_model_scheduler.yml/runs?branch=main&per_page=100")
 
-            for attempt in 1 2 3 4 5; do
-              error_file=$(mktemp)
-
-              if response=$(gh api "$endpoint" 2>"$error_file"); then
-                if jq -e 'type == "object" and (has("message") | not)' \
-                  >/dev/null 2>&1 <<< "$response"; then
-                  rm -f "$error_file"
-                  printf '%s\n' "$response"
-                  return 0
-                fi
-
-                error_text="Ungültige API-Antwort"
-              else
-                error_text=$(tr '\n' ' ' < "$error_file")
-                [[ -n "$error_text" ]] || error_text="Unbekannter API-Fehler"
-              fi
-
-              rm -f "$error_file"
-
-              log "GitHub-API vorübergehend nicht verfügbar (${attempt}/5): ${error_text}"
-
-              if (( attempt < 5 )); then
-                sleep "$((attempt * 3))"
-              fi
-            done
-
-            log "GitHub-API nach fünf Versuchen weiterhin nicht erreichbar: ${endpoint}"
-            return 1
-          }
-
-          # --------------------------------------------------
-          # ZEITFENSTER UND ZYKLUS
-          # --------------------------------------------------
-
-          now=$(date +%s)
-          local_date=$(TZ=Europe/Berlin date +%F)
-          local_time=$(TZ=Europe/Berlin date +%H:%M)
-          local_hour=$(TZ=Europe/Berlin date +%H)
-
-          if [[ -n "$CYCLE_INPUT" ]]; then
-            cycle="$CYCLE_INPUT"
-          elif (( 10#$local_hour < 12 )); then
-            cycle="morgen"
-          else
-            cycle="abend"
+          if ! jq -e '(.workflow_runs | type) == "array"' >/dev/null <<< "$runs_json"; then
+            log "FEHLER: GitHub lieferte keine gültige Liste der Workflow-Läufe."
+            exit 1
           fi
 
-          case "$cycle" in
-            morgen)
-              first_slot="05:10"
-              end_time="11:00"
-              slots=(
-                "05:10"
-                "05:40"
-                "06:10"
-                "06:40"
-                "07:10"
-                "07:40"
-                "08:10"
-                "08:40"
-                "09:10"
-                "09:40"
-                "10:10"
+          # Der Anzeigename wird über run-name mit task/cycle/index/slot versehen.
+          latest_run() {
+            local signature="$1"
+            jq -c --arg signature "$signature" --argjson day_start "$day_start" '
+              [
+                .workflow_runs[]
+                | select((.created_at | fromdateiso8601) >= $day_start)
+                | select((.display_title // "") | contains($signature))
+              ]
+              | sort_by(.created_at)
+              | last // empty
+            ' <<< "$runs_json"
+          }
+
+          dispatch_task() {
+            local task="$1"
+            local cycle="${2:--}"
+            local index="${3:--}"
+            local slot="${4:--}"
+            local attempt="${5:-1}"
+
+            log "Starte task=${task}, cycle=${cycle}, index=${index}, slot=${slot}, Versuch ${attempt}."
+            gh api --method POST \
+              "repos/${GH_REPO}/actions/workflows/weather_model_scheduler.yml/dispatches" \
+              -f ref=main \
+              -f "inputs[task]=${task}" \
+              -f "inputs[cycle]=${cycle}" \
+              -f "inputs[index]=${index}" \
+              -f "inputs[slot]=${slot}" \
+              -f "inputs[attempt]=${attempt}" >/dev/null
+          }
+
+          start_once_or_retry() {
+            local task="$1"
+            local slot="$2"
+            local signature="| task=${task} | cycle=- | index=- | slot=${slot} |"
+            local previous status conclusion display attempt
+
+            previous=$(latest_run "$signature")
+            if [[ -z "$previous" ]]; then
+              dispatch_task "$task" '-' '-' "$slot" 1
+              return
+            fi
+
+            status=$(jq -r '.status // empty' <<< "$previous")
+            conclusion=$(jq -r '.conclusion // empty' <<< "$previous")
+            display=$(jq -r '.display_title // empty' <<< "$previous")
+
+            if [[ "$status" == "queued" || "$status" == "in_progress" ]]; then
+              log "${task} für ${slot} läuft bereits."
+              return
+            fi
+            if [[ "$conclusion" == "success" ]]; then
+              log "${task} für ${slot} ist bereits erfolgreich abgeschlossen."
+              return
+            fi
+
+            attempt=$(sed -n 's/.*| attempt=\([0-9][0-9]*\)$/\1/p' <<< "$display")
+            attempt=${attempt:-1}
+            if (( attempt < 3 )); then
+              dispatch_task "$task" '-' '-' "$slot" "$((attempt + 1))"
+            else
+              log "${task} für ${slot} ist nach drei Versuchen fehlgeschlagen; keine weitere automatische Wiederholung."
+            fi
+          }
+
+          # 1. Live-Extremtemperaturen: alle 30 Minuten.
+          # Bei 5-Minuten-Ticks bleibt jeweils ein 15-Minuten-Startfenster,
+          # damit kurze Verzögerungen bei GitHub Actions den Lauf nicht auslassen.
+          minute_number=$((10#$local_minute))
+          live_slot=''
+          if (( minute_number <= 14 )); then
+            live_slot="${local_date}-${local_hour}00"
+          elif (( minute_number >= 30 && minute_number <= 44 )); then
+            live_slot="${local_date}-${local_hour}30"
+          fi
+          if [[ -n "$live_slot" ]]; then
+            start_once_or_retry live_extreme "$live_slot"
+          fi
+
+          # 2. Nächtliche DWD-Kette: 03:00 Uhr Europe/Berlin.
+          # Import -> Tageswertearchiv -> Modellvergleich -> PDF-Berichte.
+          if [[ "$local_time" > '02:59' && "$local_time" < '04:00' ]]; then
+            start_once_or_retry nightly_dwd "$local_date"
+          fi
+
+          # 3. Sonnenscheinrekord: 11:05 MEZ bzw. 12:05 MESZ.
+          # Beide Zeitpunkte entsprechen 10:05 UTC.
+          utc_hour=$(date -u -d "@$now_epoch" +%H)
+          utc_minute=$(date -u -d "@$now_epoch" +%M)
+          if [[ "$utc_hour" == '10' ]] && (( 10#$utc_minute >= 5 && 10#$utc_minute <= 19 )); then
+            start_once_or_retry sunshine_record "$local_date"
+          fi
+
+          # 4. Modellzyklus. Jede Folgestufe startet erst nach erfolgreichem
+          # Abschluss der vorherigen Stufe und frühestens zum 30-Minuten-Slot.
+          cycle=''
+          cycle_start_text=''
+          if [[ "$local_time" > '17:09' ]]; then
+            # Ein noch nicht abgeschlossener Morgenzyklus wird zuerst beendet.
+            morning_latest=$(latest_run '| cycle=morgen | index=')
+            if [[ -n "$morning_latest" ]]; then
+              morning_status=$(jq -r '.status // empty' <<< "$morning_latest")
+              morning_conclusion=$(jq -r '.conclusion // empty' <<< "$morning_latest")
+              morning_display=$(jq -r '.display_title // empty' <<< "$morning_latest")
+              morning_task=$(sed -n 's/.*| task=\([^|]*\) |.*/\1/p' <<< "$morning_display" | xargs)
+              morning_attempt=$(sed -n 's/.*| attempt=\([0-9][0-9]*\)$/\1/p' <<< "$morning_display")
+              morning_attempt=${morning_attempt:-1}
+              if [[ "$morning_status" == 'queued' || "$morning_status" == 'in_progress' || ( "$morning_conclusion" == 'success' && "$morning_task" != 'jonas' ) || ( "$morning_conclusion" != 'success' && "$morning_attempt" -lt 3 ) ]]; then
+                cycle='morgen'
+                cycle_start_text='05:10'
+              else
+                cycle='abend'
+                cycle_start_text='17:10'
+              fi
+            else
+              cycle='abend'
+              cycle_start_text='17:10'
+            fi
+          elif [[ "$local_time" > '05:09' ]]; then
+            cycle='morgen'
+            cycle_start_text='05:10'
+          fi
+
+          if [[ -n "$cycle" ]]; then
+            cycle_start=$(TZ=Europe/Berlin date -d "$local_date $cycle_start_text" +%s)
+            latest=$(latest_run "| cycle=${cycle} | index=")
+
+            if [[ -z "$latest" ]]; then
+              # Ein Zyklus darf innerhalb der ersten sechs Stunden nach seinem
+              # geplanten Start nachgeholt werden, falls ein Tick verspätet war.
+              if (( now_epoch >= cycle_start && now_epoch < cycle_start + 21600 )); then
+                dispatch_task model "$cycle" 0 '-'
+              else
+                log "Kein neuer ${cycle}-Zyklus: Startfenster ist vorbei."
+              fi
+            else
+              status=$(jq -r '.status // empty' <<< "$latest")
+              conclusion=$(jq -r '.conclusion // empty' <<< "$latest")
+              display=$(jq -r '.display_title // empty' <<< "$latest")
+
+              if [[ "$status" == 'queued' || "$status" == 'in_progress' ]]; then
+                log "Der ${cycle}-Zyklus läuft bereits."
+              elif [[ "$conclusion" != 'success' ]]; then
+                attempt=$(sed -n 's/.*| attempt=\([0-9][0-9]*\)$/\1/p' <<< "$display")
+                attempt=${attempt:-1}
+                task=$(sed -n 's/.*| task=\([^|]*\) |.*/\1/p' <<< "$display" | xargs)
+                index=$(sed -n 's/.*| index=\([^|]*\) |.*/\1/p' <<< "$display" | xargs)
+                failed_started=$(jq -r '.run_started_at // .created_at // empty' <<< "$latest")
+                retry_not_before=$now_epoch
+                if [[ -n "$failed_started" ]]; then
+                  failed_started_epoch=$(date -d "$failed_started" +%s)
+                  retry_not_before=$((failed_started_epoch + 900))
+                fi
+                if (( attempt < 3 && now_epoch >= retry_not_before )); then
+                  dispatch_task "$task" "$cycle" "$index" '-' "$((attempt + 1))"
+                elif (( attempt < 3 )); then
+                  retry_local=$(TZ=Europe/Berlin date -d "@$retry_not_before" +%H:%M)
+                  log "Wiederholung für ${task} frühestens um ${retry_local} Uhr (15-Minuten-Abstand)."
+                else
+                  log "${cycle}-Zyklus abgebrochen: ${task} ist nach drei Versuchen fehlgeschlagen."
+                fi
+              else
+                task=$(sed -n 's/.*| task=\([^|]*\) |.*/\1/p' <<< "$display" | xargs)
+                index=$(sed -n 's/.*| index=\([^|]*\) |.*/\1/p' <<< "$display" | xargs)
+                previous_started=$(jq -r '.run_started_at // .created_at // empty' <<< "$latest")
+                minimum_next_start=$now_epoch
+                if [[ -n "$previous_started" ]]; then
+                  previous_started_epoch=$(date -d "$previous_started" +%s)
+                  minimum_next_start=$((previous_started_epoch + 900))
+                fi
+
+                case "$task" in
+                  model)
+                    next_index=$((10#$index + 1))
+                    if (( next_index <= 10 )); then
+                      next_slot=$((cycle_start + next_index * 1800))
+                      not_before=$next_slot
+                      if (( not_before < minimum_next_start )); then
+                        not_before=$minimum_next_start
+                      fi
+                      if (( now_epoch >= not_before )); then
+                        dispatch_task model "$cycle" "$next_index" '-'
+                      else
+                        next_local=$(TZ=Europe/Berlin date -d "@$not_before" +%H:%M)
+                        log "Nächstes Modell (${next_index}/10) frühestens um ${next_local} Uhr."
+                      fi
+                    elif (( now_epoch >= minimum_next_start )); then
+                      dispatch_task climate "$cycle" 0 '-'
+                    else
+                      next_local=$(TZ=Europe/Berlin date -d "@$minimum_next_start" +%H:%M)
+                      log "Klimaabweichungen frühestens um ${next_local} Uhr (mindestens 15 Minuten Workflow-Startabstand)."
+                    fi
+                    ;;
+                  climate)
+                    next_index=$((10#$index + 1))
+                    if (( now_epoch < minimum_next_start )); then
+                      next_local=$(TZ=Europe/Berlin date -d "@$minimum_next_start" +%H:%M)
+                      log "Nächster Klima-Workflow frühestens um ${next_local} Uhr (mindestens 15 Minuten Workflow-Startabstand)."
+                    elif (( next_index <= 10 )); then
+                      dispatch_task climate "$cycle" "$next_index" '-'
+                    else
+                      dispatch_task jonas "$cycle" '-'
+                    fi
+                    ;;
+                  jonas)
+                    log "Der ${cycle}-Zyklus einschließlich Klimaabweichungen und JONAS ist abgeschlossen."
+                    ;;
+                  *)
+                    log "Unbekannter letzter Zyklusschritt: ${task}."
+                    exit 1
+                    ;;
+                esac
+              fi
+            fi
+          fi
+
+  execute:
+    if: github.event_name == 'workflow_dispatch' && inputs.task != 'scheduler'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Python-Abhängigkeiten installieren
+        run: |
+          set -Eeuo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt eccodes
+
+      - name: Aufgabe ausführen
+        env:
+          TASK: ${{ inputs.task }}
+          CYCLE: ${{ inputs.cycle }}
+          MODEL_INDEX: ${{ inputs.index }}
+          SLOT: ${{ inputs.slot }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          publish() {
+            local message="$1"
+            shift
+            bash .github/scripts/publish_generated.sh "$message" "$@"
+          }
+
+          verify_model_outputs() {
+            local archive_dir="$1"
+            local maps_dir="$2"
+
+            test -d "$archive_dir" || {
+              echo "Modellarchiv fehlt: $archive_dir" >&2
+              return 1
+            }
+            find "$archive_dir" -type f -name '*.csv.gz' -size +0c | grep -q . || {
+              echo "Kein nichtleeres CSV-GZ-Modellarchiv gefunden: $archive_dir" >&2
+              return 1
+            }
+            test -d "$maps_dir" || {
+              echo "Kartenverzeichnis fehlt: $maps_dir" >&2
+              return 1
+            }
+            find "$maps_dir" -type f -name '*.png' -size +0c | grep -q . || {
+              echo "Keine nichtleere Modellkarte gefunden: $maps_dir" >&2
+              return 1
+            }
+          }
+
+          run_monthly_forecast() {
+            # Die Monatsdiagramme verwenden exakt sieben Modelle. ICON-EU wird
+            # zur Laufzeit aus den drei Konfigurationslisten entfernt, ohne
+            # die übrigen Auswertungslogiken zu verändern.
+            python - <<'PY'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("analysis/climate/monthly_forecast").resolve()))
+          import dwd_monatsvorhersage as forecast
+
+          expected = {"mosmix", "icon", "gfs", "ifs", "aifs", "ukmo", "gem"}
+          configured = set(forecast.MODEL_ARCHIVES)
+          if configured != expected:
+              raise SystemExit(
+                  "Monatsvorhersage muss exakt sieben Modelle verwenden; "
+                  f"gefunden: {sorted(configured)}"
               )
+
+          import dwd_monatsvorhersage_raster as raster
+          raise SystemExit(raster.main())
+          PY
+
+            local base='output/images/monthly_forecast'
+            for month in current_month next_month; do
+              for file in temperatur.png niederschlag.png sonnenschein.png; do
+                test -s "$base/$month/germany/$file" || {
+                  echo "Monatsdiagramm fehlt: $base/$month/germany/$file" >&2
+                  return 1
+                }
+              done
+
+              state_count=$(find "$base/$month/bundeslaender" -type f -name '*.png' | wc -l)
+              if [[ "$state_count" -ne 39 ]]; then
+                echo "Erwartet: 39 Bundesländerdiagramme für $month; gefunden: $state_count" >&2
+                return 1
+              fi
+            done
+            publish "DWD-Monatsvorhersage aktualisieren" "output/images/monthly_forecast/"
+          }
+
+          case "$TASK" in
+            live_extreme)
+              python analysis/live/live_extrem_temps.py
+              for file in extrema_txk.png extrema_tnk.png extrema_tgk.png extrema_ttt.png extrema_sund1.png extrema_rr1c.png extrema_fx1.png; do
+                test -s "analysis/live/output/$file" || {
+                  echo "Live-Karte fehlt: $file" >&2
+                  exit 1
+                }
+              done
+              publish "DWD Live-Extremtemperaturkarten aktualisieren" "analysis/live/output/extrema_txk.png" "analysis/live/output/extrema_tnk.png" "analysis/live/output/extrema_tgk.png" "analysis/live/output/extrema_ttt.png" "analysis/live/output/extrema_sund1.png" "analysis/live/output/extrema_rr1c.png" "analysis/live/output/extrema_fx1.png"
               ;;
-            abend)
-              first_slot="17:10"
-              end_time="23:00"
-              slots=(
-                "17:10"
-                "17:40"
-                "18:10"
-                "18:40"
-                "19:10"
-                "19:40"
-                "20:10"
-                "20:40"
-                "21:10"
-                "21:40"
-                "22:10"
-              )
+
+            nightly_dwd)
+              python analysis/dwd/observation_history/dwd_10min_vortag.py
+              target_month=$(python - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          print((datetime.now(timezone.utc).date() - timedelta(days=1)).strftime("%Y-%m"))
+          PY
+          )
+              test -s "data/observations/dwd/daily/${target_month}.csv.gz" || {
+                echo "DWD-10-Minuten-Archiv fehlt oder ist leer: ${target_month}" >&2
+                exit 1
+              }
+              publish "DWD-10-Minuten-Tagesarchiv aktualisieren" "data/observations/dwd/daily/"
+
+              python analysis/dwd/daily_archive/dwd_tageswerte_archiv.py
+              berlin_yesterday=$(TZ=Europe/Berlin date -d 'yesterday' +%F)
+              archive_month=${berlin_yesterday:0:7}
+              test -s "analysis/dwd/daily_archive/output/dwd_${archive_month}.csv.gz" || {
+                echo "DWD-Tageswertearchiv fehlt oder ist leer: ${archive_month}" >&2
+                exit 1
+              }
+              publish "DWD-Tageswertearchiv aktualisieren" "analysis/dwd/daily_archive/output/"
+
+              python analysis/dwd/model_comparison/compare_dwd_model_forecasts.py
+              test -s "analysis/dwd/model_comparison/output/dwd_modellvergleich_${archive_month}.csv.gz" || {
+                echo "DWD-Modellvergleich fehlt oder ist leer: ${archive_month}" >&2
+                exit 1
+              }
+              publish "DWD-Modellvergleich für den Vortag aktualisieren" "analysis/dwd/model_comparison/output/dwd_modellvergleich_${archive_month}.csv.gz"
+
+              python analysis/dwd/model_comparison/create_verification_reports.py
+              report_date="$berlin_yesterday"
+              for report_dir in "analysis/dwd/model_comparison/output/reports/daily/${report_date}" "analysis/dwd/model_comparison/output/reports/rolling_30_days/${report_date}"; do
+                test -s "$report_dir/kennzahlen.csv.gz" || {
+                  echo "Verifikations-Kennzahlen fehlen: $report_dir" >&2
+                  exit 1
+                }
+                for file in temperaturmittel.pdf hoechsttemperatur.pdf tiefsttemperatur.pdf temperaturspanne.pdf sonnenschein.pdf niederschlag.pdf windboeen.pdf; do
+                  test -s "$report_dir/$file" || {
+                    echo "PDF-Bericht fehlt: $report_dir/$file" >&2
+                    exit 1
+                  }
+                done
+              done
+              publish "DWD-Modellverifikationsberichte aktualisieren" "analysis/dwd/model_comparison/output/reports/"
               ;;
+
+            sunshine_record)
+              python analysis/climate/sunshine_records/sunshine_record_map.py
+              sunshine_year=$(TZ=Europe/Berlin date +%Y)
+              test -s "analysis/climate/sunshine_records/output/sunshine_${sunshine_year}.png"
+              test -s analysis/climate/sunshine_records/output/sunshine_records.png
+              test -s analysis/climate/sunshine_records/output/sunshine_remaining.png
+              publish "DWD Sonnenschein-Rekordkarten aktualisieren" "analysis/climate/sunshine_records/output/"
+              ;;
+
+            model)
+              index=$((10#$MODEL_INDEX))
+              models=(icon-d2 mosmix dmi-harmonie aladin icon-eu icon gem gfs aifs ukmo ifs)
+              if (( index < 0 || index >= ${#models[@]} )); then
+                echo "Ungültiger Modellindex: ${MODEL_INDEX}" >&2
+                exit 1
+              fi
+              model="${models[$index]}"
+
+              case "$model" in
+                icon-d2)
+                  python models/icon-d2/code/main_germany.py
+                  verify_model_outputs "models/icon-d2/code/icon_d2_archive" "models/icon-d2/code/icon_d2_maps"
+                  publish "DWD ICON-D2-Prognose und Karten aktualisieren" "models/icon-d2/code/icon_d2_archive/" "models/icon-d2/code/icon_d2_maps/"
+                  ;;
+                mosmix)
+                  python models/mosmix/code/main_germany.py
+                  python models/mosmix/code/save_forecast_data.py
+                  python models/mosmix/code/aggregation_germany.py
+                  python models/mosmix/code/mosmix_meteogramme.py
+                  verify_model_outputs "models/mosmix/output/germany/forecast_values" "models/mosmix/output/germany"
+                  test -d models/mosmix/output/meteogramme || {
+                    echo "MOSMIX-Meteogrammverzeichnis fehlt." >&2
+                    exit 1
+                  }
+                  find models/mosmix/output/meteogramme -maxdepth 1 -type f -name '*.png' -size +0c | grep -q . || {
+                    echo "Keine nichtleeren MOSMIX-Meteogramme erzeugt." >&2
+                    exit 1
+                  }
+                  publish "DWD MOSMIX-Prognosen, Aggregationskarten und Monatsarchiv aktualisieren" "models/mosmix/output/germany/" "models/mosmix/output/meteogramme/"
+                  ;;
+                dmi-harmonie)
+                  python models/dmi-harmonie/code/main_germany.py
+                  verify_model_outputs "models/dmi-harmonie/code/dmi_archive" "models/dmi-harmonie/code/dmi_maps"
+                  publish "DMI HARMONIE DINI-Prognose und Karten aktualisieren" "models/dmi-harmonie/code/dmi_archive/" "models/dmi-harmonie/code/dmi_maps/"
+                  ;;
+                aladin)
+                  python models/aladin/code/main_germany.py
+                  verify_model_outputs "models/aladin/code/aladin_archive" "models/aladin/code/aladin_maps"
+                  publish "ALADIN-Prognose und Karten aktualisieren" "models/aladin/code/aladin_archive/" "models/aladin/code/aladin_maps/"
+                  ;;
+                icon-eu)
+                  python models/icon-eu/code/main_germany.py
+                  verify_model_outputs "models/icon-eu/code/icon_eu_archive" "models/icon-eu/code/icon_eu_maps"
+                  publish "DWD ICON-EU-Prognose und Karten aktualisieren" "models/icon-eu/code/icon_eu_archive/" "models/icon-eu/code/icon_eu_maps/"
+                  ;;
+                icon)
+                  python models/icon/code/main_germany.py
+                  verify_model_outputs "models/icon/code/icon_archive" "models/icon/code/icon_maps"
+                  publish "DWD ICON-Global-Prognose und Karten aktualisieren" "models/icon/code/icon_archive/" "models/icon/code/icon_maps/"
+                  ;;
+                gem)
+                  python models/gem/code/main_germany.py
+                  verify_model_outputs "models/gem/code/gem_archive" "models/gem/code/gem_maps"
+                  publish "GEM-Prognose und Karten aktualisieren" "models/gem/code/gem_archive/" "models/gem/code/gem_maps/"
+                  ;;
+                gfs)
+                  python models/gfs/code/main_germany.py
+                  verify_model_outputs "models/gfs/code/gfs_archive" "models/gfs/code/gfs_maps"
+                  publish "GFS-Prognose und Karten aktualisieren" "models/gfs/code/gfs_archive/" "models/gfs/code/gfs_maps/"
+                  ;;
+                aifs)
+                  python models/aifs/code/main_germany.py
+                  verify_model_outputs "models/aifs/code/aifs_archive" "models/aifs/code/aifs_maps"
+                  publish "ECMWF AIFS-Prognose und Karten aktualisieren" "models/aifs/code/aifs_archive/" "models/aifs/code/aifs_maps/"
+                  ;;
+                ukmo)
+                  python models/ukmo/code/main_germany.py
+                  verify_model_outputs "models/ukmo/code/ukmo_archive" "models/ukmo/code/ukmo_maps"
+                  publish "UKMO-Prognose und Karten aktualisieren" "models/ukmo/code/ukmo_archive/" "models/ukmo/code/ukmo_maps/"
+                  ;;
+                ifs)
+                  python models/ifs/code/create_ifs_germany.py
+                  verify_model_outputs "models/ifs/code/ifs_archive" "models/ifs/code/ifs_maps"
+                  publish "ECMWF IFS-Prognose und Karten aktualisieren" "models/ifs/code/ifs_archive/" "models/ifs/code/ifs_maps/"
+                  ;;
+              esac
+
+              case "$model" in
+                mosmix|icon|gem|gfs|aifs|ukmo|ifs)
+                  run_monthly_forecast
+                  ;;
+                *)
+                  echo "Keine Monatsvorhersage nach ${model} (Modell ist dafür ausgeschlossen)."
+                  ;;
+              esac
+              ;;
+
+            climate)
+              index=$((10#$MODEL_INDEX))
+              models=(icon-d2 mosmix dmi-harmonie aladin icon-eu icon gem gfs aifs ukmo ifs)
+              if (( index < 0 || index >= ${#models[@]} )); then
+                echo "Ungültiger Klimaabweichungsindex: ${MODEL_INDEX}" >&2
+                exit 1
+              fi
+              model="${models[$index]}"
+              if [[ "$model" == 'mosmix' ]]; then
+                python -u analysis/climate_deviations/mosmix/main_germany.py
+              else
+                python -u analysis/climate_deviations/engine.py --model "$model"
+              fi
+              deviation_dir="output/maps/climate_deviations/${model}"
+              test -d "$deviation_dir" || {
+                echo "Ausgabeverzeichnis für ${model} fehlt: $deviation_dir" >&2
+                exit 1
+              }
+              find "$deviation_dir" -type f -name '*.png' -size +0c | grep -q . || {
+                echo "Keine nichtleere Klimaabweichungskarte für ${model} erzeugt." >&2
+                exit 1
+              }
+              publish "${model} Klimaabweichungskarten aktualisieren" "$deviation_dir/"
+              ;;
+
+            jonas)
+              test -s analysis/dwd/model_comparison/output/dwd_modellvergleich_$(TZ=Europe/Berlin date -d 'yesterday' +%Y-%m).csv.gz || {
+                echo "DWD-Modellvergleich für JONAS fehlt." >&2
+                exit 1
+              }
+              python analysis/jonas/code/jonas_model.py
+              test -d analysis/jonas/output || {
+                echo "JONAS-Ausgabeverzeichnis fehlt." >&2
+                exit 1
+              }
+              find analysis/jonas/output -type f -size +0c | grep -q . || {
+                echo "JONAS hat keine nichtleeren Ausgabedateien erzeugt." >&2
+                exit 1
+              }
+              publish "JONAS-Multimodell-Prognose aktualisieren" "analysis/jonas/output/"
+              ;;
+
             *)
-              log "Ungültiger Zyklus: ${cycle}"
+              echo "Unbekannte Aufgabe: ${TASK}" >&2
               exit 1
               ;;
           esac
-
-          cycle_start=$(TZ=Europe/Berlin date -d "${local_date} ${first_slot}" +%s)
-          cycle_end=$(TZ=Europe/Berlin date -d "${local_date} ${end_time}" +%s)
-
-          # Diese Grenze gilt ausschließlich für reguläre Prognose-Workflows.
-          # Die abschließenden Abweichungskarten dürfen auch danach starten.
-          latest_forecast_dispatch=$((cycle_end - 300))
-
-          if (( now < cycle_start )); then
-            log "Noch vor dem Start des Zyklus ${cycle}."
-            log "Erster erlaubter Start: ${first_slot} Uhr."
-            exit 0
-          fi
-
-          log "Zyklus: ${cycle}"
-          log "Prüfzeit: ${local_time} Uhr"
-          log "Erster Modellstart: ${first_slot} Uhr"
-          log "Letzter regulärer Modellstart: ${slots[10]} Uhr"
-          if (( now >= cycle_end )); then
-            log "Reguläres Prognose-Zeitfenster beendet; Abschlussphase bleibt aktiv."
-          fi
-
-          # --------------------------------------------------
-          # MODELLREIHENFOLGE
-          # --------------------------------------------------
-
-          forecast_names=(
-            "DWD ICON-D2 Forecast Maps"
-            "DWD MOSMIX Forecast Maps"
-            "DMI HARMONIE DINI Forecast Maps"
-            "ALADIN Forecast Maps"
-            "DWD ICON-EU Forecast Maps"
-            "DWD ICON Global Forecast Maps"
-            "GEM Forecast Maps"
-            "GFS Forecast Maps"
-            "ECMWF AIFS Forecast Maps"
-            "UKMO Forecast Maps"
-            "ECMWF IFS Forecast Maps"
-          )
-
-          deviation_names=(
-            "DWD ICON-D2 Climate Deviation Maps"
-            "MOSMIX Climate Deviation Maps"
-            "DMI HARMONIE Climate Deviation Maps"
-            "ALADIN Climate Deviation Maps"
-            "DWD ICON-EU Climate Deviation Maps"
-            "DWD ICON Global Climate Deviation Maps"
-            "GEM Climate Deviation Maps"
-            "GFS Climate Deviation Maps"
-            "ECMWF AIFS Climate Deviation Maps"
-            "UKMO Climate Deviation Maps"
-            "ECMWF IFS Climate Deviation Maps"
-          )
-
-          target_epochs=()
-          for slot in "${slots[@]}"; do
-            target_epochs+=(
-              "$(TZ=Europe/Berlin date -d "${local_date} ${slot}" +%s)"
-            )
-          done
-
-          # --------------------------------------------------
-          # WORKFLOW-IDS ERMITTELN
-          # --------------------------------------------------
-
-          workflow_json=$(gh_api_get \
-            "repos/${GH_REPO}/actions/workflows?per_page=100") || exit 1
-
-          if ! jq -e '(.workflows | type) == "array"' \
-            >/dev/null 2>&1 <<< "$workflow_json"; then
-            log "FEHLER: GitHub hat keine gültige Workflow-Liste geliefert."
-            exit 1
-          fi
-
-          workflow_list=$(jq -r \
-            '.workflows[] | select(.state == "active") | [.id, .name] | @tsv' \
-            <<< "$workflow_json")
-
-          find_workflow_id() {
-            local wanted="$1"
-            awk -F '\t' -v wanted="$wanted" \
-              '$2 == wanted { print $1; exit }' <<< "$workflow_list"
-          }
-
-          declare -A forecast_ids=()
-          declare -A deviation_ids=()
-
-          for index in "${!forecast_names[@]}"; do
-            forecast_name="${forecast_names[$index]}"
-            deviation_name="${deviation_names[$index]}"
-            forecast_id=$(find_workflow_id "$forecast_name")
-
-            if [[ "$forecast_name" == "DWD MOSMIX Forecast Maps" && -z "$forecast_id" ]]; then
-              forecast_id=$(find_workflow_id "MOSMIX Forecast Maps")
-            fi
-
-            deviation_id=$(find_workflow_id "$deviation_name")
-            if [[ -z "$forecast_id" || -z "$deviation_id" ]]; then
-              log "Workflow nicht gefunden:"
-              log "  Prognose: ${forecast_name} (${forecast_id:-fehlt})"
-              log "  Abweichung: ${deviation_name} (${deviation_id:-fehlt})"
-              exit 1
-            fi
-
-            forecast_ids["$forecast_name"]="$forecast_id"
-            deviation_ids["$forecast_name"]="$deviation_id"
-          done
-
-          # --------------------------------------------------
-          # VORHANDENE RUNS DIESES ZYKLUS ERMITTELN
-          # --------------------------------------------------
-
-          declare -A forecast_run_ids=()
-          declare -A forecast_started_at=()
-          declare -A forecast_statuses=()
-          declare -A forecast_conclusions=()
-          declare -A deviation_run_ids=()
-          declare -A deviation_started_at=()
-          declare -A deviation_statuses=()
-
-          last_start_epoch=0
-          pending_run=false
-          current_epoch=$(date +%s)
-
-          # Drittes Argument begrenzt die Suche optional nach oben.
-          # Für Prognosen endet die Suche am regulären Zyklusende.
-          # Für Abweichungskarten reicht sie bis zum aktuellen Zeitpunkt.
-          load_cycle_run() {
-            local workflow_id="$1"
-            local from_epoch="$2"
-            local until_epoch="${3:-$cycle_end}"
-            local runs_json
-
-            runs_json=$(gh_api_get \
-              "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=100") || return 1
-
-            if ! jq -e '(.workflow_runs | type) == "array"' \
-              >/dev/null 2>&1 <<< "$runs_json"; then
-              log "FEHLER: Ungültige Run-Liste für Workflow ${workflow_id}."
-              return 1
-            fi
-
-            jq -r \
-              --argjson from "$from_epoch" \
-              --argjson until "$until_epoch" \
-              '
-              [
-                .workflow_runs[]
-                | select(.event == "workflow_dispatch")
-                | select(.head_branch == "main")
-                | select((.created_at | fromdateiso8601) >= $from)
-                | select((.created_at | fromdateiso8601) < $until)
-              ]
-              | sort_by(.created_at)
-              | last
-              | if . == null then
-                  empty
-                else
-                  [
-                    (.id | tostring),
-                    .status,
-                    (.conclusion // ""),
-                    .created_at,
-                    (.run_started_at // "")
-                  ] | @tsv
-                end
-              ' <<< "$runs_json"
-          }
-
-          record_start() {
-            local started_at="$1"
-            local started_epoch
-
-            [[ -n "$started_at" ]] || return 0
-            started_epoch=$(date -d "$started_at" +%s)
-
-            if (( started_epoch > last_start_epoch )); then
-              last_start_epoch="$started_epoch"
-            fi
-          }
-
-          for index in "${!forecast_names[@]}"; do
-            forecast_name="${forecast_names[$index]}"
-            target_epoch="${target_epochs[$index]}"
-            run_id=""
-            run_status=""
-            run_conclusion=""
-            run_created_at=""
-            run_started=""
-
-            run_data=$(load_cycle_run \
-              "${forecast_ids[$forecast_name]}" \
-              "$target_epoch" \
-              "$cycle_end")
-
-            if [[ -n "$run_data" ]]; then
-              IFS=$'\t' read -r \
-                run_id run_status run_conclusion run_created_at run_started \
-                <<< "$run_data"
-            fi
-
-            # Ein abgeschlossener Run ohne tatsächlichen Start gilt nicht
-            # als gestartetes Modell und kann innerhalb des Zeitfensters nachgeholt werden.
-            if [[ -n "$run_id" && -z "$run_started" && "$run_status" == "completed" ]]; then
-              run_id=""
-            fi
-
-            forecast_run_ids["$forecast_name"]="$run_id"
-            forecast_started_at["$forecast_name"]="$run_started"
-            forecast_statuses["$forecast_name"]="$run_status"
-            forecast_conclusions["$forecast_name"]="$run_conclusion"
-
-            if [[ -n "$run_id" && -z "$run_started" ]]; then
-              pending_run=true
-              log "Noch nicht gestarteter Prognose-Run vorhanden: ${forecast_name}"
-            fi
-            record_start "$run_started"
-
-            run_id=""
-            run_status=""
-            run_conclusion=""
-            run_created_at=""
-            run_started=""
-
-            run_data=$(load_cycle_run \
-              "${deviation_ids[$forecast_name]}" \
-              "$cycle_start" \
-              "$((current_epoch + 1))")
-
-            if [[ -n "$run_data" ]]; then
-              IFS=$'\t' read -r \
-                run_id run_status run_conclusion run_created_at run_started \
-                <<< "$run_data"
-            fi
-
-            if [[ -n "$run_id" && -z "$run_started" && "$run_status" == "completed" ]]; then
-              run_id=""
-            fi
-
-            deviation_run_ids["$forecast_name"]="$run_id"
-            deviation_started_at["$forecast_name"]="$run_started"
-            deviation_statuses["$forecast_name"]="$run_status"
-
-            if [[ -n "$run_id" && -z "$run_started" ]]; then
-              pending_run=true
-              log "Noch nicht gestarteter Abweichungs-Run vorhanden: ${deviation_name}"
-            fi
-            record_start "$run_started"
-          done
-
-          # Einen bereits eingereihten Run zuerst tatsächlich anlaufen lassen.
-          if [[ "$pending_run" == true ]]; then
-            log "Mindestens ein Workflow-Run ist noch nicht tatsächlich gestartet."
-            log "Dieser Prüflauf startet deshalb keine weiteren Workflows."
-            exit 0
-          fi
-
-          log "Letzter tatsächlicher Workflowstart: ${last_start_epoch:-0}"
-
-          # --------------------------------------------------
-          # MINDESTABSTAND ZWISCHEN WORKFLOWSTARTS
-          # --------------------------------------------------
-
-          # Der 15-Minuten-Abstand bleibt bestehen. Nur die Uhrzeitgrenze
-          # wird für die abschließenden Abweichungskarten aufgehoben.
-          wait_for_start_interval() {
-            local phase="$1"
-            local ready_at
-            local current
-            local remaining
-            local sleep_for
-
-            if (( last_start_epoch == 0 )); then
-              return 0
-            fi
-
-            ready_at=$((last_start_epoch + 900))
-            while true; do
-              current=$(date +%s)
-
-              if [[ "$phase" == "forecast" ]] && (( current >= latest_forecast_dispatch )); then
-                return 1
-              fi
-
-              if (( current >= ready_at )); then
-                return 0
-              fi
-
-              remaining=$((ready_at - current))
-              sleep_for=30
-              if (( remaining < sleep_for )); then
-                sleep_for="$remaining"
-              fi
-              sleep "$sleep_for"
-            done
-          }
-
-          # --------------------------------------------------
-          # WORKFLOW DISPATCHEN UND TATSÄCHLICHEN START ABWARTEN
-          # --------------------------------------------------
-
-          dispatch_workflow() {
-            local workflow_id="$1"
-            local label="$2"
-            local not_before="$3"
-            local phase="$4"
-            local baseline_json
-            local baseline_id
-            local request_epoch
-            local runs_json
-            local new_run_id=""
-            local run_json
-            local started_at
-            local started_epoch
-            local status
-            local attempt
-
-            request_epoch=$(date +%s)
-
-            if (( request_epoch < not_before )); then
-              log "Abbruch: ${label} wäre vor seiner Freigabe."
-              return 1
-            fi
-
-            # Nur Prognose-Workflows unterliegen dem festen Zeitfenster.
-            if [[ "$phase" == "forecast" ]] && (( request_epoch >= latest_forecast_dispatch )); then
-              log "Abbruch: reguläres Startfenster für ${label} ist geschlossen."
-              return 1
-            fi
-
-            baseline_json=$(gh_api_get \
-              "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=1") || return 1
-
-            if ! jq -e '(.workflow_runs | type) == "array"' \
-              >/dev/null 2>&1 <<< "$baseline_json"; then
-              log "FEHLER: Ungültige Baseline-Run-Liste für ${label}."
-              return 1
-            fi
-
-            baseline_id=$(jq -r '.workflow_runs[0].id // 0' <<< "$baseline_json")
-
-            log "Dispatch: ${label}"
-            gh api --method POST \
-              "repos/${GH_REPO}/actions/workflows/${workflow_id}/dispatches" \
-              -f ref=main >/dev/null
-
-            # Die ID des tatsächlich neu angelegten Runs ermitteln.
-            for attempt in $(seq 1 30); do
-              runs_json=$(gh_api_get \
-                "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs?branch=main&event=workflow_dispatch&per_page=20") || return 1
-
-              if ! jq -e '(.workflow_runs | type) == "array"' \
-                >/dev/null 2>&1 <<< "$runs_json"; then
-                log "FEHLER: Ungültige Run-Liste nach Dispatch von ${label}."
-                return 1
-              fi
-
-              new_run_id=$(jq -r \
-                --argjson baseline "$baseline_id" \
-                --argjson since "$((request_epoch - 5))" \
-                '
-                [
-                  .workflow_runs[]
-                  | select(.event == "workflow_dispatch")
-                  | select(.head_branch == "main")
-                  | select(.id != $baseline)
-                  | select((.created_at | fromdateiso8601) >= $since)
-                ]
-                | sort_by(.created_at)
-                | last
-                | .id // empty
-                ' <<< "$runs_json")
-
-              if [[ -n "$new_run_id" ]]; then
-                break
-              fi
-
-              if [[ "$phase" == "forecast" ]] && (( $(date +%s) >= latest_forecast_dispatch )); then
-                log "Kein neuer Run für ${label} innerhalb des regulären Startfensters gefunden."
-                return 1
-              fi
-
-              sleep 5
-            done
-
-            if [[ -z "$new_run_id" ]]; then
-              log "Kein neuer Run für ${label} registriert."
-              return 1
-            fi
-
-            # Nicht nur den Dispatch, sondern den wirklichen Start abwarten.
-            for attempt in $(seq 1 60); do
-              run_json=$(gh_api_get \
-                "repos/${GH_REPO}/actions/runs/${new_run_id}") || return 1
-
-              started_at=$(jq -r '.run_started_at // empty' <<< "$run_json")
-              status=$(jq -r '.status // empty' <<< "$run_json")
-
-              if [[ -n "$started_at" ]]; then
-                started_epoch=$(date -d "$started_at" +%s)
-
-                if (( started_epoch < not_before )); then
-                  log "FEHLER: ${label} wurde vor seiner Freigabe gestartet."
-                  return 1
-                fi
-
-                if [[ "$phase" == "forecast" ]] && (( started_epoch >= cycle_end )); then
-                  log "FEHLER: Prognose-Workflow ${label} wurde außerhalb des regulären Zeitfensters gestartet."
-                  return 1
-                fi
-
-                log "Tatsächlich gestartet: ${label} (${new_run_id})"
-                log "Startzeit: $(TZ=Europe/Berlin date -d "@${started_epoch}" +%H:%M:%S) Uhr"
-                printf '%s\t%s\n' "$new_run_id" "$started_at"
-                return 0
-              fi
-
-              if [[ "$status" == "completed" ]]; then
-                log "${label} wurde beendet, ohne tatsächlich gestartet zu sein."
-                return 1
-              fi
-
-              if [[ "$phase" == "forecast" ]] && (( $(date +%s) >= latest_forecast_dispatch )); then
-                log "Start von ${label} nicht rechtzeitig erfolgt. Run wird abgebrochen."
-                gh api --method POST \
-                  "repos/${GH_REPO}/actions/runs/${new_run_id}/cancel" \
-                  >/dev/null 2>&1 || true
-                return 1
-              fi
-
-              sleep 5
-            done
-
-            log "Der tatsächliche Start von ${label} wurde nicht bestätigt."
-            return 1
-          }
-
-          # --------------------------------------------------
-          # FÄLLIGE PROGNOSEN STARTEN
-          # --------------------------------------------------
-
-          for index in "${!forecast_names[@]}"; do
-            forecast_name="${forecast_names[$index]}"
-            target_epoch="${target_epochs[$index]}"
-            slot="${slots[$index]}"
-
-            if [[ -n "${forecast_run_ids[$forecast_name]:-}" ]]; then
-              log "Bereits gestartet: ${forecast_name}"
-              continue
-            fi
-
-            now=$(date +%s)
-            if (( now < target_epoch )); then
-              log "Noch nicht fällig: ${forecast_name} (ab ${slot} Uhr)"
-              continue
-            fi
-
-            # IFS darf erst starten, wenn alle zehn Vorgänger tatsächlich
-            # einen run_started_at-Zeitstempel besitzen.
-            if (( index == 10 )); then
-              missing=false
-              for previous_index in $(seq 0 9); do
-                previous_name="${forecast_names[$previous_index]}"
-                if [[ -z "${forecast_started_at[$previous_name]:-}" ]]; then
-                  log "IFS zurückgestellt: ${previous_name} wurde noch nicht tatsächlich gestartet."
-                  missing=true
-                  break
-                fi
-              done
-              if [[ "$missing" == true ]]; then
-                break
-              fi
-            fi
-
-            if ! wait_for_start_interval "forecast"; then
-              log "Reguläres Startfenster erreicht. Keine weiteren Prognosen."
-              break
-            fi
-
-            now=$(date +%s)
-            if (( now < target_epoch )); then
-              continue
-            fi
-            if (( now >= latest_forecast_dispatch )); then
-              log "Reguläres Startfenster erreicht. Keine weiteren Prognosen."
-              break
-            fi
-
-            log "Fällige Prognose: ${forecast_name} (Freigabe ${slot} Uhr)"
-            dispatch_result=$(dispatch_workflow \
-              "${forecast_ids[$forecast_name]}" \
-              "$forecast_name" \
-              "$target_epoch" \
-              "forecast") || exit 1
-
-            IFS=$'\t' read -r new_run_id new_started_at <<< "$dispatch_result"
-            forecast_run_ids["$forecast_name"]="$new_run_id"
-            forecast_started_at["$forecast_name"]="$new_started_at"
-            forecast_statuses["$forecast_name"]="in_progress"
-            record_start "$new_started_at"
-          done
-
-          # --------------------------------------------------
-          # BARRIERE: ALLE ELF PROGNOSEN MÜSSEN GESTARTET SEIN
-          # --------------------------------------------------
-
-          missing_forecasts=()
-          for forecast_name in "${forecast_names[@]}"; do
-            if [[ -z "${forecast_run_ids[$forecast_name]:-}" || -z "${forecast_started_at[$forecast_name]:-}" ]]; then
-              missing_forecasts+=("$forecast_name")
-            fi
-          done
-
-          if (( ${#missing_forecasts[@]} > 0 )); then
-            log "Abweichungskarten bleiben zurückgestellt: Noch nicht alle elf Prognosen wurden gestartet."
-            printf '  - %s\n' "${missing_forecasts[@]}" >&2
-            log "Der nächste Scheduler-Prüflauf setzt den Ablauf fort."
-            exit 0
-          fi
-
-          # --------------------------------------------------
-          # BARRIERE: ALLE ELF PROGNOSEN MÜSSEN ERFOLGREICH BEENDET SEIN
-          # --------------------------------------------------
-
-          log "Alle elf Prognosen wurden gestartet. Warte auf den erfolgreichen Abschluss sämtlicher Modellläufe."
-
-          all_forecasts_successful=false
-          for attempt in $(seq 1 360); do
-            all_forecasts_successful=true
-            failed_forecasts=()
-            running_forecasts=()
-
-            for forecast_name in "${forecast_names[@]}"; do
-              forecast_run="${forecast_run_ids[$forecast_name]}"
-              forecast_data=$(gh_api_get \
-                "repos/${GH_REPO}/actions/runs/${forecast_run}") || exit 1
-
-              forecast_status=$(jq -r '.status // empty' <<< "$forecast_data")
-              forecast_conclusion=$(jq -r '.conclusion // empty' <<< "$forecast_data")
-
-              forecast_statuses["$forecast_name"]="$forecast_status"
-              forecast_conclusions["$forecast_name"]="$forecast_conclusion"
-
-              if [[ "$forecast_status" == "completed" && "$forecast_conclusion" != "success" ]]; then
-                failed_forecasts+=("${forecast_name}: ${forecast_conclusion:-ohne Ergebnis}")
-                all_forecasts_successful=false
-              elif [[ "$forecast_status" != "completed" || "$forecast_conclusion" != "success" ]]; then
-                running_forecasts+=("$forecast_name")
-                all_forecasts_successful=false
-              fi
-            done
-
-            if (( ${#failed_forecasts[@]} > 0 )); then
-              log "Mindestens eine Prognose ist fehlgeschlagen. Es werden keine Abweichungskarten gestartet."
-              printf '  - %s\n' "${failed_forecasts[@]}" >&2
-              exit 1
-            fi
-
-            if [[ "$all_forecasts_successful" == true ]]; then
-              break
-            fi
-
-            if (( attempt % 10 == 0 )); then
-              log "Noch laufende Prognosen: ${#running_forecasts[@]}/11."
-              printf '  - %s\n' "${running_forecasts[@]}" >&2
-            fi
-            sleep 30
-          done
-
-          if [[ "$all_forecasts_successful" != true ]]; then
-            log "Zeitüberschreitung beim Warten auf die elf erfolgreichen Prognoseläufe. Keine Abweichungskarten gestartet."
-            exit 1
-          fi
-
-          log "Alle elf Prognosen sind erfolgreich abgeschlossen. Jetzt beginnt die abschließende Abweichungskarten-Phase."
-
-          # --------------------------------------------------
-          # ABSCHLIESSENDE ABWEICHUNGSKARTEN-PHASE
-          # Erst nach ALLEN elf erfolgreichen Prognoseläufen.
-          # Keine 11:00-/23:00-Uhr-Grenze; 15-Minuten-Abstand bleibt.
-          # --------------------------------------------------
-
-          for index in "${!forecast_names[@]}"; do
-            forecast_name="${forecast_names[$index]}"
-            deviation_name="${deviation_names[$index]}"
-            deviation_run="${deviation_run_ids[$forecast_name]:-}"
-
-            if [[ -n "$deviation_run" ]]; then
-              log "Abweichungskarten bereits gestartet: ${deviation_name} (${deviation_run})"
-              continue
-            fi
-
-            if ! wait_for_start_interval "deviation"; then
-              log "Interner Fehler beim Warten auf den Mindestabstand vor ${deviation_name}."
-              exit 1
-            fi
-
-            # Die Prognose ist zu diesem Zeitpunkt erfolgreich beendet;
-            # das früheste erlaubte Kartenstartdatum liegt ohnehin zurück.
-            forecast_epoch=$(date -d "${forecast_started_at[$forecast_name]}" +%s)
-            deviation_not_before=$((forecast_epoch + 900))
-            now=$(date +%s)
-            if (( now < deviation_not_before )); then
-              sleep_for=$((deviation_not_before - now))
-              log "Warte ${sleep_for} Sekunden bis zum frühesten Kartenstart für ${deviation_name}."
-              sleep "$sleep_for"
-            fi
-
-            model_number=$((index + 1))
-            log "Starte abschließende Abweichungskarte ${model_number}/11: ${deviation_name}"
-            dispatch_result=$(dispatch_workflow \
-              "${deviation_ids[$forecast_name]}" \
-              "$deviation_name" \
-              "$deviation_not_before" \
-              "deviation") || exit 1
-
-            IFS=$'\t' read -r new_run_id new_started_at <<< "$dispatch_result"
-            deviation_run_ids["$forecast_name"]="$new_run_id"
-            deviation_started_at["$forecast_name"]="$new_started_at"
-            deviation_statuses["$forecast_name"]="in_progress"
-            record_start "$new_started_at"
-          done
-
-          log "Alle elf Abweichungskarten wurden nach erfolgreichem Abschluss aller Prognosen gestartet."
-          log "Prüflauf abgeschlossen."
