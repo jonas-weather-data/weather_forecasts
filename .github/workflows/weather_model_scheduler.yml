@@ -1,6 +1,38 @@
 name: Wettermodelle – täglicher Gesamtablauf
 run-name: >-
-  Wettersteuerung | task=${{ inputs.task || 'scheduler' }} | cycle=${{ inputs.cycle || '-' }} | index=${{ inputs.index || '-' }} | slot=${{ inputs.slot || '-' }} | attempt=${{ inputs.attempt || '1' }}
+  ${{ github.event_name == 'repository_dispatch' && 'Scheduler'
+      || inputs.task == 'scheduler' && 'Scheduler'
+      || inputs.task == 'live_extreme' && 'Livewerte'
+      || inputs.task == 'nightly_dwd' && 'DWD-Tageskette'
+      || inputs.task == 'sunshine_record' && 'Sonnenscheinrekorde'
+      || inputs.task == 'jonas' && 'JONAS'
+      || inputs.task == 'model' && (
+           inputs.index == '0' && 'ICON-D2'
+           || inputs.index == '1' && 'MOSMIX'
+           || inputs.index == '2' && 'DMI-HARMONIE'
+           || inputs.index == '3' && 'ALADIN'
+           || inputs.index == '4' && 'ICON-EU'
+           || inputs.index == '5' && 'ICON'
+           || inputs.index == '6' && 'GEM'
+           || inputs.index == '7' && 'GFS'
+           || inputs.index == '8' && 'AIFS'
+           || inputs.index == '9' && 'UKMO'
+           || inputs.index == '10' && 'IFS'
+         )
+      || inputs.task == 'climate' && (
+           inputs.index == '0' && 'ICON-D2-Deviations'
+           || inputs.index == '1' && 'MOSMIX-Deviations'
+           || inputs.index == '2' && 'DMI-HARMONIE-Deviations'
+           || inputs.index == '3' && 'ALADIN-Deviations'
+           || inputs.index == '4' && 'ICON-EU-Deviations'
+           || inputs.index == '5' && 'ICON-Deviations'
+           || inputs.index == '6' && 'GEM-Deviations'
+           || inputs.index == '7' && 'GFS-Deviations'
+           || inputs.index == '8' && 'AIFS-Deviations'
+           || inputs.index == '9' && 'UKMO-Deviations'
+           || inputs.index == '10' && 'IFS-Deviations'
+         )
+      || 'Scheduler' }}${{ github.event_name == 'workflow_dispatch' && inputs.task != 'scheduler' && format(' | task={0} | cycle={1} | index={2} | slot={3} | attempt={4}', inputs.task, inputs.cycle || '-', inputs.index || '-', inputs.slot || '-', inputs.attempt || '1') || '' }}
 
 on:
   workflow_dispatch:
