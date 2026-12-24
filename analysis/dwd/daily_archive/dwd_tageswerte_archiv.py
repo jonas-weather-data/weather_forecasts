@@ -1,23 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Erstellt das DWD-Tageswertearchiv aus den 10-Minuten-now-Produkten.
+"""Erstellt das DWD-Tageswertearchiv aus einer tagesweise gewählten DWD-Quelle.
 
-Die nächtliche Auswertung liest ausschließlich:
-  10_minutes/air_temperature/now
-  10_minutes/extreme_temperature/now
-  10_minutes/solar/now
-  10_minutes/precipitation/now
-  10_minutes/wind/now
-  10_minutes/extreme_wind/now
+Vor 11:00 MEZ bzw. 12:00 MESZ (10:00 UTC) werden ausschließlich die
+10-Minuten-now-Produkte verwendet.
 
-Es wird ausdrücklich NICHT daily/kl/recent oder ein daily/now-Verzeichnis
-verwendet. Alle Zeitstempel der 10-Minuten-Produkte werden als UTC gelesen.
+Ab 11:00 MEZ bzw. 12:00 MESZ wird geprüft, ob daily/kl/recent tatsächlich
+Messwerte für den Vortag enthält. Sind solche Werte vorhanden, werden die
+KL-Tageswerte und ergänzend die stündliche Windrichtung aus hourly/wind/recent
+verwendet. Andernfalls erfolgt der vollständige Rückfall auf 10_minutes/*/now.
 
-Die Ausgabe bleibt kompatibel zum bisherigen Archivschema
-analysis/dwd/daily_archive/output/dwd_YYYY-MM.csv.gz.
-Nicht in den 10-Minuten-now-Produkten enthaltene Tagesfelder bleiben leer;
-es werden keine Werte aus anderen Parametern erfunden.
+Pro Auswertungstag wird genau eine Tagesquelle gewählt. Werte aus now und
+daily/recent werden niemals stationen- oder parameterweise vermischt.
+Die Ausgabe bleibt kompatibel zum Monatsarchiv dwd_YYYY-MM.csv.gz.
 """
 
 from __future__ import annotations
@@ -605,6 +601,265 @@ def process_daily_stations(
 
 
 # ============================================================================
+# DWD DAILY/RECENT – VORTAGSPRÜFUNG UND STUNDEN-WINDRICHTUNG
+# ============================================================================
+
+DAILY_RECENT_URL = (
+    "https://opendata.dwd.de/climate_environment/CDC/"
+    "observations_germany/climate/daily/kl/recent/"
+)
+WIND_HOURLY_RECENT_URL = (
+    "https://opendata.dwd.de/climate_environment/CDC/"
+    "observations_germany/climate/hourly/wind/recent/"
+)
+DAILY_RECENT_PATTERN = re.compile(
+    r"tageswerte_KL_(\d{5})_akt\.zip", re.IGNORECASE
+)
+WIND_HOURLY_RECENT_PATTERN = re.compile(
+    r"stundenwerte_FF_(\d{5})_akt\.zip", re.IGNORECASE
+)
+
+
+def get_recent_file_index(
+    directory_url: str,
+    pattern: re.Pattern[str],
+) -> dict[str, str]:
+    """Liest die tatsächlich angebotenen Stationsarchive eines recent-Verzeichnisses."""
+    html = download_text(directory_url)
+    links = re.findall(r"href=[\"']([^\"']+)[\"']", html, flags=re.IGNORECASE)
+    result: dict[str, str] = {}
+    for link in links:
+        filename = os.path.basename(link.split("?", 1)[0])
+        match = pattern.fullmatch(filename)
+        if match:
+            result[match.group(1)] = filename
+    return result
+
+
+def parse_recent_product_zip(payload: bytes, filename_prefix: str) -> list[dict[str, str]]:
+    """Liest die zum KL- bzw. Stundenprodukt gehörende Textdatei aus einem DWD-ZIP."""
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        entry = next(
+            (
+                item for item in archive.infolist()
+                if item.filename.lower().endswith(".txt")
+                and os.path.basename(item.filename).lower().startswith(filename_prefix)
+            ),
+            None,
+        )
+        if entry is None:
+            raise ValueError(
+                f"Keine {filename_prefix}*.txt-Datei im DWD-ZIP-Archiv gefunden."
+            )
+        text = archive.read(entry).decode("cp1252", errors="replace")
+
+    reader = csv.DictReader(io.StringIO(text), delimiter=";")
+    if not reader.fieldnames:
+        raise ValueError("Leere oder ungültige Kopfzeile im DWD-recent-Archiv.")
+
+    rows: list[dict[str, str]] = []
+    for raw in reader:
+        row = {
+            str(key).strip().lstrip("\ufeff").upper(): str(value or "").strip()
+            for key, value in raw.items()
+            if key is not None
+        }
+        if row:
+            rows.append(row)
+    return rows
+
+
+def read_daily_recent_station(
+    station_id: str,
+    station: dict[str, str],
+    filename: str,
+    target_date: date,
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """Liest ausschließlich den tatsächlichen Vortag aus einem KL-recent-Archiv."""
+    try:
+        rows = parse_recent_product_zip(
+            download(DAILY_RECENT_URL + filename),
+            "produkt_klima_tag_",
+        )
+        wanted_date = target_date.strftime("%Y%m%d")
+        for row in rows:
+            stamp = str(row.get("MESS_DATUM") or "").strip()
+            if stamp[:8] != wanted_date:
+                continue
+
+            record: dict[str, Any] = {
+                **station,
+                "datum": target_date.isoformat(),
+                **{field: None for field in NUMERIC_FIELDS},
+                **{field: None for field in CATEGORICAL_FIELDS},
+            }
+            for field in NUMERIC_FIELDS:
+                record[field] = parse_number(row.get(field))
+            for field in CATEGORICAL_FIELDS:
+                record[field] = parse_code(row.get(field))
+
+            record["TRK_berechnet_C"] = (
+                record["TXK"] - record["TNK"]
+                if record.get("TXK") is not None and record.get("TNK") is not None
+                else None
+            )
+            if not any(record.get(field) is not None for field in NUMERIC_FIELDS):
+                return station_id, None, "Vortagszeile vorhanden, aber ohne gültige Messwerte"
+            return station_id, record, None
+
+        return station_id, None, "kein Datensatz für den Vortag im KL-recent-Archiv"
+    except Exception as exc:
+        return station_id, None, str(exc)
+
+
+def read_hourly_recent_wind(
+    station_id: str,
+    filename: str,
+    target_date: date,
+) -> tuple[str, list[float], list[datetime], str | None]:
+    """Liest die stündliche Windrichtung ergänzend zum KL-Tagesdatensatz."""
+    try:
+        rows = parse_recent_product_zip(
+            download(WIND_HOURLY_RECENT_URL + filename),
+            "produkt_ff_stunde_",
+        )
+        directions: list[float] = []
+        timestamps: list[datetime] = []
+        for row in rows:
+            stamp = parse_timestamp(row.get("MESS_DATUM"))
+            if stamp is None or stamp.date() != target_date:
+                continue
+            direction_text = next(
+                (
+                    row.get(field)
+                    for field in ("DD", "D", "WINDRICHTUNG", "WIND_DIRECTION")
+                    if row.get(field) not in (None, "")
+                ),
+                None,
+            )
+            direction = parse_number(direction_text)
+            if direction is None or not 0 <= direction <= 360:
+                continue
+            directions.append(direction)
+            timestamps.append(stamp)
+        return station_id, directions, timestamps, None
+    except Exception as exc:
+        return station_id, [], [], str(exc)
+
+
+def process_daily_recent_stations(
+    stations: dict[str, dict[str, str]],
+    target_date: date,
+) -> list[dict[str, Any]]:
+    """Nutzt KL-recent nur, wenn mindestens ein echter Vortagsmessdatensatz vorliegt.
+
+    Es gibt bewusst keine prozentuale Abdeckungsschwelle. Wird der Vortag im
+    daily/kl/recent gefunden, bleibt der gesamte Tageslauf bei dieser Quelle;
+    fehlende Stationen werden nicht aus 10-Minuten-now ergänzt.
+    """
+    daily_index = get_recent_file_index(DAILY_RECENT_URL, DAILY_RECENT_PATTERN)
+    station_files = {
+        station_id: daily_index[station_id]
+        for station_id in stations
+        if station_id in daily_index
+    }
+    log(
+        f"daily/kl/recent: {len(station_files)} Stationsarchive vorhanden; "
+        f"Prüfe tatsächliche Datensätze für {target_date:%d.%m.%Y}."
+    )
+    if not station_files:
+        return []
+
+    station_data: dict[str, dict[str, Any]] = {}
+    errors: Counter[str] = Counter()
+    examples: list[tuple[str, str]] = []
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = {
+            executor.submit(
+                read_daily_recent_station,
+                station_id,
+                stations[station_id],
+                filename,
+                target_date,
+            ): station_id
+            for station_id, filename in station_files.items()
+        }
+        completed = 0
+        for future in as_completed(futures):
+            station_id = futures[future]
+            completed += 1
+            try:
+                result_station, record, error = future.result()
+            except Exception as exc:
+                result_station, record, error = station_id, None, str(exc)
+            if record is not None:
+                station_data[result_station] = record
+            elif error:
+                errors[error] += 1
+                if len(examples) < 8:
+                    examples.append((result_station, error))
+            if completed % 100 == 0 or completed == len(futures):
+                log(f"  daily/kl/recent geprüft: {completed}/{len(futures)}")
+
+    if not station_data:
+        log("daily/kl/recent enthält noch keine verwertbare Vortagszeile; wechsle vollständig auf now.")
+        for station_id, message in examples:
+            log(f"  Beispiel {station_id}: {message}")
+        return []
+
+    log(
+        f"daily/kl/recent enthält Vortagswerte für {len(station_data)} Stationen; "
+        "diese Tagesquelle wird vollständig verwendet."
+    )
+
+    try:
+        wind_index = get_recent_file_index(
+            WIND_HOURLY_RECENT_URL,
+            WIND_HOURLY_RECENT_PATTERN,
+        )
+    except Exception as exc:
+        log(f"HINWEIS: stündliche Windrichtung aus hourly/wind/recent nicht verfügbar: {exc}")
+        wind_index = {}
+
+    wind_files = {
+        station_id: wind_index[station_id]
+        for station_id in station_data
+        if station_id in wind_index
+    }
+    if wind_files:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = {
+                executor.submit(read_hourly_recent_wind, station_id, filename, target_date): station_id
+                for station_id, filename in wind_files.items()
+            }
+            completed = 0
+            for future in as_completed(futures):
+                station_id = futures[future]
+                completed += 1
+                try:
+                    result_station, directions, timestamps, error = future.result()
+                except Exception as exc:
+                    result_station, directions, timestamps, error = station_id, [], [], str(exc)
+                if directions:
+                    station_data[result_station].update(
+                        summarize_wind_directions(directions, timestamps)
+                    )
+                if error and completed <= 8:
+                    log(f"HINWEIS hourly/wind/recent {station_id}: {error}")
+                if completed % 100 == 0 or completed == len(futures):
+                    log(f"  hourly/wind/recent geprüft: {completed}/{len(futures)}")
+
+    for record in station_data.values():
+        record.setdefault("windrichtung_vorherrschend", None)
+        record.setdefault("windrichtung_grad", None)
+        record.setdefault("windrichtung_anzahl_stunden", None)
+
+    results = sorted(station_data.values(), key=lambda row: row["station_id"])
+    log(f"Tageswerte aus daily/kl/recent erfolgreich: {len(results)} Stationen")
+    return results
+
+
+# ============================================================================
 # STATIONEN-, BUNDESLAND- UND DEUTSCHLANDZEILEN
 # ============================================================================
 
@@ -866,26 +1121,46 @@ def berlin_date(now_utc: datetime | None = None) -> date:
 
 def main() -> None:
     target_date = berlin_date() - timedelta(days=1)
+    now_utc = datetime.now(timezone.utc)
 
     log("=" * 72)
-    log("DWD-TAGESWERTE – VORTAG AUS 10-MINUTEN-NOW-ARCHIVEN")
+    log("DWD-TAGESWERTE – VORTAG MIT TAGESQUELLEN-AUTOMATIK")
     log("=" * 72)
-    log(f"Auswertungstag: {target_date:%d.%m.%Y} (UTC-Messzeitraum)")
-    log("Quellen: ausschließlich 10_minutes/*/now; kein daily/kl/recent.")
+    log(f"Auswertungstag: {target_date:%d.%m.%Y}")
+    log("Quellenregel: vor 11:00 MEZ/12:00 MESZ ausschließlich 10-Minuten-now.")
+    log("Ab 11:00 MEZ/12:00 MESZ wird daily/kl/recent anhand tatsächlicher Vortagszeilen geprüft.")
     log("")
 
     stations = load_station_list()
-    log("Lese DWD-Verzeichnisse 10_minutes/*/now ...")
-    file_indices = index_now_products(stations)
+    station_results: list[dict[str, Any]] = []
+    source = "10_minutes/*/now"
 
-    station_results, _ = process_daily_stations(stations, file_indices, target_date)
+    # 10:00 UTC entspricht ganzjährig 11:00 MEZ bzw. 12:00 MESZ.
+    # Vor diesem Zeitpunkt wird daily/kl/recent grundsätzlich nicht abgefragt.
+    if now_utc.hour >= 10:
+        log("Prüfe daily/kl/recent auf tatsächliche Vortagsmesswerte ...")
+        try:
+            station_results = process_daily_recent_stations(stations, target_date)
+        except Exception as exc:
+            log(f"WARNUNG: daily/kl/recent konnte nicht vollständig geprüft werden: {exc}")
+            station_results = []
+        if station_results:
+            source = "daily/kl/recent + hourly/wind/recent"
+
+    if not station_results:
+        log("Verwende vollständig 10_minutes/*/now; keine Vermischung der Tagesquellen.")
+        log("Lese DWD-Verzeichnisse 10_minutes/*/now ...")
+        file_indices = index_now_products(stations)
+        station_results, _ = process_daily_stations(stations, file_indices, target_date)
+        source = "10_minutes/*/now"
+
     output_rows = build_output_rows(station_results, target_date)
-
     existing_count, new_count, total_count, archive_path = save_archive(output_rows, target_date)
 
     log("")
     log("=" * 72)
     log("FERTIG")
+    log(f"Tagesquelle:          {source}")
     log(f"Stationszeilen:       {len(station_results)}")
     log(f"Bundeslandzeilen:     {sum(row['record_type'] == 'bundesland' for row in output_rows)}")
     log(f"Deutschlandzeilen:    {sum(row['record_type'] == 'deutschland' for row in output_rows)}")

@@ -36,8 +36,8 @@ MODEL_ARCHIVES = {
         "prefixes": ("aladin_",),
     },
     "dmi-harmonie": {
-        "directory": Path("models/dmi-harmonie/code/dmi_harmonie_archive"),
-        "prefixes": ("dmi_harmonie_", "dmi-harmonie_"),
+        "directory": Path("models/dmi-harmonie/code/dmi_archive"),
+        "prefixes": ("dmi_",),
     },
     "gem": {
         "directory": Path("models/gem/code/gem_archive"),
@@ -57,7 +57,7 @@ MODEL_ARCHIVES = {
     },
     "icon-eu": {
         "directory": Path("models/icon-eu/code/icon_eu_archive"),
-        "prefixes": ("icon_eu_",),
+        "prefixes": ("icon_",),
     },
     "ifs": {
         "directory": Path("models/ifs/code/ifs_archive"),
@@ -1230,10 +1230,15 @@ def main():
     grid_metadata = load_model_grid_metadata()
     all_comparisons = []
     model_summaries = Counter()
+    missing_models = []
 
     for model_name, config in MODEL_ARCHIVES.items():
         model_rows = load_model_rows(model_name, config, target_date)
         if not model_rows:
+            missing_models.append(
+                f"{model_name}: keine Prognosewerte für {target_date:%d.%m.%Y} "
+                f"im Suchzeitraum von {MAX_FORECAST_LEAD_DAYS} Tagen"
+            )
             continue
 
         comparisons = make_comparison_rows(
@@ -1243,9 +1248,24 @@ def main():
             target_date,
             grid_metadata=grid_metadata,
         )
+        if not comparisons:
+            missing_models.append(
+                f"{model_name}: Prognosen vorhanden, aber keine passenden Vergleiche "
+                "mit den DWD-Messwerten"
+            )
+            continue
+
         all_comparisons.extend(comparisons)
         model_summaries[model_name] = len(comparisons)
         log(f"  {model_name}: {len(comparisons)} passende Vergleiche")
+
+    if missing_models:
+        details = "\n  - ".join(missing_models)
+        raise RuntimeError(
+            "DWD-Modellvergleich abgebrochen: Nicht alle elf erwarteten Modelle "
+            "liefern Vergleichswerte. Das bestehende Vergleichsarchiv wurde "
+            "nicht verändert. Fehlende Modelle:\n  - " + details
+        )
 
     if not all_comparisons:
         raise RuntimeError(
