@@ -1,6 +1,30 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""Erstellt das DWD-Tageswertearchiv aus den 10-Minuten-now-Produkten.
+
+Die nächtliche Auswertung liest ausschließlich:
+  10_minutes/air_temperature/now
+  10_minutes/extreme_temperature/now
+  10_minutes/solar/now
+  10_minutes/precipitation/now
+  10_minutes/wind/now
+  10_minutes/extreme_wind/now
+
+Es wird ausdrücklich NICHT daily/kl/recent oder ein daily/now-Verzeichnis
+verwendet. Alle Zeitstempel der 10-Minuten-Produkte werden als UTC gelesen.
+
+Die Ausgabe bleibt kompatibel zum bisherigen Archivschema
+analysis/dwd/daily_archive/output/dwd_YYYY-MM.csv.gz.
+Nicht in den 10-Minuten-now-Produkten enthaltene Tagesfelder bleiben leer;
+es werden keine Werte aus anderen Parametern erfunden.
+"""
+
+from __future__ import annotations
+
 import csv
-import io
 import gzip
+import io
 import math
 import os
 import re
@@ -10,13 +34,14 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import requests
 
 
-# ============================================================
+# ============================================================================
 # KONFIGURATION
-# ============================================================
+# ============================================================================
 
 BASE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BASE_DIR.parents[2]
@@ -27,107 +52,64 @@ ARCHIVE_PREFIX = "dwd_"
 
 DWD_BASE_URL = (
     "https://opendata.dwd.de/climate_environment/CDC/"
-    "observations_germany/climate/"
-)
-
-DAILY_URL = DWD_BASE_URL + "daily/kl/recent/"
-WIND_HOURLY_URL = DWD_BASE_URL + "hourly/wind/recent/"
-
-DAILY_FILE_RE = re.compile(
-    r"tageswerte_KL_(\d{5})_akt\.zip",
-    re.IGNORECASE,
-)
-WIND_FILE_RE = re.compile(
-    r"stundenwerte_FF_(\d{5})_akt\.zip",
-    re.IGNORECASE,
+    "observations_germany/climate/10_minutes/"
 )
 
 MAX_WORKERS = 16
 REQUEST_TIMEOUT = (15, 120)
 MAX_RETRIES = 3
+USER_AGENT = "DWD-10-Minute-Now-Daily-Archive/1.0"
 
-# Die KL-Tageswerte aus recent enthalten diese Messgrößen.
-# Die QN-Felder sind Qualitätsstufen und keine Messwerte, werden
-# aber zur späteren Beurteilung ebenfalls archiviert.
+# Verwendete Felder sind anhand der DWD-Produktdefinitionen benannt.
+# Die Dateien werden anhand ihrer Kopfzeile gelesen, nicht über feste Spaltennummern.
+NOW_DATASETS = {
+    "air_temperature": {
+        "pattern": re.compile(r"10minutenwerte_TU_(\d{5})_now\.zip", re.IGNORECASE),
+        "fields": ("PP_10", "TT_10", "TM5_10", "RF_10", "TD_10"),
+        "minimum_values": 120,
+    },
+    "extreme_temperature": {
+        "pattern": re.compile(r"10minutenwerte_extrema_temp_(\d{5})_now\.zip", re.IGNORECASE),
+        "fields": ("TX_10", "TN_10"),
+        "minimum_values": 120,
+    },
+    "solar": {
+        "pattern": re.compile(r"10minutenwerte_SOLAR_(\d{5})_now\.zip", re.IGNORECASE),
+        "fields": ("SD_10",),
+        "minimum_values": 130,
+    },
+    "precipitation": {
+        "pattern": re.compile(r"10minutenwerte_nieder_(\d{5})_now\.zip", re.IGNORECASE),
+        "fields": ("RWS_10",),
+        "minimum_values": 130,
+    },
+    "wind": {
+        "pattern": re.compile(r"10minutenwerte_wind_(\d{5})_now\.zip", re.IGNORECASE),
+        "fields": ("FF_10", "DD_10"),
+        "minimum_values": 120,
+    },
+    "extreme_wind": {
+        "pattern": re.compile(r"10minutenwerte_extrema_wind_(\d{5})_now\.zip", re.IGNORECASE),
+        "fields": ("FX_10",),
+        "minimum_values": 120,
+    },
+}
+
 NUMERIC_FIELDS = (
-    "FX",
-    "FM",
-    "RSK",
-    "SDK",
-    "SHK_TAG",
-    "NM",
-    "VPM",
-    "PM",
-    "TMK",
-    "UPM",
-    "TXK",
-    "TNK",
-    "TGK",
+    "FX", "FM", "RSK", "SDK", "SHK_TAG", "NM", "VPM", "PM",
+    "TMK", "UPM", "TXK", "TNK", "TGK",
 )
 CATEGORICAL_FIELDS = ("RSKF", "QN_3", "QN_4")
 
-# 16er-Kompassrose, Sektorbreite 22,5 Grad.
-COMPASS_16 = (
-    "N", "NNE", "NE", "ENE",
-    "E", "ESE", "SE", "SSE",
-    "S", "SSW", "SW", "WSW",
-    "W", "WNW", "NW", "NNW",
-)
-
-STATE_CODES = {
-    "BW": "Baden-Württemberg",
-    "BY": "Bayern",
-    "BE": "Berlin",
-    "BB": "Brandenburg",
-    "HB": "Bremen",
-    "HH": "Hamburg",
-    "HE": "Hessen",
-    "MV": "Mecklenburg-Vorpommern",
-    "NI": "Niedersachsen",
-    "NW": "Nordrhein-Westfalen",
-    "RP": "Rheinland-Pfalz",
-    "SL": "Saarland",
-    "SN": "Sachsen",
-    "ST": "Sachsen-Anhalt",
-    "SH": "Schleswig-Holstein",
-    "TH": "Thüringen",
-}
-
-# Einheiten der DWD-KL-Felder:
-# FX / FM: m/s; RSK: mm; SDK: h; SHK_TAG: cm;
-# NM: Achtel; VPM / PM: hPa; TMK / TXK / TNK / TGK: °C;
-# RSKF ist ein DWD-Code für die Niederschlagsform.
 OUTPUT_COLUMNS = [
-    "datum",
-    "record_type",
-    "region",
-    "station_id",
-    "name",
-    "bundesland",
-    "anzahl_stationen",
-    "QN_3",
-    "FX_ms",
-    "FM_ms",
-    "QN_4",
-    "RSK_mm",
-    "RSKF_code",
-    "SDK_h",
-    "SHK_TAG_cm",
-    "NM_achtel",
-    "VPM_hPa",
-    "PM_hPa",
-    "TMK_C",
-    "UPM_prozent",
-    "TXK_C",
-    "TNK_C",
-    "TGK_C",
-    "TRK_berechnet_C",
-    "windrichtung_vorherrschend",
-    "windrichtung_grad",
+    "datum", "record_type", "region", "station_id", "name", "bundesland",
+    "anzahl_stationen", "QN_3", "FX_ms", "FM_ms", "QN_4", "RSK_mm",
+    "RSKF_code", "SDK_h", "SHK_TAG_cm", "NM_achtel", "VPM_hPa", "PM_hPa",
+    "TMK_C", "UPM_prozent", "TXK_C", "TNK_C", "TGK_C",
+    "TRK_berechnet_C", "windrichtung_vorherrschend", "windrichtung_grad",
     "windrichtung_anzahl_stunden",
 ]
 
-# Zuordnung DWD-Originalfeld -> CSV-Spaltenname.
 OUTPUT_FIELD_MAP = {
     "FX": "FX_ms",
     "FM": "FM_ms",
@@ -147,24 +129,38 @@ OUTPUT_FIELD_MAP = {
     "QN_4": "QN_4",
 }
 
+STATE_CODES = {
+    "BW": "Baden-Württemberg", "BY": "Bayern", "BE": "Berlin",
+    "BB": "Brandenburg", "HB": "Bremen", "HH": "Hamburg",
+    "HE": "Hessen", "MV": "Mecklenburg-Vorpommern", "NI": "Niedersachsen",
+    "NW": "Nordrhein-Westfalen", "RP": "Rheinland-Pfalz", "SL": "Saarland",
+    "SN": "Sachsen", "ST": "Sachsen-Anhalt", "SH": "Schleswig-Holstein",
+    "TH": "Thüringen",
+}
 
-# ============================================================
-# HTTP UND LOGGING
-# ============================================================
+COMPASS_16 = (
+    "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
+)
 
-def log(message):
+
+# ============================================================================
+# HTTP, DATEIEN UND BASISFUNKTIONEN
+# ============================================================================
+
+
+def log(message: str) -> None:
     print(message, flush=True)
 
 
-def download(url):
-    last_error = None
-
+def download(url: str) -> bytes:
+    last_error: Exception | None = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             response = requests.get(
                 url,
                 timeout=REQUEST_TIMEOUT,
-                headers={"User-Agent": "DWD-Daily-Station-Archive/1.0"},
+                headers={"User-Agent": USER_AGENT},
             )
             response.raise_for_status()
             return response.content
@@ -172,41 +168,116 @@ def download(url):
             last_error = exc
             if attempt < MAX_RETRIES:
                 time.sleep(attempt * 2)
-
     raise RuntimeError(f"Download fehlgeschlagen: {url}: {last_error}")
 
 
-def download_text(url):
+def download_text(url: str) -> str:
     return download(url).decode("utf-8", errors="replace")
 
 
-# ============================================================
-# STATIONSLISTE
-# ============================================================
+def get_file_index(directory: str, pattern: re.Pattern[str]) -> dict[str, str]:
+    html = download_text(DWD_BASE_URL + directory + "/now/")
+    links = re.findall(r"href=[\"']([^\"']+)[\"']", html, flags=re.IGNORECASE)
+    result: dict[str, str] = {}
+    for link in links:
+        filename = os.path.basename(link)
+        match = pattern.fullmatch(filename)
+        if match:
+            result[match.group(1)] = filename
+    return result
 
-def normalize_state(value):
-    value = (value or "").strip()
-    return STATE_CODES.get(value.upper(), value)
+
+def parse_number(value: object) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip().replace(",", ".")
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number <= -999:
+        return None
+    return number
 
 
-def load_station_list():
-    if not STATION_LIST.exists():
-        raise FileNotFoundError(
-            f"Stationsliste nicht gefunden: {STATION_LIST}\n"
-            "Erwartet wird stationen_extreme.csv mit station_id, name und bundesland."
+def parse_code(value: object) -> str | None:
+    number = parse_number(value)
+    if number is None:
+        return None
+    return str(int(number)) if number.is_integer() else str(number)
+
+
+def parse_timestamp(value: object) -> datetime | None:
+    text = str(value or "").strip()
+    for fmt in ("%Y%m%d%H%M", "%Y%m%d%H"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return None
+
+
+def normalize_station_id(value: object) -> str:
+    text = str(value or "").strip()
+    if re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".", 1)[0]
+    return text.zfill(5) if re.fullmatch(r"\d{1,5}", text) else ""
+
+
+def normalize_state(value: object) -> str:
+    text = str(value or "").strip()
+    return STATE_CODES.get(text.upper(), text)
+
+
+def parse_product_zip(payload: bytes) -> list[dict[str, str]]:
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        entry = next(
+            (
+                item for item in archive.infolist()
+                if item.filename.lower().endswith(".txt")
+                and os.path.basename(item.filename).lower().startswith("produkt_zehn_")
+            ),
+            None,
         )
+        if entry is None:
+            raise ValueError("Keine produkt_zehn_*.txt-Datei im ZIP-Archiv.")
+        text = archive.read(entry).decode("cp1252", errors="replace")
 
-    stations = {}
+    reader = csv.DictReader(io.StringIO(text), delimiter=";")
+    if not reader.fieldnames:
+        raise ValueError("Leere oder ungültige Kopfzeile im DWD-10-Minuten-Archiv.")
 
+    normalized_names = {
+        str(name).strip().lstrip("\ufeff").upper(): name
+        for name in reader.fieldnames
+    }
+    if "MESS_DATUM" not in normalized_names:
+        raise ValueError("DWD-10-Minuten-Datei enthält keine Spalte MESS_DATUM.")
+
+    rows: list[dict[str, str]] = []
+    for raw in reader:
+        row = {
+            str(key).strip().lstrip("\ufeff").upper(): str(value or "").strip()
+            for key, value in raw.items()
+            if key is not None
+        }
+        if row:
+            rows.append(row)
+    return rows
+
+
+def load_station_list() -> dict[str, dict[str, str]]:
+    if not STATION_LIST.is_file():
+        raise FileNotFoundError(f"Stationsliste nicht gefunden: {STATION_LIST}")
+
+    stations: dict[str, dict[str, str]] = {}
     with STATION_LIST.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle, delimiter=";")
         if not reader.fieldnames:
             raise ValueError("stationen_extreme.csv besitzt keine Kopfzeile.")
-
-        field_map = {
-            str(column).strip().lower(): column
-            for column in reader.fieldnames
-        }
+        field_map = {str(name).strip().lower(): name for name in reader.fieldnames}
         required = {"station_id", "name", "bundesland"}
         missing = required - set(field_map)
         if missing:
@@ -216,412 +287,330 @@ def load_station_list():
             )
 
         for row in reader:
-            station_id = str(row.get(field_map["station_id"], "")).strip()
-            if not re.fullmatch(r"\d{1,5}", station_id):
-                continue
-            station_id = station_id.zfill(5)
-
-            name = str(row.get(field_map["name"], "")).strip()
-            bundesland = normalize_state(
-                row.get(field_map["bundesland"], "")
-            )
-            if not name or not bundesland:
-                continue
-
-            stations[station_id] = {
-                "station_id": station_id,
-                "name": name,
-                "bundesland": bundesland,
-            }
+            station_id = normalize_station_id(row.get(field_map["station_id"]))
+            name = str(row.get(field_map["name"], "") or "").strip()
+            state = normalize_state(row.get(field_map["bundesland"]))
+            if station_id and name and state:
+                stations[station_id] = {
+                    "station_id": station_id,
+                    "name": name,
+                    "bundesland": state,
+                }
 
     if not stations:
         raise RuntimeError("In stationen_extreme.csv wurden keine Stationen gefunden.")
-
     log(f"Stationsliste: {len(stations)} Stationen")
     return stations
 
 
-# ============================================================
-# DWD-DATEILISTEN
-# ============================================================
-
-def get_file_index(directory_url, filename_regex):
-    html = download_text(directory_url)
-    links = re.findall(
-        r"""href=["\']([^"\']+)["\']""",
-        html,
-        flags=re.IGNORECASE,
-    )
-
-    index = {}
-    for link in links:
-        match = filename_regex.fullmatch(os.path.basename(link))
-        if match:
-            index[match.group(1)] = os.path.basename(link)
-
-    return index
-
-def get_daily_file_index():
-    index = get_file_index(DAILY_URL, DAILY_FILE_RE)
-    if not index:
-        raise RuntimeError("Im DWD-Verzeichnis daily/kl/recent wurden keine ZIP-Dateien gefunden.")
-    return index
-
-
-def get_wind_file_index():
-    try:
-        return get_file_index(WIND_HOURLY_URL, WIND_FILE_RE)
-    except Exception as exc:
-        log(f"WARNUNG: Stündliche Winddaten nicht verfügbar: {exc}")
-        return {}
-
-
-# ============================================================
-# DWD-TAGESWERTE KL
-# ============================================================
-
-def parse_number(value):
-    if value is None:
-        return None
-
-    text = str(value).strip().replace(",", ".")
-    if not text:
-        return None
-
-    try:
-        number = float(text)
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-    if not math.isfinite(number) or number <= -999:
-        return None
-
-    return number
-
-
-def parse_code(value):
-    number = parse_number(value)
-    if number is None:
-        return None
-    if number.is_integer():
-        return str(int(number))
-    return str(number)
-
-
-def find_product_file(archive, prefix):
-    return next(
-        (
-            item
-            for item in archive.infolist()
-            if item.filename.lower().endswith(".txt")
-            and os.path.basename(item.filename).lower().startswith(prefix)
-        ),
-        None,
-    )
-
-
-def read_daily_station(station, filename, target_date):
-    station_id = station["station_id"]
-    url = DAILY_URL + filename
-    content = download(url)
-
-    with zipfile.ZipFile(io.BytesIO(content)) as archive:
-        entry = find_product_file(archive, "produkt_klima_tag_")
-        if entry is None:
-            raise ValueError("Keine produkt_klima_tag_*.txt-Datei im ZIP-Archiv.")
-
-        text = archive.read(entry).decode("latin-1", errors="replace")
-
-    reader = csv.DictReader(io.StringIO(text), delimiter=";")
-    if not reader.fieldnames:
-        raise ValueError("Leere oder ungültige Kopfzeile im Tageswerte-Archiv.")
-
-    # BOM sowie Leerzeichen aus den Spaltennamen entfernen.
-    reader.fieldnames = [
-        str(name).strip().lstrip("\ufeff")
-        for name in reader.fieldnames
-    ]
-    required = {"MESS_DATUM", *NUMERIC_FIELDS, *CATEGORICAL_FIELDS}
-    missing = required - set(reader.fieldnames)
-    if missing:
-        raise ValueError(
-            "Fehlende DWD-Spalten: " + ", ".join(sorted(missing))
-        )
-
-    target_string = target_date.strftime("%Y%m%d")
-    daily_row = None
-
-    for row in reader:
-        row_date = str(row.get("MESS_DATUM", "")).strip()
-        if row_date == target_string:
-            daily_row = row
-
-    if daily_row is None:
-        return None
-
-    result = dict(station)
-    result["datum"] = target_date.isoformat()
-
-    for field in NUMERIC_FIELDS:
-        result[field] = parse_number(daily_row.get(field))
-
-    for field in CATEGORICAL_FIELDS:
-        result[field] = parse_code(daily_row.get(field))
-
-    # Abgeleitete Temperaturspanne, ausdrücklich getrennt vom DWD-Feld TGK.
-    # DWD-TGK ist das Tagesminimum der Lufttemperatur in 5 cm Höhe.
-    if result["TXK"] is not None and result["TNK"] is not None:
-        result["TRK_berechnet_C"] = result["TXK"] - result["TNK"]
-    else:
-        result["TRK_berechnet_C"] = None
-
-    # Ein vorhandener Tagesdatensatz bleibt erhalten, auch wenn einzelne
-    # Parameter fehlen. So entstehen keine künstlich vollständigen Reihen.
-    return result
-
-
-def process_daily_stations(stations, daily_index, target_date):
-    available = {
-        station_id: (stations[station_id], daily_index[station_id])
-        for station_id in stations
-        if station_id in daily_index
-    }
-
-    missing_files = sorted(set(stations) - set(available))
-    if missing_files:
-        log(
-            f"WARNUNG: Für {len(missing_files)} Stations-IDs gibt es kein "
-            "Tageswerte-ZIP im recent-Verzeichnis."
-        )
-
-    log(f"Lade Tageswerte für {len(available)} Stationen ...")
-
-    results = []
-    errors = []
-    no_day = []
-
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {
-            executor.submit(
-                read_daily_station,
-                station,
-                filename,
-                target_date,
-            ): station_id
-            for station_id, (station, filename) in available.items()
+def index_now_products(stations: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+    indices: dict[str, dict[str, str]] = {}
+    for dataset, config in NOW_DATASETS.items():
+        try:
+            full_index = get_file_index(dataset, config["pattern"])
+        except Exception as exc:
+            log(f"WARNUNG: DWD-Verzeichnis 10_minutes/{dataset}/now nicht lesbar: {exc}")
+            full_index = {}
+        indices[dataset] = {
+            station_id: full_index[station_id]
+            for station_id in stations
+            if station_id in full_index
         }
-
-        completed = 0
-        for future in as_completed(futures):
-            station_id = futures[future]
-            completed += 1
-            try:
-                result = future.result()
-                if result is None:
-                    no_day.append(station_id)
-                else:
-                    results.append(result)
-            except Exception as exc:
-                errors.append((station_id, str(exc)))
-
-            if completed % 50 == 0 or completed == len(futures):
-                log(f"  Tagesarchive verarbeitet: {completed}/{len(futures)}")
-
-    if no_day:
         log(
-            f"WARNUNG: Für {len(no_day)} Stationen liegt im ZIP noch kein "
-            f"Datensatz für {target_date:%d.%m.%Y} vor."
+            f"10_minutes/{dataset}/now: {len(indices[dataset])} von "
+            f"{len(stations)} Stationsarchiven"
         )
-    for station_id, message in errors:
-        log(f"WARNUNG Tageswerte Station {station_id}: {message}")
 
-    results.sort(key=lambda item: item["station_id"])
-    log(f"Tageswerte erfolgreich: {len(results)} Stationen")
-
-    if not results:
+    if not indices.get("air_temperature") or not indices.get("extreme_temperature"):
         raise RuntimeError(
-            f"Für den {target_date:%d.%m.%Y} konnten keine Stations-Tageswerte gelesen werden. "
-            "Das bestehende CSV-Archiv bleibt unverändert."
+            "Die DWD-now-Verzeichnisse air_temperature und/oder extreme_temperature "
+            "liefern keine Stationsarchive."
         )
-
-    return results
-
-
-# ============================================================
-# STÜNDLICHE WINDRICHTUNG
-# ============================================================
-
-def direction_column(fieldnames):
-    normalized = {
-        str(name).strip().upper().lstrip("\ufeff"): name
-        for name in fieldnames
-    }
-    for candidate in ("D", "DD", "WINDRICHTUNG", "WIND_DIRECTION"):
-        if candidate in normalized:
-            return normalized[candidate]
-    return None
+    return indices
 
 
-def date_column(fieldnames):
-    normalized = {
-        str(name).strip().upper().lstrip("\ufeff"): name
-        for name in fieldnames
-    }
-    return normalized.get("MESS_DATUM")
+# ============================================================================
+# 10-MINUTEN-AGGREGATION
+# ============================================================================
 
 
-def read_wind_station(station_id, filename, target_date):
-    content = download(WIND_HOURLY_URL + filename)
-
-    with zipfile.ZipFile(io.BytesIO(content)) as archive:
-        entry = find_product_file(archive, "produkt_ff_stunde_")
-        if entry is None:
-            raise ValueError("Keine produkt_ff_stunde_*.txt-Datei im ZIP-Archiv.")
-        text = archive.read(entry).decode("latin-1", errors="replace")
-
-    reader = csv.DictReader(io.StringIO(text), delimiter=";")
-    if not reader.fieldnames:
-        raise ValueError("Leere Kopfzeile in den stündlichen Winddaten.")
-
-    reader.fieldnames = [
-        str(name).strip().lstrip("\ufeff")
-        for name in reader.fieldnames
-    ]
-    date_field = date_column(reader.fieldnames)
-    direction_field = direction_column(reader.fieldnames)
-
-    if date_field is None or direction_field is None:
-        raise ValueError(
-            "Keine passende Zeit- oder Windrichtungsspalte gefunden; "
-            f"Spalten: {reader.fieldnames}"
-        )
-
-    target_prefix = target_date.strftime("%Y%m%d")
-    directions = []
-
-    for row in reader:
-        timestamp = str(row.get(date_field, "")).strip()
-        if not timestamp.startswith(target_prefix):
-            continue
-
-        value = parse_number(row.get(direction_field))
-        if value is None or value < 0 or value > 360:
-            continue
-
-        directions.append(value % 360.0)
-
-    return directions
-
-
-def sector_index(direction):
-    return int(math.floor((direction + 11.25) / 22.5)) % 16
-
-
-def circular_mean(directions):
+def circular_mean(directions: list[float]) -> float | None:
     if not directions:
         return None
-
-    sin_sum = sum(math.sin(math.radians(value)) for value in directions)
-    cos_sum = sum(math.cos(math.radians(value)) for value in directions)
-
-    if abs(sin_sum) < 1e-12 and abs(cos_sum) < 1e-12:
+    radians = [math.radians(value % 360.0) for value in directions]
+    sin_mean = sum(math.sin(value) for value in radians) / len(radians)
+    cos_mean = sum(math.cos(value) for value in radians) / len(radians)
+    if abs(sin_mean) < 1e-12 and abs(cos_mean) < 1e-12:
         return None
+    return math.degrees(math.atan2(sin_mean, cos_mean)) % 360.0
 
-    return math.degrees(math.atan2(sin_sum, cos_sum)) % 360.0
 
-
-def summarize_wind_directions(directions):
-    if not directions:
+def summarize_wind_directions(directions: list[float], timestamps: list[datetime]) -> dict[str, Any]:
+    valid = [value % 360.0 for value in directions if math.isfinite(value) and 0 <= value <= 360]
+    if not valid:
         return {
             "windrichtung_vorherrschend": None,
             "windrichtung_grad": None,
-            "windrichtung_anzahl_stunden": 0,
+            "windrichtung_anzahl_stunden": None,
         }
 
-    sectors = [sector_index(value) for value in directions]
+    sectors = [int(((value + 11.25) % 360.0) // 22.5) for value in valid]
     counts = Counter(sectors)
-    max_count = max(counts.values())
-    tied = [sector for sector, count in counts.items() if count == max_count]
+    highest = max(counts.values())
+    tied = [sector for sector, count in counts.items() if count == highest]
+    mean_direction = circular_mean(valid)
 
-    mean_direction = circular_mean(directions)
     if mean_direction is not None and len(tied) > 1:
-        # Bei Gleichstand den häufigsten Sektor wählen, der dem
-        # kreisförmigen Mittel am nächsten liegt.
-        def angular_distance(first, second):
+        def angular_distance(first: float, second: float) -> float:
             return abs((first - second + 180.0) % 360.0 - 180.0)
-
-        prevailing_index = min(
-            tied,
-            key=lambda sector: angular_distance(sector * 22.5, mean_direction),
-        )
+        prevailing = min(tied, key=lambda sector: angular_distance(sector * 22.5, mean_direction))
     else:
-        prevailing_index = min(tied)
+        prevailing = min(tied)
 
+    # Die bestehende Ausgabespalte zählt Stunden. Aus 10-Minuten-Werten wird
+    # deshalb die Zahl unterschiedlicher UTC-Stunden und nicht die Zahl der Zeilen.
+    hour_count = len({stamp.replace(minute=0, second=0, microsecond=0) for stamp in timestamps})
     return {
-        "windrichtung_vorherrschend": COMPASS_16[prevailing_index],
+        "windrichtung_vorherrschend": COMPASS_16[prevailing],
         "windrichtung_grad": mean_direction,
-        "windrichtung_anzahl_stunden": len(directions),
+        "windrichtung_anzahl_stunden": hour_count,
     }
 
 
-def process_wind_directions(station_ids, wind_index, target_date):
-    station_wind = {}
-    if not wind_index:
-        log("Windrichtung: keine Dateiliste verfügbar; Windfelder bleiben leer.")
-        return station_wind
+def read_station_dataset(
+    station_id: str,
+    dataset: str,
+    filename: str,
+    target_date: date,
+) -> tuple[str, str, dict[str, Any] | None, str | None]:
+    config = NOW_DATASETS[dataset]
+    url = DWD_BASE_URL + dataset + "/now/" + filename
+    try:
+        rows = parse_product_zip(download(url))
+        start = datetime.combine(target_date, datetime.min.time(), tzinfo=timezone.utc)
+        end = start + timedelta(hours=23, minutes=50)
+        selected: list[tuple[datetime, dict[str, str]]] = []
 
-    available = {
-        station_id: wind_index[station_id]
-        for station_id in station_ids
-        if station_id in wind_index
-    }
-    log(
-        f"Lade stündliche Windrichtungen für {len(available)} von "
-        f"{len(station_ids)} Stationen ..."
-    )
+        for row in rows:
+            stamp = parse_timestamp(row.get("MESS_DATUM"))
+            if stamp is None or stamp < start or stamp > end:
+                continue
+            selected.append((stamp, row))
 
-    errors = []
+        if not selected:
+            return station_id, dataset, None, "keine Messwerte für den gewünschten UTC-Tag"
+
+        selected.sort(key=lambda item: item[0])
+        required_count = int(config["minimum_values"])
+
+        if dataset == "air_temperature":
+            fields = {
+                field: [parse_number(row.get(field)) for _, row in selected]
+                for field in config["fields"]
+            }
+            result: dict[str, Any] = {}
+            output_map = {
+                "PP_10": ("PM", "mean"),
+                "TT_10": ("TMK", "mean"),
+                "TM5_10": ("TGK", "min"),
+                "RF_10": ("UPM", "mean"),
+            }
+            for source, (target, operation) in output_map.items():
+                values = [value for value in fields[source] if value is not None]
+                if len(values) >= required_count:
+                    result[target] = sum(values) / len(values) if operation == "mean" else min(values)
+
+            humidity_values = fields["TD_10"]
+            valid_dewpoints = [value for value in humidity_values if value is not None]
+            if len(valid_dewpoints) >= required_count:
+                # Dampfdruck aus dem DWD-Taupunkt nach Magnus; keine Schätzung
+                # aus einer fremden Messgröße.
+                vapor_pressures = [
+                    6.112 * math.exp((17.62 * value) / (243.12 + value))
+                    for value in valid_dewpoints
+                    if abs(243.12 + value) > 1e-9
+                ]
+                if vapor_pressures:
+                    result["VPM"] = sum(vapor_pressures) / len(vapor_pressures)
+
+            qn_values = [parse_code(row.get("QN")) for _, row in selected]
+            qn_values = [value for value in qn_values if value is not None]
+            if qn_values:
+                result["QN_4"] = Counter(qn_values).most_common(1)[0][0]
+
+            if not any(key in result for key in ("TMK", "PM", "TGK", "UPM")):
+                return station_id, dataset, None, "zu wenige gültige Temperatur-/Feuchtewerte"
+            return station_id, dataset, result, None
+
+        if dataset == "extreme_temperature":
+            paired: list[tuple[datetime, float, float]] = []
+            for stamp, row in selected:
+                tx = parse_number(row.get("TX_10"))
+                tn = parse_number(row.get("TN_10"))
+                if tx is None or tn is None:
+                    return station_id, dataset, None, f"Messlücke bei TX_10/TN_10 um {row.get('MESS_DATUM', '')}"
+                paired.append((stamp, tx, tn))
+            if len(paired) < required_count:
+                return station_id, dataset, None, f"nur {len(paired)}/144 gültige Messzeitpunkte"
+            for previous, current in zip(paired, paired[1:]):
+                if current[0] - previous[0] != timedelta(minutes=10):
+                    return station_id, dataset, None, "Messlücke im 10-Minuten-Raster"
+            return station_id, dataset, {
+                "TXK": max(item[1] for item in paired),
+                "TNK": min(item[2] for item in paired),
+            }, None
+
+        if dataset == "solar":
+            values = [parse_number(row.get("SD_10")) for _, row in selected]
+            values = [value for value in values if value is not None]
+            if len(values) < required_count:
+                return station_id, dataset, None, f"nur {len(values)}/144 gültige Sonnenscheinwerte"
+            # SD_10 wird wie im bisherigen Live-Skript zuerst auf ganze Minuten
+            # gerundet und danach wieder in Stunden umgerechnet.
+            sunshine_minutes = sum(int(round(value * 60.0)) for value in values)
+            return station_id, dataset, {"SDK": sunshine_minutes / 60.0}, None
+
+        if dataset == "precipitation":
+            values = [parse_number(row.get("RWS_10")) for _, row in selected]
+            values = [value for value in values if value is not None]
+            if len(values) < required_count:
+                return station_id, dataset, None, f"nur {len(values)}/144 gültige Niederschlagswerte"
+            return station_id, dataset, {"RSK": sum(values)}, None
+
+        if dataset == "wind":
+            speeds = [parse_number(row.get("FF_10")) for _, row in selected]
+            speed_values = [value for value in speeds if value is not None]
+            direction_pairs = [
+                (stamp, parse_number(row.get("DD_10")))
+                for stamp, row in selected
+            ]
+            direction_pairs = [
+                (stamp, value) for stamp, value in direction_pairs
+                if value is not None and 0 <= value <= 360
+            ]
+            if len(speed_values) >= required_count:
+                result = {"FM": sum(speed_values) / len(speed_values)}
+            else:
+                result = {}
+            if len(direction_pairs) >= required_count:
+                result["_wind_directions"] = [value for _, value in direction_pairs]
+                result["_wind_timestamps"] = [stamp for stamp, _ in direction_pairs]
+            qn_values = [parse_code(row.get("QN")) for _, row in selected]
+            qn_values = [value for value in qn_values if value is not None]
+            if qn_values:
+                result["QN_3"] = Counter(qn_values).most_common(1)[0][0]
+            if result:
+                return station_id, dataset, result, None
+            return station_id, dataset, None, f"nur {len(speed_values)}/144 gültige Windmesswerte"
+
+        if dataset == "extreme_wind":
+            values = [parse_number(row.get("FX_10")) for _, row in selected]
+            values = [value for value in values if value is not None]
+            if len(values) < required_count:
+                return station_id, dataset, None, f"nur {len(values)}/144 gültige Böenwerte"
+            return station_id, dataset, {"FX": max(values)}, None
+
+        return station_id, dataset, None, "unbekannter DWD-Datensatz"
+
+    except Exception as exc:
+        return station_id, dataset, None, str(exc)
+
+
+def process_daily_stations(
+    stations: dict[str, dict[str, str]],
+    file_indices: dict[str, dict[str, str]],
+    target_date: date,
+) -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
+    jobs: list[tuple[str, str, str]] = []
+    for dataset, station_files in file_indices.items():
+        for station_id, filename in station_files.items():
+            jobs.append((station_id, dataset, filename))
+
+    log(f"Lade DWD-10-Minuten-now-Tageswerte für {len(jobs)} Stations-/Produktarchive ...")
+    station_data: dict[str, dict[str, Any]] = {}
+    wind_data: dict[str, tuple[list[float], list[datetime]]] = {}
+    errors: Counter[tuple[str, str]] = Counter()
+    examples: list[tuple[str, str, str]] = []
+
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         futures = {
-            executor.submit(
-                read_wind_station,
-                station_id,
-                filename,
-                target_date,
-            ): station_id
-            for station_id, filename in available.items()
+            executor.submit(read_station_dataset, station_id, dataset, filename, target_date):
+                (station_id, dataset)
+            for station_id, dataset, filename in jobs
         }
-
         completed = 0
         for future in as_completed(futures):
-            station_id = futures[future]
+            station_id, dataset = futures[future]
             completed += 1
             try:
-                values = future.result()
-                if values:
-                    station_wind[station_id] = values
-            except Exception as exc:
-                errors.append((station_id, str(exc)))
+                result_station, result_dataset, values, error = future.result()
+            except Exception as exc:  # defensive: worker reports errors itself
+                result_station, result_dataset, values, error = station_id, dataset, None, str(exc)
 
-            if completed % 50 == 0 or completed == len(futures):
-                log(f"  Windarchive verarbeitet: {completed}/{len(futures)}")
+            if values is not None:
+                record = station_data.setdefault(
+                    result_station,
+                    {
+                        **stations[result_station],
+                        "datum": target_date.isoformat(),
+                        **{field: None for field in NUMERIC_FIELDS},
+                        **{field: None for field in CATEGORICAL_FIELDS},
+                    },
+                )
+                for key, value in values.items():
+                    if key == "_wind_directions":
+                        directions = list(value)
+                        timestamps = list(values.get("_wind_timestamps", []))
+                        wind_data[result_station] = (directions, timestamps)
+                    elif key != "_wind_timestamps":
+                        record[key] = value
+            elif error:
+                errors[(result_dataset, error)] += 1
+                if len(examples) < 12:
+                    examples.append((result_station, result_dataset, error))
 
-    for station_id, message in errors:
-        log(f"WARNUNG Winddaten Station {station_id}: {message}")
+            if completed % 100 == 0 or completed == len(futures):
+                log(f"  10-Minuten-Archive verarbeitet: {completed}/{len(futures)}")
 
-    log(
-        f"Windrichtung erfolgreich: {len(station_wind)} Stationen mit "
-        "mindestens einem gültigen Stundenwert."
-    )
-    return station_wind
+    if errors:
+        log(f"Nicht übernommene Stations-/Produktarchive: {sum(errors.values())}")
+        for station_id, dataset, message in examples:
+            log(f"  Beispiel {station_id} ({dataset}): {message}")
+
+    results: list[dict[str, Any]] = []
+    for station_id, record in station_data.items():
+        tx = record.get("TXK")
+        tn = record.get("TNK")
+        record["TRK_berechnet_C"] = tx - tn if tx is not None and tn is not None else None
+        directions, timestamps = wind_data.get(station_id, ([], []))
+        record.update(summarize_wind_directions(directions, timestamps))
+        results.append(record)
+
+    results.sort(key=lambda row: row["station_id"])
+    temperature_count = sum(row.get("TMK") is not None for row in results)
+    extrema_count = sum(row.get("TXK") is not None and row.get("TNK") is not None for row in results)
+    if not results or temperature_count == 0 or extrema_count == 0:
+        raise RuntimeError(
+            f"Aus den DWD-10-Minuten-now-Archiven konnten für den "
+            f"{target_date:%d.%m.%Y} keine verwertbaren Temperatur- und Extremwerte "
+            "erzeugt werden. Das bestehende CSV-Archiv bleibt unverändert."
+        )
+
+    log(f"Tageswerte erfolgreich: {len(results)} Stationen")
+    for field in NUMERIC_FIELDS:
+        count = sum(record.get(field) is not None for record in results)
+        if count:
+            log(f"  {field}: {count} Stationen")
+    return results, wind_data
 
 
-# ============================================================
+# ============================================================================
 # STATIONEN-, BUNDESLAND- UND DEUTSCHLANDZEILEN
-# ============================================================
+# ============================================================================
 
-def station_output_row(station, wind_directions):
-    row = {
+
+def station_output_row(station: dict[str, Any]) -> dict[str, Any]:
+    row: dict[str, Any] = {
         "datum": station["datum"],
         "record_type": "station",
         "region": station["bundesland"],
@@ -630,28 +619,26 @@ def station_output_row(station, wind_directions):
         "bundesland": station["bundesland"],
         "anzahl_stationen": 1,
     }
-
     for source_field, output_field in OUTPUT_FIELD_MAP.items():
         row[output_field] = station.get(source_field)
-
-    row.update(summarize_wind_directions(wind_directions))
     row["TRK_berechnet_C"] = station.get("TRK_berechnet_C")
+    row["windrichtung_vorherrschend"] = station.get("windrichtung_vorherrschend")
+    row["windrichtung_grad"] = station.get("windrichtung_grad")
+    row["windrichtung_anzahl_stunden"] = station.get("windrichtung_anzahl_stunden")
     return row
 
 
-def mean_numeric(records, field):
+def mean_numeric(records: list[dict[str, Any]], field: str) -> float | None:
     values = [
         float(record[field])
         for record in records
-        if record.get(field) is not None
-        and math.isfinite(float(record[field]))
+        if record.get(field) not in (None, "")
+        and parse_number(record.get(field)) is not None
     ]
-    if not values:
-        return None
-    return sum(values) / len(values)
+    return sum(values) / len(values) if values else None
 
 
-def most_common_value(records, field):
+def most_common_value(records: list[dict[str, Any]], field: str) -> str | None:
     values = [str(record[field]) for record in records if record.get(field) not in (None, "")]
     if not values:
         return None
@@ -660,8 +647,14 @@ def most_common_value(records, field):
     return sorted(value for value, count in counts.items() if count == highest)[0]
 
 
-def aggregate_region(records, wind_values, target_date, record_type, region, bundesland):
-    row = {
+def aggregate_region(
+    records: list[dict[str, Any]],
+    target_date: date,
+    record_type: str,
+    region: str,
+    bundesland: str,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
         "datum": target_date.isoformat(),
         "record_type": record_type,
         "region": region,
@@ -671,129 +664,84 @@ def aggregate_region(records, wind_values, target_date, record_type, region, bun
         "anzahl_stationen": len(records),
     }
 
-    numeric_source_fields = NUMERIC_FIELDS + ("TRK_berechnet_C",)
-    for source_field in numeric_source_fields:
-        output_field = OUTPUT_FIELD_MAP.get(source_field, source_field)
-        if source_field == "TRK_berechnet_C":
-            output_field = "TRK_berechnet_C"
-        row[output_field] = mean_numeric(records, source_field)
+    for field in NUMERIC_FIELDS + ("TRK_berechnet_C",):
+        output_field = OUTPUT_FIELD_MAP.get(field, field)
+        row[output_field] = mean_numeric(records, field)
 
-    # Kategorien und Qualitätsstufen sind keine metrischen Messwerte.
-    # Für diese Spalten wird der häufigste Code ausgegeben.
-    row["RSKF_code"] = most_common_value(records, "RSKF")
-    row["QN_3"] = most_common_value(records, "QN_3")
-    row["QN_4"] = most_common_value(records, "QN_4")
+    for field, output_field in (("RSKF", "RSKF_code"), ("QN_3", "QN_3"), ("QN_4", "QN_4")):
+        row[output_field] = most_common_value(records, field)
 
-    row.update(summarize_wind_directions(wind_values))
+    all_directions = [
+        float(record["windrichtung_grad"])
+        for record in records
+        if record.get("windrichtung_grad") not in (None, "")
+    ]
+    all_hour_counts = [
+        int(record["windrichtung_anzahl_stunden"])
+        for record in records
+        if record.get("windrichtung_anzahl_stunden") not in (None, "")
+    ]
+    direction_summary = summarize_wind_directions(
+        all_directions,
+        [datetime.combine(target_date, datetime.min.time(), tzinfo=timezone.utc)] * len(all_directions),
+    )
+    row["windrichtung_vorherrschend"] = direction_summary["windrichtung_vorherrschend"]
+    row["windrichtung_grad"] = direction_summary["windrichtung_grad"]
+    row["windrichtung_anzahl_stunden"] = sum(all_hour_counts) if all_hour_counts else None
     return row
 
 
-def build_output_rows(station_results, station_wind, target_date):
-    output_rows = []
-    station_rows = []
-
+def build_output_rows(station_results: list[dict[str, Any]], target_date: date) -> list[dict[str, Any]]:
+    output_rows = [station_output_row(station) for station in station_results]
+    by_state: dict[str, list[dict[str, Any]]] = {}
     for station in station_results:
-        station_id = station["station_id"]
-        wind_values = station_wind.get(station_id, [])
-        row = station_output_row(station, wind_values)
-        output_rows.append(row)
-        station_rows.append(station)
-
-    by_state = {}
-    for station in station_rows:
         by_state.setdefault(station["bundesland"], []).append(station)
 
-    for bundesland in sorted(by_state):
-        records = by_state[bundesland]
-        wind_values = [
-            value
-            for record in records
-            for value in station_wind.get(record["station_id"], [])
-        ]
+    for state in sorted(by_state):
         output_rows.append(
-            aggregate_region(
-                records,
-                wind_values,
-                target_date,
-                "bundesland",
-                bundesland,
-                bundesland,
-            )
+            aggregate_region(by_state[state], target_date, "bundesland", state, state)
         )
 
-    all_wind_values = [
-        value
-        for station in station_rows
-        for value in station_wind.get(station["station_id"], [])
-    ]
     output_rows.append(
-        aggregate_region(
-            station_rows,
-            all_wind_values,
-            target_date,
-            "deutschland",
-            "Deutschland",
-            "",
-        )
+        aggregate_region(station_results, target_date, "deutschland", "Deutschland", "")
     )
-
     return output_rows
 
 
-# ============================================================
-# MONATLICHES, GZIP-KOMPRIMIERTES CSV-ARCHIV
-# ============================================================
+# ============================================================================
+# MONATSARCHIV – ATOMAR UND OHNE VERLUST ANDERER TAGE SPEICHERN
+# ============================================================================
 
-def archive_file_for_date(target_date):
-    """Liefert den monatlichen Archivpfad für das angegebene Datum."""
+
+def archive_file_for_date(target_date: date) -> Path:
     return OUTPUT_DIR / f"{ARCHIVE_PREFIX}{target_date:%Y-%m}.csv.gz"
 
 
-def row_identity(row):
-    """Eindeutiger Schlüssel: Datum + Stations-/Regionaldatensatz."""
+def row_identity(row: dict[str, Any]) -> tuple[str, str, str]:
     record_type = str(row.get("record_type", ""))
-    if record_type == "station":
-        identity = str(row.get("station_id", ""))
-    else:
-        identity = str(row.get("region", ""))
-    return (
-        str(row.get("datum", "")),
-        record_type,
-        identity,
-    )
+    identity = str(row.get("station_id", "")) if record_type == "station" else str(row.get("region", ""))
+    return str(row.get("datum", "")), record_type, identity
 
 
-def read_csv_archive(path, compressed):
-    """Liest ein bestehendes CSV- oder CSV.GZ-Archiv ein."""
+def read_csv_archive(path: Path, compressed: bool) -> tuple[list[str], list[dict[str, str]]]:
     opener = gzip.open if compressed else open
     with opener(path, "rt", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle, delimiter=";")
-        fieldnames = reader.fieldnames or []
-        rows = [dict(row) for row in reader]
-    return fieldnames, rows
+        return list(reader.fieldnames or []), [dict(row) for row in reader]
 
 
-def merge_rows_by_identity(rows):
-    """Entfernt Dubletten; der jeweils zuletzt gelesene Datensatz gewinnt."""
-    merged = {}
+def merge_rows_by_identity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[tuple[str, str, str], dict[str, Any]] = {}
     for row in rows:
         merged[row_identity(row)] = row
     return list(merged.values())
 
 
-def write_gzip_archive_atomic(path, rows, fieldnames):
-    """Schreibt eine gzip-CSV temporär und ersetzt das Ziel anschließend atomar."""
+def write_gzip_archive_atomic(path: Path, rows: list[dict[str, Any]], fieldnames: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_file = path.with_name(path.name + ".tmp")
-
     try:
-        with gzip.open(
-            temporary_file,
-            "wt",
-            encoding="utf-8-sig",
-            newline="",
-            compresslevel=9,
-        ) as handle:
+        with gzip.open(temporary_file, "wt", encoding="utf-8-sig", newline="", compresslevel=9) as handle:
             writer = csv.DictWriter(
                 handle,
                 fieldnames=fieldnames,
@@ -803,35 +751,24 @@ def write_gzip_archive_atomic(path, rows, fieldnames):
             )
             writer.writeheader()
             writer.writerows(rows)
-
         os.replace(temporary_file, path)
     finally:
         if temporary_file.exists():
             temporary_file.unlink()
 
 
-def migrate_legacy_archive():
-    """Überführt das bisherige Gesamt-CSV einmalig in monatliche CSV.GZ-Dateien.
-
-    Die alte Datei wird erst gelöscht, wenn sämtliche Monatsarchive erfolgreich
-    geschrieben wurden. Bei einem Fehler bleibt die Quelldatei vollständig erhalten.
-    Bereits vorhandene Monatsarchive haben bei identischen Schlüsseln Vorrang.
-    """
-    if not LEGACY_OUTPUT_FILE.exists():
+def migrate_legacy_archive() -> None:
+    if not LEGACY_OUTPUT_FILE.is_file():
         return
 
     log(f"Migriere bisheriges CSV-Archiv: {LEGACY_OUTPUT_FILE.name}")
-    legacy_columns, legacy_rows = read_csv_archive(
-        LEGACY_OUTPUT_FILE,
-        compressed=False,
-    )
-
+    legacy_columns, legacy_rows = read_csv_archive(LEGACY_OUTPUT_FILE, compressed=False)
     if not legacy_rows:
         LEGACY_OUTPUT_FILE.unlink()
         log("  Altes CSV-Archiv war leer und wurde entfernt.")
         return
 
-    rows_by_month = {}
+    rows_by_month: dict[str, list[dict[str, Any]]] = {}
     invalid_rows = []
     for row in legacy_rows:
         datum = str(row.get("datum", ""))
@@ -839,136 +776,75 @@ def migrate_legacy_archive():
             rows_by_month.setdefault(datum[:7], []).append(row)
         else:
             invalid_rows.append(row)
-
     if invalid_rows:
         raise RuntimeError(
-            f"Das bisherige CSV-Archiv enthält {len(invalid_rows)} Zeilen ohne "
-            "gültiges Datum. Die Quelldatei bleibt unverändert; Migration abgebrochen."
+            f"Das bisherige CSV-Archiv enthält {len(invalid_rows)} Zeilen ohne gültiges Datum. "
+            "Die Quelldatei bleibt unverändert; Migration abgebrochen."
         )
 
-    migrated_rows = 0
-    for month in sorted(rows_by_month):
-        month_date = datetime.strptime(month + "-01", "%Y-%m-%d").date()
-        archive_path = archive_file_for_date(month_date)
-
-        existing_columns = []
-        existing_rows = []
-        if archive_path.exists():
-            existing_columns, existing_rows = read_csv_archive(
-                archive_path,
-                compressed=True,
-            )
-
-        # Alte Daten zuerst, vorhandenes Monatsarchiv danach:
-        # Bei identischen Schlüsseln bleibt der bereits vorhandene GZ-Datensatz.
-        merged_rows = merge_rows_by_identity(
-            rows_by_month[month] + existing_rows
-        )
-
-        fieldnames = list(OUTPUT_COLUMNS)
+    for month, month_rows in sorted(rows_by_month.items()):
+        first_day = datetime.strptime(month + "-01", "%Y-%m-%d").date()
+        path = archive_file_for_date(first_day)
+        existing_columns: list[str] = []
+        existing_rows: list[dict[str, Any]] = []
+        if path.is_file():
+            existing_columns, existing_rows = read_csv_archive(path, compressed=True)
+        merged = merge_rows_by_identity(month_rows + existing_rows)
+        columns = list(OUTPUT_COLUMNS)
         for column in legacy_columns + existing_columns:
-            if column not in fieldnames:
-                fieldnames.append(column)
+            if column not in columns:
+                columns.append(column)
+        merged.sort(key=lambda row: (row.get("datum", ""), row.get("record_type", ""), row.get("bundesland", ""), row.get("station_id", "")))
+        write_gzip_archive_atomic(path, merged, columns)
+        log(f"  {path.name}: {len(merged)} Zeilen")
 
-        merged_rows.sort(
-            key=lambda row: (
-                row.get("datum", ""),
-                {"station": 0, "bundesland": 1, "deutschland": 2}.get(
-                    row.get("record_type", ""), 9
-                ),
-                row.get("bundesland", ""),
-                row.get("station_id", ""),
-            )
-        )
-        write_gzip_archive_atomic(archive_path, merged_rows, fieldnames)
-        migrated_rows += len(rows_by_month[month])
-        log(f"  {archive_path.name}: {len(merged_rows)} Zeilen")
-
-    # Quelldatei erst nach erfolgreicher Erstellung aller Monatsarchive löschen.
     LEGACY_OUTPUT_FILE.unlink()
-    log(
-        f"Altes CSV-Archiv erfolgreich migriert: {migrated_rows} Zeilen "
-        f"in {len(rows_by_month)} Monatsarchiven."
-    )
+    log("Altes CSV-Archiv erfolgreich migriert.")
 
 
-def save_archive(new_rows, target_date):
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+def save_archive(new_rows: list[dict[str, Any]], target_date: date) -> tuple[int, int, int, Path]:
+    if not new_rows:
+        raise RuntimeError("Keine neuen Tageswerte; das bestehende Monatsarchiv bleibt unverändert.")
 
-    # Bereits vorhandene unkomprimierte Gesamtdatei aus der ersten Skriptversion
-    # wird beim ersten Lauf verlustfrei in Monatsarchive überführt.
     migrate_legacy_archive()
+    path = archive_file_for_date(target_date)
+    existing_columns: list[str] = []
+    existing_rows: list[dict[str, Any]] = []
+    if path.is_file():
+        existing_columns, existing_rows = read_csv_archive(path, compressed=True)
 
     date_string = target_date.isoformat()
-    archive_path = archive_file_for_date(target_date)
-
-    new_keys = [row_identity(row) for row in new_rows]
-    if len(new_keys) != len(set(new_keys)):
-        raise RuntimeError(
-            "Doppelte Stations- oder Regionalzeilen für den Auswertungstag; "
-            "das bestehende Monatsarchiv bleibt unverändert."
-        )
-
-    existing_columns = []
-    existing_rows = []
-    if archive_path.exists():
-        existing_columns, existing_rows = read_csv_archive(
-            archive_path,
-            compressed=True,
-        )
-
-    # Nur den erneut ausgewerteten Tag ersetzen. Alle übrigen Tage des Monats
-    # bleiben unverändert erhalten.
-    retained_rows = [
-        row for row in existing_rows
-        if str(row.get("datum", "")) != date_string
-    ]
-
-    fieldnames = list(OUTPUT_COLUMNS)
+    retained_rows = [row for row in existing_rows if str(row.get("datum", "")) != date_string]
+    columns = list(OUTPUT_COLUMNS)
     for column in existing_columns:
-        if column not in fieldnames:
-            fieldnames.append(column)
+        if column not in columns:
+            columns.append(column)
 
     all_rows = merge_rows_by_identity(retained_rows + new_rows)
     all_rows.sort(
         key=lambda row: (
             row.get("datum", ""),
-            {"station": 0, "bundesland": 1, "deutschland": 2}.get(
-                row.get("record_type", ""), 9
-            ),
+            {"station": 0, "bundesland": 1, "deutschland": 2}.get(row.get("record_type", ""), 9),
             row.get("bundesland", ""),
             row.get("station_id", ""),
         )
     )
-
-    write_gzip_archive_atomic(archive_path, all_rows, fieldnames)
-
-    return len(retained_rows), len(new_rows), len(all_rows), archive_path
+    write_gzip_archive_atomic(path, all_rows, columns)
+    return len(retained_rows), len(new_rows), len(all_rows), path
 
 
-# ============================================================
-# DEUTSCHES KALENDERDATUM OHNE EXTERNE ZEITZONENDATENBANK
-# ============================================================
+# ============================================================================
+# DEUTSCHES KALENDERDATUM
+# ============================================================================
 
-def last_sunday(year, month):
-    """Liefert den letzten Sonntag eines Monats."""
-    if month == 12:
-        first_day_next_month = date(year + 1, 1, 1)
-    else:
-        first_day_next_month = date(year, month + 1, 1)
 
+def last_sunday(year: int, month: int) -> date:
+    first_day_next_month = date(year + (month == 12), 1 if month == 12 else month + 1, 1)
     last_day = first_day_next_month - timedelta(days=1)
     return last_day - timedelta(days=(last_day.weekday() + 1) % 7)
 
 
-def berlin_date(now_utc=None):
-    """Ermittelt das aktuelle Datum in Deutschland ohne tzdata/ZoneInfo.
-
-    In Deutschland beginnt die Sommerzeit am letzten Sonntag im März
-    um 01:00 UTC und endet am letzten Sonntag im Oktober um 01:00 UTC.
-    Damit funktioniert die Datumsbestimmung auch auf Windows-GitHub-Runnern,
-    auf denen keine IANA-Zeitzonendatenbank installiert ist.
-    """
+def berlin_date(now_utc: datetime | None = None) -> date:
     if now_utc is None:
         now_utc = datetime.now(timezone.utc)
     elif now_utc.tzinfo is None:
@@ -977,90 +853,47 @@ def berlin_date(now_utc=None):
         now_utc = now_utc.astimezone(timezone.utc)
 
     year = now_utc.year
-    summer_time_start = datetime(
-        year,
-        3,
-        last_sunday(year, 3).day,
-        1,
-        0,
-        tzinfo=timezone.utc,
-    )
-    summer_time_end = datetime(
-        year,
-        10,
-        last_sunday(year, 10).day,
-        1,
-        0,
-        tzinfo=timezone.utc,
-    )
-
-    utc_offset = 2 if summer_time_start <= now_utc < summer_time_end else 1
-    return (now_utc + timedelta(hours=utc_offset)).date()
+    summer_start = datetime(year, 3, last_sunday(year, 3).day, 1, tzinfo=timezone.utc)
+    summer_end = datetime(year, 10, last_sunday(year, 10).day, 1, tzinfo=timezone.utc)
+    offset = 2 if summer_start <= now_utc < summer_end else 1
+    return (now_utc + timedelta(hours=offset)).date()
 
 
-# ============================================================
+# ============================================================================
 # HAUPTPROGRAMM
-# ============================================================
+# ============================================================================
 
-def main():
+
+def main() -> None:
     target_date = berlin_date() - timedelta(days=1)
 
     log("=" * 72)
-    log("DWD-TAGESWERTE – VORTAG / STATIONS- UND REGIONALARCHIV")
+    log("DWD-TAGESWERTE – VORTAG AUS 10-MINUTEN-NOW-ARCHIVEN")
     log("=" * 72)
-    log(f"Auswertungstag: {target_date:%d.%m.%Y}")
+    log(f"Auswertungstag: {target_date:%d.%m.%Y} (UTC-Messzeitraum)")
+    log("Quellen: ausschließlich 10_minutes/*/now; kein daily/kl/recent.")
     log("")
 
     stations = load_station_list()
+    log("Lese DWD-Verzeichnisse 10_minutes/*/now ...")
+    file_indices = index_now_products(stations)
 
-    log("Lese DWD-Verzeichnis daily/kl/recent ...")
-    daily_index = get_daily_file_index()
-    log(f"DWD-Tageswerte-ZIP-Dateien im Verzeichnis: {len(daily_index)}")
+    station_results, _ = process_daily_stations(stations, file_indices, target_date)
+    output_rows = build_output_rows(station_results, target_date)
 
-    station_results = process_daily_stations(
-        stations,
-        daily_index,
-        target_date,
-    )
-
-    log("")
-    log("Lese DWD-Verzeichnis hourly/wind/recent ...")
-    wind_index = get_wind_file_index()
-    log(f"DWD-Stundenwind-ZIP-Dateien im Verzeichnis: {len(wind_index)}")
-
-    station_wind = process_wind_directions(
-        [station["station_id"] for station in station_results],
-        wind_index,
-        target_date,
-    )
-
-    output_rows = build_output_rows(
-        station_results,
-        station_wind,
-        target_date,
-    )
-
-    existing_count, new_count, total_count, archive_path = save_archive(
-        output_rows,
-        target_date,
-    )
+    existing_count, new_count, total_count, archive_path = save_archive(output_rows, target_date)
 
     log("")
     log("=" * 72)
     log("FERTIG")
     log(f"Stationszeilen:       {len(station_results)}")
-    log(f"Bundeslandzeilen:     {sum(1 for row in output_rows if row['record_type'] == 'bundesland')}")
-    log(f"Deutschlandzeilen:    {sum(1 for row in output_rows if row['record_type'] == 'deutschland')}")
-    log(f"Windrichtung:         {len(station_wind)} Stationen")
-    log(f"Vorhandene Zeilen:    {existing_count} (andere Tage bleiben erhalten)")
-    log(f"Neu geschriebene Zeilen für {date_string_for_log(target_date)}: {new_count}")
-    log(f"Zeilen im Archiv:     {total_count}")
-    log(f"Monatsarchiv:         {archive_path}")
+    log(f"Bundeslandzeilen:     {sum(row['record_type'] == 'bundesland' for row in output_rows)}")
+    log(f"Deutschlandzeilen:    {sum(row['record_type'] == 'deutschland' for row in output_rows)}")
+    log(f"Vorhandene andere Tage: {existing_count}")
+    log(f"Neu geschriebene Zeilen für {target_date:%d.%m.%Y}: {new_count}")
+    log(f"Zeilen im Monatsarchiv: {total_count}")
+    log(f"Monatsarchiv: {archive_path}")
     log("=" * 72)
-
-
-def date_string_for_log(value):
-    return value.strftime("%d.%m.%Y")
 
 
 if __name__ == "__main__":
