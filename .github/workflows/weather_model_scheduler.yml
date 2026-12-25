@@ -104,17 +104,44 @@ jobs:
           local_minute=$(TZ=Europe/Berlin date -d "@$now_epoch" +%M)
           day_start=$(TZ=Europe/Berlin date -d "$local_date 00:00:00" +%s)
 
+          # Den aktuellen Run lesen. Daraus stammt die numerische Workflow-ID;
+          # die Abfrage der Workflow-Läufe erfolgt anschließend über den
+          # funktionierenden repositoryweiten Endpunkt und wird auf diese ID
+          # begrenzt. So umgehen wir den hier mit HTTP 404 antwortenden
+          # /actions/workflows/{workflow_id}/runs-Endpunkt vollständig.
+          if ! current_run_json=$(gh api \
+            "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}"); then
+            log "FEHLER: Der aktuelle Workflow-Run konnte nicht gelesen werden."
+            exit 1
+          fi
+
+          workflow_id=$(jq -er '.workflow_id | numbers' <<< "$current_run_json")
+          workflow_path_ref=$(jq -r '.path // empty' <<< "$current_run_json")
+          workflow_path=${workflow_path_ref%%@*}
+
+          if [[ "$workflow_path" != ".github/workflows/weather_model_scheduler.yml" ]]; then
+            log "FEHLER: Unerwarteter Workflow-Pfad des aktuellen Runs: ${workflow_path:-<leer>}."
+            exit 1
+          fi
+
+          log "Aktueller Run ${GITHUB_RUN_ID} gehört zu Workflow-ID ${workflow_id}."
+
           # Den gesamten Berliner Kalendertag laden. Da die API nach UTC-Datum
           # filtert, beginnt die Abfrage am UTC-Datum des Berliner Tagesstarts.
           # Anschließend filtert jq sekundengenau ab day_start (Europe/Berlin).
           query_start=$(TZ=UTC date -d "@$day_start" +%F)
           query_end=$(TZ=UTC date -d "@$now_epoch" +%F)
-          runs_json=$(gh api --paginate \
-            "repos/${GH_REPO}/actions/workflows/weather_model_scheduler.yml/runs" \
+
+          if ! runs_json=$(gh api --paginate \
+            "repos/${GH_REPO}/actions/runs" \
             -f branch=main \
             -f "created=${query_start}..${query_end}" \
             -F per_page=100 \
-            --jq '.workflow_runs[]' | jq -s '{workflow_runs: .}')
+            | jq -s --argjson workflow_id "$workflow_id" \
+                '{workflow_runs: [ .[].workflow_runs[]? | select(.workflow_id == $workflow_id) ]}'); then
+            log "FEHLER: Repository-Workflow-Läufe konnten nicht geladen werden."
+            exit 1
+          fi
 
           if ! jq -e '(.workflow_runs | type) == "array"' >/dev/null <<< "$runs_json"; then
             log "FEHLER: GitHub lieferte keine gültige Liste der Workflow-Läufe."
