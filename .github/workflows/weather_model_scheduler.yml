@@ -104,42 +104,27 @@ jobs:
           local_minute=$(TZ=Europe/Berlin date -d "@$now_epoch" +%M)
           day_start=$(TZ=Europe/Berlin date -d "$local_date 00:00:00" +%s)
 
-          # Den gesamten Berliner Kalendertag laden. Die Abfrage läuft über
-          # den repositoryweiten Actions-Endpunkt und nicht über den
-          # workflow-spezifischen Dateinamen-Endpunkt. Damit vermeiden wir
-          # HTTP 404, wenn GitHub den YAML-Dateinamen nicht als Workflow-ID
-          # auflöst. Die tatsächlich laufende Workflow-ID wird aus dem
-          # aktuellen Run gelesen und anschließend für Dispatches verwendet.
-          query_start=$(TZ=UTC date -d "@$day_start" +%F)
-          query_end=$(TZ=UTC date -d "@$now_epoch" +%F)
-
+          # Den aktuellen Workflow-Run direkt über seine von GitHub gesetzte
+          # Run-ID auflösen. Aus genau diesem Datensatz stammt die numerische
+          # Workflow-ID. Eine separate Suche in der Repository-weiten Run-Liste
+          # ist dafür nicht erforderlich.
           if [[ -z "${GH_REPO:-}" || -z "${GITHUB_RUN_ID:-}" ]]; then
             log "FEHLER: GH_REPO oder GITHUB_RUN_ID ist nicht gesetzt."
             exit 1
           fi
 
-          all_runs_json=$(gh api --paginate \
-            "repos/${GH_REPO}/actions/runs" \
-            -f branch=main \
-            -f "created=${query_start}..${query_end}" \
-            -F per_page=100 \
-            --jq '.workflow_runs[]' | jq -s '.')
-
-          if ! jq -e 'type == "array"' >/dev/null <<< "$all_runs_json"; then
-            log "FEHLER: GitHub lieferte keine gültige Liste der Repository-Workflow-Läufe."
+          if ! current_run_json=$(gh api \
+            "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}"); then
+            log "FEHLER: Der aktuelle Workflow-Run konnte über /actions/runs/${GITHUB_RUN_ID} nicht gelesen werden."
             exit 1
           fi
 
-          workflow_id=$(jq -r --arg run_id "$GITHUB_RUN_ID" '
-            first(.[] | select((.id | tostring) == $run_id) | .workflow_id) // empty
-          ' <<< "$all_runs_json")
-          workflow_path_ref=$(jq -r --arg run_id "$GITHUB_RUN_ID" '
-            first(.[] | select((.id | tostring) == $run_id) | .path) // empty
-          ' <<< "$all_runs_json")
+          workflow_id=$(jq -r '.workflow_id // empty' <<< "$current_run_json")
+          workflow_path_ref=$(jq -r '.path // empty' <<< "$current_run_json")
           workflow_path=${workflow_path_ref%%@*}
 
           if [[ -z "$workflow_id" || "$workflow_id" == "null" ]]; then
-            log "FEHLER: Workflow-ID des aktuellen Runs ${GITHUB_RUN_ID} konnte über /actions/runs nicht ermittelt werden."
+            log "FEHLER: GitHub lieferte für Run ${GITHUB_RUN_ID} keine Workflow-ID."
             exit 1
           fi
           if [[ "$workflow_path" != ".github/workflows/weather_model_scheduler.yml" ]]; then
@@ -147,14 +132,25 @@ jobs:
             exit 1
           fi
 
-          log "Workflow-ID ${workflow_id} über aktuellen Run ermittelt."
+          log "Aktueller Run ${GITHUB_RUN_ID} gehört zu Workflow-ID ${workflow_id}."
 
-          runs_json=$(jq --arg path "$workflow_path" \
-            '{workflow_runs: [.[] | select(((.path // "") | split("@")[0]) == $path)]}' \
-            <<< "$all_runs_json")
+          # Nur die Läufe dieses Workflows für den Berliner Kalendertag laden.
+          # Der numerische Workflow-Endpunkt vermeidet die mehrdeutige Auflösung
+          # des Dateinamens als Workflow-ID.
+          query_start=$(TZ=UTC date -d "@$day_start" +%F)
+          query_end=$(TZ=UTC date -d "@$now_epoch" +%F)
+          if ! runs_json=$(gh api --paginate \
+            "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs" \
+            -f branch=main \
+            -f "created=${query_start}..${query_end}" \
+            -F per_page=100 \
+            --jq '.workflow_runs[]' | jq -s '{workflow_runs: .}'); then
+            log "FEHLER: Workflow-Läufe konnten über /actions/workflows/${workflow_id}/runs nicht geladen werden."
+            exit 1
+          fi
 
           if ! jq -e '(.workflow_runs | type) == "array"' >/dev/null <<< "$runs_json"; then
-            log "FEHLER: GitHub lieferte keine gültige Liste der Scheduler-Läufe."
+            log "FEHLER: GitHub lieferte keine gültige Liste der Workflow-Läufe."
             exit 1
           fi
 
@@ -294,14 +290,17 @@ jobs:
             local attempt="${5:-1}"
 
             log "Starte task=${task}, cycle=${cycle}, index=${index}, slot=${slot}, Versuch ${attempt}."
-            gh api --method POST \
+            if ! gh api --method POST \
               "repos/${GH_REPO}/actions/workflows/${workflow_id}/dispatches" \
               -f ref=main \
               -f "inputs[task]=${task}" \
               -f "inputs[cycle]=${cycle}" \
               -f "inputs[index]=${index}" \
               -f "inputs[slot]=${slot}" \
-              -f "inputs[attempt]=${attempt}" >/dev/null
+              -f "inputs[attempt]=${attempt}" >/dev/null; then
+              log "FEHLER: Workflow-Dispatch über /actions/workflows/${workflow_id}/dispatches ist fehlgeschlagen."
+              return 1
+            fi
           }
 
           start_once_or_retry() {
