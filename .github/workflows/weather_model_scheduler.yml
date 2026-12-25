@@ -104,50 +104,17 @@ jobs:
           local_minute=$(TZ=Europe/Berlin date -d "@$now_epoch" +%M)
           day_start=$(TZ=Europe/Berlin date -d "$local_date 00:00:00" +%s)
 
-          # Den aktuellen Workflow-Run direkt über seine von GitHub gesetzte
-          # Run-ID auflösen. Aus genau diesem Datensatz stammt die numerische
-          # Workflow-ID. Eine separate Suche in der Repository-weiten Run-Liste
-          # ist dafür nicht erforderlich.
-          if [[ -z "${GH_REPO:-}" || -z "${GITHUB_RUN_ID:-}" ]]; then
-            log "FEHLER: GH_REPO oder GITHUB_RUN_ID ist nicht gesetzt."
-            exit 1
-          fi
-
-          if ! current_run_json=$(gh api \
-            "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}"); then
-            log "FEHLER: Der aktuelle Workflow-Run konnte über /actions/runs/${GITHUB_RUN_ID} nicht gelesen werden."
-            exit 1
-          fi
-
-          workflow_id=$(jq -r '.workflow_id // empty' <<< "$current_run_json")
-          workflow_path_ref=$(jq -r '.path // empty' <<< "$current_run_json")
-          workflow_path=${workflow_path_ref%%@*}
-
-          if [[ -z "$workflow_id" || "$workflow_id" == "null" ]]; then
-            log "FEHLER: GitHub lieferte für Run ${GITHUB_RUN_ID} keine Workflow-ID."
-            exit 1
-          fi
-          if [[ "$workflow_path" != ".github/workflows/weather_model_scheduler.yml" ]]; then
-            log "FEHLER: Unerwarteter Workflow-Pfad des aktuellen Runs: ${workflow_path:-<leer>}."
-            exit 1
-          fi
-
-          log "Aktueller Run ${GITHUB_RUN_ID} gehört zu Workflow-ID ${workflow_id}."
-
-          # Nur die Läufe dieses Workflows für den Berliner Kalendertag laden.
-          # Der numerische Workflow-Endpunkt vermeidet die mehrdeutige Auflösung
-          # des Dateinamens als Workflow-ID.
+          # Den gesamten Berliner Kalendertag laden. Da die API nach UTC-Datum
+          # filtert, beginnt die Abfrage am UTC-Datum des Berliner Tagesstarts.
+          # Anschließend filtert jq sekundengenau ab day_start (Europe/Berlin).
           query_start=$(TZ=UTC date -d "@$day_start" +%F)
           query_end=$(TZ=UTC date -d "@$now_epoch" +%F)
-          if ! runs_json=$(gh api --paginate \
-            "repos/${GH_REPO}/actions/workflows/${workflow_id}/runs" \
+          runs_json=$(gh api --paginate \
+            "repos/${GH_REPO}/actions/workflows/weather_model_scheduler.yml/runs" \
             -f branch=main \
             -f "created=${query_start}..${query_end}" \
             -F per_page=100 \
-            --jq '.workflow_runs[]' | jq -s '{workflow_runs: .}'); then
-            log "FEHLER: Workflow-Läufe konnten über /actions/workflows/${workflow_id}/runs nicht geladen werden."
-            exit 1
-          fi
+            --jq '.workflow_runs[]' | jq -s '{workflow_runs: .}')
 
           if ! jq -e '(.workflow_runs | type) == "array"' >/dev/null <<< "$runs_json"; then
             log "FEHLER: GitHub lieferte keine gültige Liste der Workflow-Läufe."
@@ -290,17 +257,14 @@ jobs:
             local attempt="${5:-1}"
 
             log "Starte task=${task}, cycle=${cycle}, index=${index}, slot=${slot}, Versuch ${attempt}."
-            if ! gh api --method POST \
-              "repos/${GH_REPO}/actions/workflows/${workflow_id}/dispatches" \
+            gh api --method POST \
+              "repos/${GH_REPO}/actions/workflows/weather_model_scheduler.yml/dispatches" \
               -f ref=main \
               -f "inputs[task]=${task}" \
               -f "inputs[cycle]=${cycle}" \
               -f "inputs[index]=${index}" \
               -f "inputs[slot]=${slot}" \
-              -f "inputs[attempt]=${attempt}" >/dev/null; then
-              log "FEHLER: Workflow-Dispatch über /actions/workflows/${workflow_id}/dispatches ist fehlgeschlagen."
-              return 1
-            fi
+              -f "inputs[attempt]=${attempt}" >/dev/null
           }
 
           start_once_or_retry() {
