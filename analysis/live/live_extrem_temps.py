@@ -2069,12 +2069,13 @@ def draw_state_summary(
             row["min"]
         ]
 
-        for (x, _), value in zip(columns, values):
-            text = (
-                format_temperature(value)
-                if pd.notna(value)
-                else "–"
-            )
+        for (x, label), value in zip(columns, values):
+            if pd.isna(value):
+                text = "–"
+            elif parameter == "FX1" and label in ("MAX", "MIN"):
+                text = f"{value:.0f}"
+            else:
+                text = format_temperature(value)
 
             ax.text(
                 x,
@@ -2117,12 +2118,13 @@ def draw_state_summary(
         germany_extremes["min"]
     ]
 
-    for (x, _), value in zip(columns, values):
-        text = (
-            format_temperature(value)
-            if pd.notna(value)
-            else "–"
-        )
+    for (x, label), value in zip(columns, values):
+        if pd.isna(value):
+            text = "–"
+        elif parameter == "FX1" and label in ("MAX", "MIN"):
+            text = f"{value:.0f}"
+        else:
+            text = format_temperature(value)
 
         ax.text(
             x,
