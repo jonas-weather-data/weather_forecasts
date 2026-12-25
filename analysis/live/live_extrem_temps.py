@@ -362,7 +362,7 @@ def process_parameter_station(
                     value = int(round(value * 60))
 
                 elif parameter == "FX1":
-                    value *= 3.6
+                    value = round(value * 3.6)
 
                 values.append((timestamp, value))
 
@@ -2289,7 +2289,7 @@ def plot_map(
         ax.text(
             text_x,
             text_y,
-            format_temperature(value),
+            f"{value:.0f}" if parameter == "FX1" else format_temperature(value),
             fontsize=10,
             fontfamily="DejaVu Sans",
             fontweight="bold",
