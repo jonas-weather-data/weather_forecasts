@@ -17,6 +17,8 @@ Aufruf:
     python analysis/climate/monthly_forecast/dwd_monatsvorhersage.py --date 2026-12-21
 """
 
+# MONTHLY-MODEL-AVAILABILITY-V1
+
 from __future__ import annotations
 
 import argparse
@@ -983,9 +985,17 @@ def _legend_overlap_score(ax, legend, footer_artist=None) -> float:
                     score += marker_penalty
 
     if footer_artist is not None:
-        footer_box = footer_artist.get_window_extent(renderer).padded(2.0)
-        footer_bounds = (footer_box.x0, footer_box.y0, footer_box.x1, footer_box.y1)
-        score += _bbox_intersection_area(bounds, footer_bounds) * 0.5
+        footer_artists = (
+            footer_artist
+            if isinstance(footer_artist, (list, tuple))
+            else (footer_artist,)
+        )
+        for artist in footer_artists:
+            if artist is None:
+                continue
+            footer_box = artist.get_window_extent(renderer).padded(2.0)
+            footer_bounds = (footer_box.x0, footer_box.y0, footer_box.x1, footer_box.y1)
+            score += _bbox_intersection_area(bounds, footer_bounds) * 0.5
 
     return score
 
@@ -1145,13 +1155,33 @@ def render_chart(
     )
     footer_artist = ax.text(
         (days_in_month + 1) / 2.0,
-        ymin + (ymax - ymin) * 0.055,
+        ymin + (ymax - ymin) * 0.070,
         footer,
-        ha="center", va="bottom", fontsize=9.0, color="#222222",
+        ha="center", va="bottom", fontsize=8.5, color="#222222",
         zorder=8,
     )
 
-    add_best_legend(ax=ax, parameter=parameter, footer_artist=footer_artist)
+    unavailable_models = series.get("unavailable_models", [])
+    unavailable_artist = None
+    if unavailable_models:
+        unavailable_text = (
+            "Bereits ausgeführt, aber kein aktueller Modelllauf verfügbar: "
+            + ", ".join(unavailable_models)
+        )
+        unavailable_artist = ax.text(
+            (days_in_month + 1) / 2.0,
+            ymin + (ymax - ymin) * 0.025,
+            unavailable_text,
+            ha="center", va="bottom", fontsize=7.8, color="#8A4B00",
+            bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.82, "pad": 1.4},
+            zorder=8,
+        )
+
+    add_best_legend(
+        ax=ax,
+        parameter=parameter,
+        footer_artist=[footer_artist, unavailable_artist],
+    )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=96, facecolor="white")

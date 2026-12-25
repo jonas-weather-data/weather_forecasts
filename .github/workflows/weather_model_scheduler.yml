@@ -104,8 +104,17 @@ jobs:
           local_minute=$(TZ=Europe/Berlin date -d "@$now_epoch" +%M)
           day_start=$(TZ=Europe/Berlin date -d "$local_date 00:00:00" +%s)
 
-          runs_json=$(gh api \
-            "repos/${GH_REPO}/actions/workflows/weather_model_scheduler.yml/runs?branch=main&per_page=100")
+          # Den gesamten Berliner Kalendertag laden. Da die API nach UTC-Datum
+          # filtert, beginnt die Abfrage am UTC-Datum des Berliner Tagesstarts.
+          # Anschließend filtert jq sekundengenau ab day_start (Europe/Berlin).
+          query_start=$(TZ=UTC date -d "@$day_start" +%F)
+          query_end=$(TZ=UTC date -d "@$now_epoch" +%F)
+          runs_json=$(gh api --paginate \
+            "repos/${GH_REPO}/actions/workflows/weather_model_scheduler.yml/runs" \
+            -f branch=main \
+            -f "created=${query_start}..${query_end}" \
+            -F per_page=100 \
+            --jq '.workflow_runs[]' | jq -s '{workflow_runs: .}')
 
           if ! jq -e '(.workflow_runs | type) == "array"' >/dev/null <<< "$runs_json"; then
             log "FEHLER: GitHub lieferte keine gültige Liste der Workflow-Läufe."
@@ -124,6 +133,120 @@ jobs:
               | sort_by(.created_at)
               | last // empty
             ' <<< "$runs_json"
+          }
+
+          # Zyklusschritte werden immer anhand von task, cycle UND index geprüft.
+          # Dadurch kann z. B. ein späterer Klima-Run keinen noch fehlenden Modell-Run
+          # (insbesondere IFS mit Index 10) verdrängen.
+          step_runs() {
+            local task="$1"
+            local cycle="$2"
+            local index="$3"
+            jq -c \
+              --arg task "$task" \
+              --arg cycle "$cycle" \
+              --arg index "$index" \
+              --argjson day_start "$day_start" '
+              [
+                .workflow_runs[]
+                | select((.created_at | fromdateiso8601) >= $day_start)
+                | select(
+                    (.display_title // "")
+                    | contains("| task=" + $task + " | cycle=" + $cycle + " | index=" + $index + " |")
+                  )
+              ]
+              | sort_by(.created_at)
+            ' <<< "$runs_json"
+          }
+
+          latest_step() {
+            step_runs "$1" "$2" "$3" | jq -c 'last // empty'
+          }
+
+          successful_step() {
+            step_runs "$1" "$2" "$3" \
+              | jq -c '[.[] | select(.conclusion == "success")] | last // empty'
+          }
+
+          step_is_active() {
+            step_runs "$1" "$2" "$3" \
+              | jq -e 'any(.[]; .status == "queued" or .status == "in_progress")' >/dev/null
+          }
+
+          retry_failed_step() {
+            local task="$1"
+            local cycle="$2"
+            local index="$3"
+            local failed_run="$4"
+            local display attempt failed_started retry_not_before retry_local
+
+            display=$(jq -r '.display_title // empty' <<< "$failed_run")
+            attempt=$(sed -n 's/.*| attempt=\([0-9][0-9]*\)$/\1/p' <<< "$display")
+            attempt=${attempt:-1}
+
+            if (( attempt >= 3 )); then
+              log "Zyklus ${cycle} abgebrochen: ${task} (Index ${index}) ist nach drei Versuchen fehlgeschlagen."
+              return 0
+            fi
+
+            failed_started=$(jq -r '.run_started_at // .created_at // empty' <<< "$failed_run")
+            retry_not_before=$now_epoch
+            if [[ -n "$failed_started" ]]; then
+              retry_not_before=$(($(date -d "$failed_started" +%s) + 900))
+            fi
+
+            if (( now_epoch >= retry_not_before )); then
+              dispatch_task "$task" "$cycle" "$index" '-' "$((attempt + 1))"
+            else
+              retry_local=$(TZ=Europe/Berlin date -d "@$retry_not_before" +%H:%M)
+              log "Wiederholung für ${task} (Index ${index}) frühestens um ${retry_local} Uhr (15-Minuten-Abstand)."
+            fi
+          }
+
+          cycle_should_continue() {
+            local cycle="$1"
+            local task index latest display attempt
+
+            for task in model climate; do
+              for index in {0..10}; do
+                if step_is_active "$task" "$cycle" "$index"; then
+                  return 0
+                fi
+
+                if [[ -n "$(successful_step "$task" "$cycle" "$index")" ]]; then
+                  continue
+                fi
+
+                latest=$(latest_step "$task" "$cycle" "$index")
+                if [[ -n "$latest" ]]; then
+                  display=$(jq -r '.display_title // empty' <<< "$latest")
+                  attempt=$(sed -n 's/.*| attempt=\([0-9][0-9]*\)$/\1/p' <<< "$display")
+                  attempt=${attempt:-1}
+                  if (( attempt >= 3 )); then
+                    return 1
+                  fi
+                fi
+                return 0
+              done
+            done
+
+            if step_is_active jonas "$cycle" '-'; then
+              return 0
+            fi
+            if [[ -n "$(successful_step jonas "$cycle" '-')" ]]; then
+              return 1
+            fi
+
+            latest=$(latest_step jonas "$cycle" '-')
+            if [[ -n "$latest" ]]; then
+              display=$(jq -r '.display_title // empty' <<< "$latest")
+              attempt=$(sed -n 's/.*| attempt=\([0-9][0-9]*\)$/\1/p' <<< "$display")
+              attempt=${attempt:-1}
+              if (( attempt >= 3 )); then
+                return 1
+              fi
+            fi
+            return 0
           }
 
           dispatch_task() {
@@ -216,125 +339,171 @@ jobs:
             start_once_or_retry sunshine_record "$local_date"
           fi
 
-          # 4. Modellzyklus. Jede Folgestufe startet erst nach erfolgreichem
-          # Abschluss der vorherigen Stufe und frühestens zum 30-Minuten-Slot.
+          # 4. Modellzyklus. Jeder Modellindex und jeder Klimaindex wird
+          # einzeln geprüft. Die Reihenfolge 0 bis 10 ist damit verbindlich.
           cycle=''
-          cycle_start_text=''
           if [[ "$local_time" > '17:09' ]]; then
-            # Ein noch nicht abgeschlossener Morgenzyklus wird zuerst beendet.
-            morning_latest=$(latest_run '| cycle=morgen | index=')
-            if [[ -n "$morning_latest" ]]; then
-              morning_status=$(jq -r '.status // empty' <<< "$morning_latest")
-              morning_conclusion=$(jq -r '.conclusion // empty' <<< "$morning_latest")
-              morning_display=$(jq -r '.display_title // empty' <<< "$morning_latest")
-              morning_task=$(sed -n 's/.*| task=\([^|]*\) |.*/\1/p' <<< "$morning_display" | xargs)
-              morning_attempt=$(sed -n 's/.*| attempt=\([0-9][0-9]*\)$/\1/p' <<< "$morning_display")
-              morning_attempt=${morning_attempt:-1}
-              if [[ "$morning_status" == 'queued' || "$morning_status" == 'in_progress' || ( "$morning_conclusion" == 'success' && "$morning_task" != 'jonas' ) || ( "$morning_conclusion" != 'success' && "$morning_attempt" -lt 3 ) ]]; then
-                cycle='morgen'
-                cycle_start_text='05:10'
-              else
-                cycle='abend'
-                cycle_start_text='17:10'
-              fi
+            morning_start=$(TZ=Europe/Berlin date -d "$local_date 05:10" +%s)
+            morning_model_zero=$(latest_step model morgen 0)
+
+            # Modell 0 darf sechs Stunden nach dem geplanten Morgenstart
+            # nachgeholt werden. Ein bereits begonnener Morgenzyklus wird
+            # dagegen vollständig beendet, bevor der Abendzyklus startet.
+            if [[ -z "$morning_model_zero" ]] && (( now_epoch >= morning_start + 21600 )); then
+              cycle='abend'
+            elif cycle_should_continue morgen; then
+              cycle='morgen'
             else
               cycle='abend'
-              cycle_start_text='17:10'
             fi
           elif [[ "$local_time" > '05:09' ]]; then
             cycle='morgen'
-            cycle_start_text='05:10'
           fi
 
           if [[ -n "$cycle" ]]; then
-            cycle_start=$(TZ=Europe/Berlin date -d "$local_date $cycle_start_text" +%s)
-            latest=$(latest_run "| cycle=${cycle} | index=")
-
-            if [[ -z "$latest" ]]; then
-              # Ein Zyklus darf innerhalb der ersten sechs Stunden nach seinem
-              # geplanten Start nachgeholt werden, falls ein Tick verspätet war.
-              if (( now_epoch >= cycle_start && now_epoch < cycle_start + 21600 )); then
-                dispatch_task model "$cycle" 0 '-'
-              else
-                log "Kein neuer ${cycle}-Zyklus: Startfenster ist vorbei."
-              fi
+            if [[ "$cycle" == 'morgen' ]]; then
+              cycle_start_text='05:10'
             else
-              status=$(jq -r '.status // empty' <<< "$latest")
-              conclusion=$(jq -r '.conclusion // empty' <<< "$latest")
-              display=$(jq -r '.display_title // empty' <<< "$latest")
+              cycle_start_text='17:10'
+            fi
+            cycle_start=$(TZ=Europe/Berlin date -d "$local_date $cycle_start_text" +%s)
 
-              if [[ "$status" == 'queued' || "$status" == 'in_progress' ]]; then
-                log "Der ${cycle}-Zyklus läuft bereits."
-              elif [[ "$conclusion" != 'success' ]]; then
-                attempt=$(sed -n 's/.*| attempt=\([0-9][0-9]*\)$/\1/p' <<< "$display")
-                attempt=${attempt:-1}
-                task=$(sed -n 's/.*| task=\([^|]*\) |.*/\1/p' <<< "$display" | xargs)
-                index=$(sed -n 's/.*| index=\([^|]*\) |.*/\1/p' <<< "$display" | xargs)
-                failed_started=$(jq -r '.run_started_at // .created_at // empty' <<< "$latest")
-                retry_not_before=$now_epoch
-                if [[ -n "$failed_started" ]]; then
-                  failed_started_epoch=$(date -d "$failed_started" +%s)
-                  retry_not_before=$((failed_started_epoch + 900))
+            # --------------------------------------------------
+            # 4a. Alle elf Prognosemodelle strikt in Reihenfolge 0–10.
+            # --------------------------------------------------
+            model_blocked=false
+            next_model=''
+            previous_started=''
+
+            for model_index in {0..10}; do
+              if step_is_active model "$cycle" "$model_index"; then
+                log "Modellindex ${model_index} läuft bereits."
+                model_blocked=true
+                break
+              fi
+
+              successful=$(successful_step model "$cycle" "$model_index")
+              if [[ -n "$successful" ]]; then
+                previous_started=$(jq -r '.run_started_at // empty' <<< "$successful")
+                if [[ -z "$previous_started" ]]; then
+                  log "FEHLER: Erfolgreicher Modellindex ${model_index} besitzt keinen run_started_at-Zeitstempel."
+                  model_blocked=true
+                  break
                 fi
-                if (( attempt < 3 && now_epoch >= retry_not_before )); then
-                  dispatch_task "$task" "$cycle" "$index" '-' "$((attempt + 1))"
-                elif (( attempt < 3 )); then
-                  retry_local=$(TZ=Europe/Berlin date -d "@$retry_not_before" +%H:%M)
-                  log "Wiederholung für ${task} frühestens um ${retry_local} Uhr (15-Minuten-Abstand)."
+                continue
+              fi
+
+              latest=$(latest_step model "$cycle" "$model_index")
+              if [[ -n "$latest" ]]; then
+                retry_failed_step model "$cycle" "$model_index" "$latest"
+                model_blocked=true
+                break
+              fi
+
+              next_model="$model_index"
+              break
+            done
+
+            if [[ "$model_blocked" == false ]]; then
+              if [[ -n "$next_model" ]]; then
+                next_index=$((10#$next_model))
+                not_before=$((cycle_start + next_index * 1800))
+
+                if (( next_index == 0 )); then
+                  if (( now_epoch >= cycle_start + 21600 )); then
+                    log "Kein Start von Modell 0: Das sechsstündige Startfenster des ${cycle}-Zyklus ist vorbei."
+                  elif (( now_epoch >= not_before )); then
+                    dispatch_task model "$cycle" 0 '-'
+                  else
+                    next_local=$(TZ=Europe/Berlin date -d "@$not_before" +%H:%M)
+                    log "Modell 0 frühestens um ${next_local} Uhr."
+                  fi
                 else
-                  log "${cycle}-Zyklus abgebrochen: ${task} ist nach drei Versuchen fehlgeschlagen."
+                  # Geplante Modellfreigabe alle 30 Minuten; zusätzlich
+                  # mindestens 15 Minuten zwischen tatsächlichen Workflowstarts.
+                  if [[ -n "$previous_started" ]]; then
+                    minimum_next_start=$(($(date -d "$previous_started" +%s) + 900))
+                    if (( minimum_next_start > not_before )); then
+                      not_before=$minimum_next_start
+                    fi
+                  fi
+
+                  if (( now_epoch >= not_before )); then
+                    dispatch_task model "$cycle" "$next_index" '-'
+                  else
+                    next_local=$(TZ=Europe/Berlin date -d "@$not_before" +%H:%M)
+                    log "Nächstes Modell (${next_index}/10) frühestens um ${next_local} Uhr."
+                  fi
                 fi
               else
-                task=$(sed -n 's/.*| task=\([^|]*\) |.*/\1/p' <<< "$display" | xargs)
-                index=$(sed -n 's/.*| index=\([^|]*\) |.*/\1/p' <<< "$display" | xargs)
-                previous_started=$(jq -r '.run_started_at // .created_at // empty' <<< "$latest")
-                minimum_next_start=$now_epoch
-                if [[ -n "$previous_started" ]]; then
-                  previous_started_epoch=$(date -d "$previous_started" +%s)
-                  minimum_next_start=$((previous_started_epoch + 900))
-                fi
+                # Erst nach dem erfolgreichen Abschluss aller elf Modelle
+                # werden die elf Klimaabweichungen nacheinander gestartet.
+                climate_blocked=false
+                next_climate=''
 
-                case "$task" in
-                  model)
-                    next_index=$((10#$index + 1))
-                    if (( next_index <= 10 )); then
-                      next_slot=$((cycle_start + next_index * 1800))
-                      not_before=$next_slot
-                      if (( not_before < minimum_next_start )); then
-                        not_before=$minimum_next_start
-                      fi
+                for climate_index in {0..10}; do
+                  if step_is_active climate "$cycle" "$climate_index"; then
+                    log "Klimaabweichung ${climate_index} läuft bereits."
+                    climate_blocked=true
+                    break
+                  fi
+
+                  successful=$(successful_step climate "$cycle" "$climate_index")
+                  if [[ -n "$successful" ]]; then
+                    previous_started=$(jq -r '.run_started_at // empty' <<< "$successful")
+                    if [[ -z "$previous_started" ]]; then
+                      log "FEHLER: Erfolgreicher Klimaindex ${climate_index} besitzt keinen run_started_at-Zeitstempel."
+                      climate_blocked=true
+                      break
+                    fi
+                    continue
+                  fi
+
+                  latest=$(latest_step climate "$cycle" "$climate_index")
+                  if [[ -n "$latest" ]]; then
+                    retry_failed_step climate "$cycle" "$climate_index" "$latest"
+                    climate_blocked=true
+                    break
+                  fi
+
+                  next_climate="$climate_index"
+                  break
+                done
+
+                if [[ "$climate_blocked" == false ]]; then
+                  if [[ -n "$next_climate" ]]; then
+                    if [[ -z "$previous_started" ]]; then
+                      log "FEHLER: Der letzte erfolgreiche Modellstart für die Klimaabweichungen konnte nicht ermittelt werden."
+                    else
+                      not_before=$(($(date -d "$previous_started" +%s) + 900))
                       if (( now_epoch >= not_before )); then
-                        dispatch_task model "$cycle" "$next_index" '-'
+                        dispatch_task climate "$cycle" "$next_climate" '-'
                       else
                         next_local=$(TZ=Europe/Berlin date -d "@$not_before" +%H:%M)
-                        log "Nächstes Modell (${next_index}/10) frühestens um ${next_local} Uhr."
+                        log "Nächste Klimaabweichung (${next_climate}/10) frühestens um ${next_local} Uhr."
                       fi
-                    elif (( now_epoch >= minimum_next_start )); then
-                      dispatch_task climate "$cycle" 0 '-'
-                    else
-                      next_local=$(TZ=Europe/Berlin date -d "@$minimum_next_start" +%H:%M)
-                      log "Klimaabweichungen frühestens um ${next_local} Uhr (mindestens 15 Minuten Workflow-Startabstand)."
                     fi
-                    ;;
-                  climate)
-                    next_index=$((10#$index + 1))
-                    if (( now_epoch < minimum_next_start )); then
-                      next_local=$(TZ=Europe/Berlin date -d "@$minimum_next_start" +%H:%M)
-                      log "Nächster Klima-Workflow frühestens um ${next_local} Uhr (mindestens 15 Minuten Workflow-Startabstand)."
-                    elif (( next_index <= 10 )); then
-                      dispatch_task climate "$cycle" "$next_index" '-'
+                  elif step_is_active jonas "$cycle" '-'; then
+                    log "JONAS läuft bereits."
+                  elif [[ -n "$(successful_step jonas "$cycle" '-')" ]]; then
+                    log "Der ${cycle}-Zyklus einschließlich aller Modelle, Klimaabweichungen und JONAS ist abgeschlossen."
+                  else
+                    jonas_latest=$(latest_step jonas "$cycle" '-')
+                    if [[ -n "$jonas_latest" ]]; then
+                      retry_failed_step jonas "$cycle" '-' "$jonas_latest"
+                    elif [[ -z "$previous_started" ]]; then
+                      log "FEHLER: Der letzte erfolgreiche Klima-Workflowstart für JONAS konnte nicht ermittelt werden."
                     else
-                      dispatch_task jonas "$cycle" '-'
+                      not_before=$(($(date -d "$previous_started" +%s) + 900))
+                      if (( now_epoch >= not_before )); then
+                        dispatch_task jonas "$cycle" '-'
+                      else
+                        next_local=$(TZ=Europe/Berlin date -d "@$not_before" +%H:%M)
+                        log "JONAS frühestens um ${next_local} Uhr."
+                      fi
                     fi
-                    ;;
-                  jonas)
-                    log "Der ${cycle}-Zyklus einschließlich Klimaabweichungen und JONAS ist abgeschlossen."
-                    ;;
-                  *)
-                    log "Unbekannter letzter Zyklusschritt: ${task}."
-                    exit 1
-                    ;;
-                esac
+                  fi
+                fi
               fi
             fi
           fi
@@ -389,7 +558,7 @@ jobs:
               echo "Modellarchiv fehlt: $archive_dir" >&2
               return 1
             }
-            [[ -n "$(find "$archive_dir" -type f -name '*.csv.gz' -size +0c -print -quit)" ]] || {
+            find "$archive_dir" -type f -name '*.csv.gz' -size +0c | grep -q . || {
               echo "Kein nichtleeres CSV-GZ-Modellarchiv gefunden: $archive_dir" >&2
               return 1
             }
@@ -397,17 +566,18 @@ jobs:
               echo "Kartenverzeichnis fehlt: $maps_dir" >&2
               return 1
             }
-            [[ -n "$(find "$maps_dir" -type f -name '*.png' -size +0c -print -quit)" ]] || {
+            find "$maps_dir" -type f -name '*.png' -size +0c | grep -q . || {
               echo "Keine nichtleere Modellkarte gefunden: $maps_dir" >&2
               return 1
             }
           }
 
           run_monthly_forecast() {
-            # Die Monatsdiagramme verwenden exakt sieben Modelle. ICON-EU wird
-            # zur Laufzeit aus den drei Konfigurationslisten entfernt, ohne
-            # die übrigen Auswertungslogiken zu verändern.
-            python - <<'PY'
+            local completed_model="${1:?Modell der abgeschlossenen Stufe fehlt}"
+            # Die Monatsdiagramme verwenden ausschließlich die sieben
+            # freigegebenen Modelle; ICON-D2, DMI-HARMONIE, ALADIN und ICON-EU
+            # bleiben ausgeschlossen.
+            MONTHLY_FORECAST_COMPLETED_MODEL="$completed_model" python - <<'PY'
           import sys
           from pathlib import Path
 
@@ -536,7 +706,7 @@ jobs:
                     echo "MOSMIX-Meteogrammverzeichnis fehlt." >&2
                     exit 1
                   }
-                  [[ -n "$(find models/mosmix/output/meteogramme -maxdepth 1 -type f -name '*.png' -size +0c -print -quit)" ]] || {
+                  find models/mosmix/output/meteogramme -maxdepth 1 -type f -name '*.png' -size +0c | grep -q . || {
                     echo "Keine nichtleeren MOSMIX-Meteogramme erzeugt." >&2
                     exit 1
                   }
@@ -591,7 +761,7 @@ jobs:
 
               case "$model" in
                 mosmix|icon|gem|gfs|aifs|ukmo|ifs)
-                  run_monthly_forecast
+                  run_monthly_forecast "$model"
                   ;;
                 *)
                   echo "Keine Monatsvorhersage nach ${model} (Modell ist dafür ausgeschlossen)."
@@ -617,7 +787,7 @@ jobs:
                 echo "Ausgabeverzeichnis für ${model} fehlt: $deviation_dir" >&2
                 exit 1
               }
-              [[ -n "$(find "$deviation_dir" -type f -name '*.png' -size +0c -print -quit)" ]] || {
+              find "$deviation_dir" -type f -name '*.png' -size +0c | grep -q . || {
                 echo "Keine nichtleere Klimaabweichungskarte für ${model} erzeugt." >&2
                 exit 1
               }
@@ -634,7 +804,7 @@ jobs:
                 echo "JONAS-Ausgabeverzeichnis fehlt." >&2
                 exit 1
               }
-              [[ -n "$(find analysis/jonas/output -type f -size +0c -print -quit)" ]] || {
+              find analysis/jonas/output -type f -size +0c | grep -q . || {
                 echo "JONAS hat keine nichtleeren Ausgabedateien erzeugt." >&2
                 exit 1
               }

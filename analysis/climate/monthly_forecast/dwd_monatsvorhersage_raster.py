@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import argparse
 import calendar
 import csv
 import gzip
+import os
+import sys
 
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
@@ -28,6 +31,32 @@ MONTHLY_FILENAMES = {
     "RR1c": "niederschlag.png",
     "SunD1": "sonnenschein.png",
 }
+
+MONTHLY_ARCHIVE_ROWS = []
+MONTHLY_ARCHIVE_DIR = MONTHLY_OUTPUT_DIR / "archive"
+ARCHIVE_COLUMNS = [
+    "prognose_datum",
+    "modell",
+    "modellname",
+    "modelllauf_datum",
+    "modelllauf_utc",
+    "vorlauf_stunden_bis_tagesmitte",
+    "record_type",
+    "region",
+    "parameter",
+    "parameter_name",
+    "einheit",
+    "prognose_wert",
+    "stationsbasis_anzahl",
+    "raster_methode",
+    "quellarchiv",
+    "archiviert_am_utc",
+]
+
+# Reihenfolge der Modellstufen, nach denen die Monatsvorhersage ausgeführt wird.
+COMPLETED_MODEL_ORDER = ("mosmix", "icon", "gem", "gfs", "aifs", "ukmo", "ifs")
+COMPLETED_MODELS = []
+UNAVAILABLE_MODELS = []
 
 
 def next_month_bounds(as_of: date) -> tuple[date, date]:
@@ -59,6 +88,135 @@ def filter_model_daily(
         }
         for area, area_data in model_daily.items()
     }
+
+
+# MONTHLY-FORECAST-ARCHIVE-V1
+
+
+def make_monthly_archive_row(
+    model: str,
+    forecast_date: date,
+    parameter: str,
+    area: str,
+    value: float,
+    run_date: str,
+    run_utc: datetime,
+    station_count: int,
+    source_file: str,
+) -> dict:
+    valid_midpoint = datetime.combine(
+        forecast_date,
+        time(12, 0),
+        tzinfo=timezone.utc,
+    )
+    lead_hours = (valid_midpoint - run_utc).total_seconds() / 3600.0
+    config = forecast.PARAMETERS[parameter]
+    return {
+        "prognose_datum": forecast_date.isoformat(),
+        "modell": model,
+        "modellname": forecast.MODEL_LABELS.get(model, model.upper()),
+        "modelllauf_datum": run_date,
+        "modelllauf_utc": run_utc.isoformat(timespec="seconds"),
+        "vorlauf_stunden_bis_tagesmitte": round(lead_hours, 2),
+        "record_type": "deutschland" if area == "Deutschland" else "bundesland",
+        "region": area,
+        "parameter": parameter,
+        "parameter_name": config["label"],
+        "einheit": config["unit"],
+        "prognose_wert": round(float(value), 4),
+        "stationsbasis_anzahl": int(station_count),
+        "raster_methode": "IDW 8 nächste Stationen; flächengewichtet",
+        "quellarchiv": source_file,
+        "archiviert_am_utc": "",
+    }
+
+
+
+def save_monthly_forecast_archive(root: Path) -> None:
+    """Schreibt/ergänzt je Prognosemonat ein dauerhaftes CSV-GZIP-Archiv."""
+    if not MONTHLY_ARCHIVE_ROWS:
+        forecast.log(
+            "WARNUNG: Keine täglichen Modellprognosen zum Archivieren gefunden; "
+            "bestehende Monatsarchive bleiben unverändert."
+        )
+        return
+
+    archive_dir = root / MONTHLY_ARCHIVE_DIR
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    for row in MONTHLY_ARCHIVE_ROWS:
+        month = str(row["prognose_datum"])[:7]
+        grouped[month].append(row)
+
+    archived_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    identity_columns = (
+        "prognose_datum", "modell", "modelllauf_utc", "record_type", "region", "parameter",
+    )
+
+    for month, new_rows in sorted(grouped.items()):
+        path = archive_dir / f"monthly_forecast_archive_{month}.csv.gz"
+        existing_rows = []
+        if path.is_file():
+            try:
+                with gzip.open(path, "rt", encoding="utf-8-sig", newline="") as handle:
+                    header = handle.readline()
+                    if header:
+                        delimiter = forecast.detect_delimiter(header)
+                        handle.seek(0)
+                        existing_rows = list(csv.DictReader(handle, delimiter=delimiter))
+            except (OSError, EOFError, gzip.BadGzipFile, UnicodeError, csv.Error) as exc:
+                raise RuntimeError(f"Vorhandenes Monatsvorhersage-Archiv nicht lesbar: {path}: {exc}") from exc
+
+        merged = {}
+        for row in existing_rows:
+            key = tuple(str(row.get(column, "")) for column in identity_columns)
+            merged[key] = {column: row.get(column, "") for column in ARCHIVE_COLUMNS}
+
+        added = 0
+        updated = 0
+        for source_row in new_rows:
+            row = {column: source_row.get(column, "") for column in ARCHIVE_COLUMNS}
+            row["archiviert_am_utc"] = archived_at
+            key = tuple(str(row.get(column, "")) for column in identity_columns)
+            if key in merged:
+                updated += 1
+            else:
+                added += 1
+            merged[key] = row
+
+        rows = list(merged.values())
+        rows.sort(
+            key=lambda row: (
+                row.get("prognose_datum", ""),
+                row.get("modell", ""),
+                row.get("modelllauf_utc", ""),
+                row.get("record_type", ""),
+                row.get("region", ""),
+                row.get("parameter", ""),
+            )
+        )
+
+        temporary = path.with_name(path.name + ".tmp")
+        try:
+            with gzip.open(temporary, "wt", encoding="utf-8-sig", newline="", compresslevel=9) as handle:
+                writer = csv.DictWriter(
+                    handle,
+                    fieldnames=ARCHIVE_COLUMNS,
+                    delimiter=";",
+                    extrasaction="ignore",
+                    lineterminator="\n",
+                )
+                writer.writeheader()
+                writer.writerows(rows)
+            temporary.replace(path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+        forecast.log(
+            f"Monatsarchiv {month}: {added:,} neu, {updated:,} aktualisiert, "
+            f"{len(rows):,} Gesamtzeilen | {path.relative_to(root)}"
+        )
 
 
 def build_raster(
@@ -319,6 +477,10 @@ def load_model_forecasts(
     factors: dict
 ) -> dict:
 
+    global MONTHLY_ARCHIVE_ROWS, UNAVAILABLE_MODELS
+    MONTHLY_ARCHIVE_ROWS = []
+    UNAVAILABLE_MODELS = []
+
     # Klimafaktoren werden für die gerasterten Modellwerte nicht verwendet.
     del factors
 
@@ -349,6 +511,7 @@ def load_model_forecasts(
     selected_init = {}
     selected_rows = defaultdict(dict)
     selected_parameter_priority = defaultdict(dict)
+    selected_source_metadata = {}
 
     files_found = 0
 
@@ -511,6 +674,10 @@ def load_model_forecasts(
 
                         selected_rows[key] = {}
                         selected_parameter_priority[key] = {}
+                        selected_source_metadata[key] = {
+                            "run_date": run_date.isoformat(),
+                            "source_file": path.name,
+                        }
 
                     elif initialization < previous_init:
                         continue
@@ -576,6 +743,28 @@ def load_model_forecasts(
             + (f" ({details})" if details else "")
         )
 
+    models_with_current_run = {
+        model
+        for (model, _), station_values in selected_rows.items()
+        if station_values
+    }
+    models_with_current_temperature = {
+        model
+        for (model, _), station_values in selected_rows.items()
+        if any(parameter == "TTT" for _, parameter in station_values)
+    }
+
+    UNAVAILABLE_MODELS = [
+        model for model in COMPLETED_MODELS
+        if model not in models_with_current_run
+    ]
+
+    if UNAVAILABLE_MODELS:
+        forecast.log(
+            "Bereits ausgeführt, aber kein aktueller Modelllauf verfügbar: "
+            + ", ".join(forecast.MODEL_LABELS[model] for model in UNAVAILABLE_MODELS)
+        )
+
     available = [
         forecast.MODEL_LABELS[model]
         for model in forecast.MODEL_ARCHIVES
@@ -618,6 +807,22 @@ def load_model_forecasts(
                 model_daily[area][forecast_date][
                     parameter
                 ][model] = value
+
+                run_init = selected_init[(model, forecast_date)]
+                run_metadata = selected_source_metadata[(model, forecast_date)]
+                MONTHLY_ARCHIVE_ROWS.append(
+                    make_monthly_archive_row(
+                        model=model,
+                        forecast_date=forecast_date,
+                        parameter=parameter,
+                        area=area,
+                        value=float(value),
+                        run_date=run_metadata["run_date"],
+                        run_utc=run_init,
+                        station_count=len(values_by_station),
+                        source_file=run_metadata["source_file"],
+                    )
+                )
 
     forecast.log(
         f"Modellprognosen gerastert: "
@@ -726,6 +931,11 @@ def make_current_month_outputs(
                 as_of=as_of,
                 daily_average_values=daily_values
             )
+
+            series["unavailable_models"] = [
+                forecast.MODEL_LABELS[model]
+                for model in UNAVAILABLE_MODELS
+            ]
 
             if area == "Deutschland":
 
@@ -842,6 +1052,11 @@ def make_next_month_outputs(
                 daily_average_values=daily_values
             )
 
+            series["unavailable_models"] = [
+                forecast.MODEL_LABELS[model]
+                for model in UNAVAILABLE_MODELS
+            ]
+
             if area == "Deutschland":
 
                 target = (
@@ -918,6 +1133,8 @@ def make_outputs_with_next_month(
         model_daily=model_daily
     )
 
+    save_monthly_forecast_archive(root)
+
     forecast.log(
         f"Aktueller Monat: {current_count} Diagramme in "
         f"{MONTHLY_OUTPUT_DIR}/current_month/"
@@ -933,33 +1150,62 @@ def make_outputs_with_next_month(
 
 def main() -> int:
 
-    forecast.load_observations = load_observations
-    forecast.load_model_forecasts = load_model_forecasts
-    forecast.make_outputs = make_outputs_with_next_month
+    global COMPLETED_MODELS
 
-    forecast.log(
-        "Temperatur, Niederschlag und Sonnenschein: "
-        "jeweils eigenes 0,1°-IDW-Raster, flächengewichtet."
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument(
+        "--completed-model",
+        choices=COMPLETED_MODEL_ORDER,
+        help="Zuletzt erfolgreich durchgelaufenes Modell der Monatsmodellkette.",
     )
+    args, base_arguments = parser.parse_known_args()
 
-    forecast.log(
-        "Keine Klimafaktoren auf Beobachtungen oder Modellprognosen."
+    completed_model = (
+        args.completed_model
+        or os.environ.get("MONTHLY_FORECAST_COMPLETED_MODEL", "").strip().casefold()
     )
+    if completed_model:
+        if completed_model not in COMPLETED_MODEL_ORDER:
+            raise ValueError(
+                "Unbekanntes abgeschlossenes Monatsmodell: "
+                f"{completed_model}"
+            )
+        COMPLETED_MODELS = list(
+            COMPLETED_MODEL_ORDER[:COMPLETED_MODEL_ORDER.index(completed_model) + 1]
+        )
+    else:
+        COMPLETED_MODELS = []
 
-    forecast.log(
-        "Beobachtungen und Modellprognosen verwenden je Parameter "
-        "dieselben Stationsnetze und IDW-Gewichte."
-    )
+    original_argv = sys.argv[:]
+    sys.argv = [sys.argv[0], *base_arguments]
 
-    forecast.log(
-        "Modelllinien: ausschließlich Prognoseläufe vom heutigen Datum."
-    )
+    try:
+        forecast.load_observations = load_observations
+        forecast.load_model_forecasts = load_model_forecasts
+        forecast.make_outputs = make_outputs_with_next_month
 
-    forecast.log(
-        "Modellprognosen: aktueller Monat und Folgemonat."
-    )
+        forecast.log(
+            "Temperatur, Niederschlag und Sonnenschein: "
+            "jeweils eigenes 0,1°-IDW-Raster, flächengewichtet."
+        )
+        forecast.log("Keine Klimafaktoren auf Beobachtungen oder Modellprognosen.")
+        forecast.log(
+            "Beobachtungen und Modellprognosen verwenden je Parameter "
+            "dieselben Stationsnetze und IDW-Gewichte."
+        )
+        forecast.log("Modelllinien: ausschließlich Prognoseläufe vom heutigen Datum.")
+        forecast.log("Modellprognosen: aktueller Monat und Folgemonat.")
+        if COMPLETED_MODELS:
+            forecast.log(
+                "Abgeschlossene Monatsmodellstufe: "
+                f"{forecast.MODEL_LABELS[COMPLETED_MODELS[-1]]}"
+            )
+        else:
+            forecast.log("Keine abgeschlossene Monatsmodellstufe übergeben; Statushinweis deaktiviert.")
 
-    return forecast.main()
+        return forecast.main()
+    finally:
+        sys.argv = original_argv
 
 
 if __name__ == "__main__":
