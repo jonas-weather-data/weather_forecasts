@@ -580,18 +580,18 @@ jobs:
               echo "Modellarchiv fehlt: $archive_dir" >&2
               return 1
             }
-            find "$archive_dir" -type f -name '*.csv.gz' -size +0c | grep -q . || {
+            if [[ -z "$(find "$archive_dir" -type f -name '*.csv.gz' -size +0c -print -quit)" ]]; then
               echo "Kein nichtleeres CSV-GZ-Modellarchiv gefunden: $archive_dir" >&2
               return 1
-            }
+            fi
             test -d "$maps_dir" || {
               echo "Kartenverzeichnis fehlt: $maps_dir" >&2
               return 1
             }
-            find "$maps_dir" -type f -name '*.png' -size +0c | grep -q . || {
+            if [[ -z "$(find "$maps_dir" -type f -name '*.png' -size +0c -print -quit)" ]]; then
               echo "Keine nichtleere Modellkarte gefunden: $maps_dir" >&2
               return 1
-            }
+            fi
           }
 
           run_monthly_forecast() {
@@ -728,10 +728,10 @@ jobs:
                     echo "MOSMIX-Meteogrammverzeichnis fehlt." >&2
                     exit 1
                   }
-                  find models/mosmix/output/meteogramme -maxdepth 1 -type f -name '*.png' -size +0c | grep -q . || {
+                  if [[ -z "$(find models/mosmix/output/meteogramme -maxdepth 1 -type f -name '*.png' -size +0c -print -quit)" ]]; then
                     echo "Keine nichtleeren MOSMIX-Meteogramme erzeugt." >&2
                     exit 1
-                  }
+                  fi
                   publish "DWD MOSMIX-Prognosen, Aggregationskarten und Monatsarchiv aktualisieren" "models/mosmix/output/germany/" "models/mosmix/output/meteogramme/"
                   ;;
                 dmi-harmonie)
@@ -809,10 +809,10 @@ jobs:
                 echo "Ausgabeverzeichnis für ${model} fehlt: $deviation_dir" >&2
                 exit 1
               }
-              find "$deviation_dir" -type f -name '*.png' -size +0c | grep -q . || {
+              if [[ -z "$(find "$deviation_dir" -type f -name '*.png' -size +0c -print -quit)" ]]; then
                 echo "Keine nichtleere Klimaabweichungskarte für ${model} erzeugt." >&2
                 exit 1
-              }
+              fi
               publish "${model} Klimaabweichungskarten aktualisieren" "$deviation_dir/"
               ;;
 
@@ -826,10 +826,10 @@ jobs:
                 echo "JONAS-Ausgabeverzeichnis fehlt." >&2
                 exit 1
               }
-              find analysis/jonas/output -type f -size +0c | grep -q . || {
+              if [[ -z "$(find analysis/jonas/output -type f -size +0c -print -quit)" ]]; then
                 echo "JONAS hat keine nichtleeren Ausgabedateien erzeugt." >&2
                 exit 1
-              }
+              fi
               publish "JONAS-Multimodell-Prognose aktualisieren" "analysis/jonas/output/"
               ;;
 
