@@ -780,6 +780,10 @@ def build_chart_series(
     forecast_by_model: dict[str, list[tuple[int, float]]] = {}
     model_estimates: dict[str, float] = {}
     model_labels: dict[str, str] = {}
+    # Legendenvergleiche müssen dieselbe zeitliche Basis wie die gezeichnete
+    # laufende Klimakurve verwenden. Insbesondere im Folgemonat ist der letzte
+    # Modellpunkt häufig noch kein vollständiges Monatsmittel.
+    average_by_day = dict(average_points)
 
     area_data = model_daily.get(area, {})
     for model in MODEL_ARCHIVES:
@@ -824,11 +828,20 @@ def build_chart_series(
         estimate_day = points[-1][0]
         estimate = points[-1][1]
 
+        average_to_date = average_by_day.get(estimate_day)
+        if average_to_date is None:
+            raise ValueError(
+                f"Kein Klimavergleichswert für {area}/{parameter}, "
+                f"Tag {estimate_day}."
+            )
+
         if kind == "mean":
-            comparison = estimate - monthly_average
+            # Die Modelllinie endet mit dem laufenden Mittel bis estimate_day.
+            # Deshalb muss auch die Abweichung gegen das Klimamittel bis genau
+            # zu diesem Tag berechnet werden – nicht gegen das Monatsmittel.
+            comparison = estimate - average_to_date
             label = f"{MODEL_LABELS[model]}={estimate:.2f} ({comparison:+.2f})"
         else:
-            average_to_date = dict(average_points)[estimate_day]
             percent = (
                 estimate / average_to_date * 100.0
                 if average_to_date > 0 else 0.0
@@ -843,7 +856,7 @@ def build_chart_series(
     # letzten Beobachtungstag; damit bleibt die Prozentangabe zeitlich fair.
     observed_label = None
     if observed_end is not None:
-        average_to_date = dict(average_points).get(last_observed_day, monthly_average)
+        average_to_date = average_by_day.get(last_observed_day, monthly_average)
         if kind == "mean":
             observed_label = f"OBS={observed_end:.2f} ({observed_end - average_to_date:+.2f})"
         else:
