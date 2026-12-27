@@ -110,11 +110,11 @@ jobs:
           query_start=$(TZ=UTC date -d "@$day_start" +%F)
           query_end=$(TZ=UTC date -d "@$now_epoch" +%F)
           runs_json=$(gh api --paginate \
-            "repos/${GH_REPO}/actions/workflows/weather_model_scheduler.yml/runs" \
+            "repos/${GH_REPO}/actions/runs" \
             -f branch=main \
             -f "created=${query_start}..${query_end}" \
             -F per_page=100 \
-            --jq '.workflow_runs[]' | jq -s '{workflow_runs: .}')
+            --jq '.workflow_runs[] | select(.path == ".github/workflows/weather_model_scheduler.yml")' | jq -s '{workflow_runs: .}')
 
           if ! jq -e '(.workflow_runs | type) == "array"' >/dev/null <<< "$runs_json"; then
             log "FEHLER: GitHub lieferte keine gültige Liste der Workflow-Läufe."
