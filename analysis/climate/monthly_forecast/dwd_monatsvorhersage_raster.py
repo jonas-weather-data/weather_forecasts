@@ -18,6 +18,9 @@ from pathlib import Path
 
 import dwd_monatsvorhersage as forecast
 
+# JONAS ist regulär in MODEL_ARCHIVES registriert; sein abweichendes
+# Archivschema wird weiter unten speziell eingelesen.
+
 from monthly_raster import RasterInterpolator
 
 
@@ -54,7 +57,7 @@ ARCHIVE_COLUMNS = [
 ]
 
 # Reihenfolge der Modellstufen, nach denen die Monatsvorhersage ausgeführt wird.
-COMPLETED_MODEL_ORDER = ("mosmix", "icon", "gem", "gfs", "aifs", "ukmo", "ifs")
+COMPLETED_MODEL_ORDER = ("mosmix", "icon", "gem", "gfs", "aifs", "ukmo", "ifs", "jonas")
 COMPLETED_MODELS = []
 UNAVAILABLE_MODELS = []
 
@@ -519,6 +522,10 @@ def load_model_forecasts(
 
     for model, (directory, prefix) in forecast.MODEL_ARCHIVES.items():
 
+        # JONAS hat ein separates Archivschema und wird darunter eingelesen.
+        if model == "jonas":
+            continue
+
         path = (
             root
             / directory
@@ -743,6 +750,171 @@ def load_model_forecasts(
             + (f" ({details})" if details else "")
         )
 
+    # JONAS-Archiv: eigenes Schema (run_timestamp_utc / prognose_jonas).
+    # Es wird je Prognosetag ausschließlich der neueste JONAS-Lauf verwendet.
+    jonas_directory, jonas_prefix = forecast.MODEL_ARCHIVES["jonas"]
+    first_run_date = as_of - timedelta(days=forecast.MAX_RUN_AGE_DAYS)
+    first_run_utc = cutoff_utc - timedelta(days=forecast.MAX_RUN_AGE_DAYS)
+    jonas_months = forecast.month_sequence(first_run_date, as_of)
+    jonas_paths = [
+        root / jonas_directory / f"{jonas_prefix}{month}.csv.gz"
+        for month in jonas_months
+    ]
+    jonas_paths = [path for path in jonas_paths if path.is_file()]
+
+    jonas_rows = 0
+    jonas_parameter_counts = defaultdict(int)
+    if not jonas_paths:
+        forecast.log(
+            "JONAS: kein Monatsarchiv im letzten "
+            f"{forecast.MAX_RUN_AGE_DAYS} Tage-Suchzeitraum gefunden."
+        )
+    else:
+        files_found += len(jonas_paths)
+
+        for path in jonas_paths:
+            try:
+                with gzip.open(
+                    path,
+                    "rt",
+                    encoding="utf-8-sig",
+                    newline="",
+                ) as handle:
+                    header = handle.readline()
+                    if not header:
+                        continue
+
+                    delimiter = forecast.detect_delimiter(header)
+                    handle.seek(0)
+                    reader = csv.DictReader(handle, delimiter=delimiter)
+                    columns = {
+                        str(name).strip().lstrip("\ufeff").casefold()
+                        for name in (reader.fieldnames or [])
+                    }
+                    required = {
+                        "run_timestamp_utc",
+                        "forecast_date",
+                        "record_type",
+                        "station_id",
+                        "parameter",
+                        "prognose_jonas",
+                    }
+                    missing = required - columns
+                    if missing:
+                        forecast.log(
+                            f"WARNUNG JONAS: {path.name} übersprungen; "
+                            f"fehlend: {', '.join(sorted(missing))}"
+                        )
+                        continue
+
+                    for raw in reader:
+                        row = forecast.normalized_row(raw)
+                        if not forecast.is_station_record(row.get("record_type")):
+                            continue
+
+                        station_id = forecast.normalize_station_id(row.get("station_id"))
+                        if station_id not in allowed_station_ids:
+                            continue
+
+                        parameter = forecast.normalize_parameter(row.get("parameter"))
+                        if parameter not in forecast.PARAMETERS:
+                            continue
+
+                        forecast_date = forecast.parse_date(row.get("forecast_date"))
+                        if (
+                            forecast_date is None
+                            or forecast_date < as_of
+                            or forecast_date > next_month_end
+                        ):
+                            continue
+
+                        timestamp_text = str(row.get("run_timestamp_utc") or "").strip()
+                        if not timestamp_text:
+                            continue
+                        try:
+                            initialization = datetime.fromisoformat(
+                                timestamp_text.replace("Z", "+00:00")
+                            )
+                        except ValueError:
+                            continue
+
+                        if initialization.tzinfo is None:
+                            initialization = initialization.replace(tzinfo=timezone.utc)
+                        else:
+                            initialization = initialization.astimezone(timezone.utc)
+
+                        if initialization < first_run_utc or initialization > cutoff_utc:
+                            continue
+
+                        value = forecast.parse_number(row.get("prognose_jonas"))
+                        if value is None:
+                            continue
+
+                        key = ("jonas", forecast_date)
+                        previous_init = selected_init.get(key)
+                        if previous_init is None or initialization > previous_init:
+                            selected_init[key] = initialization
+                            selected_rows[key] = {}
+                            selected_parameter_priority[key] = {}
+                            selected_source_metadata[key] = {
+                                "run_date": initialization.date().isoformat(),
+                                "source_file": path.name,
+                            }
+                        elif initialization < previous_init:
+                            continue
+
+                        entry = (station_id, parameter)
+                        selected_rows[key][entry] = value
+                        jonas_rows += 1
+                        jonas_parameter_counts[parameter] += 1
+
+            except (
+                OSError,
+                EOFError,
+                gzip.BadGzipFile,
+                UnicodeError,
+                csv.Error,
+            ) as exc:
+                forecast.log(f"WARNUNG JONAS: {path.name} nicht lesbar: {exc}")
+
+        details = ", ".join(
+            f"{parameter}: {count:,}"
+            for parameter, count in jonas_parameter_counts.items()
+        )
+        selected_jonas_days = sum(
+            1
+            for (model, _), values in selected_rows.items()
+            if model == "jonas" and values
+        )
+        latest_jonas_run = max(
+            (
+                initialization
+                for (model, _), initialization in selected_init.items()
+                if model == "jonas"
+            ),
+            default=None,
+        )
+        latest_run_text = (
+            f" | neuester Lauf: {latest_jonas_run:%d.%m.%Y %H:%M} UTC"
+            if latest_jonas_run is not None
+            else ""
+        )
+        forecast.log(
+            f"JONAS: {len(jonas_paths)} Monatsarchive geprüft | "
+            f"{jonas_rows:,} passende Stationswerte in "
+            f"{selected_jonas_days} Prognosetagen"
+            + (f" ({details})" if details else "")
+            + latest_run_text
+        )
+
+        if selected_jonas_days == 0:
+            forecast.log(
+                "WARNUNG JONAS: Kein aktueller Stationslauf für "
+                f"{as_of:%d.%m.%Y} bis {next_month_end:%d.%m.%Y} "
+                f"innerhalb der letzten {forecast.MAX_RUN_AGE_DAYS} Tage. "
+                "JONAS wird in den Diagrammen als nicht verfügbar ausgewiesen."
+            )
+
     models_with_current_run = {
         model
         for (model, _), station_values in selected_rows.items()
@@ -754,10 +926,13 @@ def load_model_forecasts(
         if any(parameter == "TTT" for _, parameter in station_values)
     }
 
-    UNAVAILABLE_MODELS = [
-        model for model in COMPLETED_MODELS
-        if model not in models_with_current_run
-    ]
+    UNAVAILABLE_MODELS = sorted(
+        (
+            model for model in COMPLETED_MODELS
+            if model not in models_with_current_run
+        ),
+        key=lambda model: forecast.MODEL_LABELS[model].casefold(),
+    )
 
     if UNAVAILABLE_MODELS:
         forecast.log(
@@ -767,7 +942,10 @@ def load_model_forecasts(
 
     available = [
         forecast.MODEL_LABELS[model]
-        for model in forecast.MODEL_ARCHIVES
+        for model in sorted(
+            forecast.MODEL_ARCHIVES,
+            key=lambda key: forecast.MODEL_LABELS[key].casefold(),
+        )
         if model in models_with_current_temperature
     ]
 

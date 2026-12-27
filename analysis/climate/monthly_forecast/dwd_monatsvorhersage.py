@@ -5,16 +5,17 @@
 
 Datenquellen:
 - DWD-Tagesarchiv: data/observations/dwd/daily/YYYY-MM.csv.gz
-- Modellarchive: bestehende Monatsarchive der sieben zugelassenen Modelle
+- Modellarchive: sieben reguläre Modellarchive plus das separate JONAS-Archiv
 - Monats-Durchschnittswerte: data/reference/climate/monthly_averages_91_20.csv
 - Tages-Durchschnittswerte und Korrekturfaktoren: data/reference/climate/daily_averages_91_20.csv
 
 Es werden keine Wetter-APIs aufgerufen. ICON-D2, ALADIN, DMI-HARMONIE
 und ICON-EU werden nicht berücksichtigt.
 
-Aufruf:
-    python analysis/climate/monthly_forecast/dwd_monatsvorhersage.py
-    python analysis/climate/monthly_forecast/dwd_monatsvorhersage.py --date 2026-12-21
+Ausführung:
+    Die produktive Monatsvorhersage wird über
+    analysis/climate/monthly_forecast/dwd_monatsvorhersage_raster.py gestartet.
+    Dieses Modul stellt die gemeinsamen Daten- und Diagrammfunktionen bereit.
 """
 
 # MONTHLY-MODEL-AVAILABILITY-V1
@@ -64,6 +65,7 @@ MODEL_ARCHIVES: dict[str, tuple[str, str]] = {
     "aifs": ("models/aifs/code/aifs_archive", "aifs_"),
     "ukmo": ("models/ukmo/code/ukmo_archive", "ukmo_"),
     "gem": ("models/gem/code/gem_archive", "gem_"),
+    "jonas": ("analysis/jonas/output/forecast_archive", "jonas_forecast_archive_"),
 }
 
 MODEL_LABELS = {
@@ -74,6 +76,7 @@ MODEL_LABELS = {
     "aifs": "AIFS",
     "ukmo": "UKMO",
     "gem": "GEM",
+    "jonas": "JONAS",
 }
 
 # Farben der bisherigen C#-Diagramme (ModelColors.cs); für die vier
@@ -86,6 +89,7 @@ MODEL_COLORS = {
     "aifs": "#D77620",
     "ukmo": "#00A0A0",
     "gem": "#824B1E",
+    "jonas": "#D45087",
 }
 
 COLOR_OBS = "#009600"
@@ -601,6 +605,9 @@ def load_model_forecasts(
     files_found = 0
 
     for model, (directory, prefix) in MODEL_ARCHIVES.items():
+        if model == "jonas":
+            # JONAS hat ein eigenes Archivschema und wird im Rastermodul geladen.
+            continue
         paths = [root / directory / f"{prefix}{month}.csv.gz" for month in archive_months]
         paths = [path for path in paths if path.is_file()]
         if not paths:
@@ -780,13 +787,10 @@ def build_chart_series(
     forecast_by_model: dict[str, list[tuple[int, float]]] = {}
     model_estimates: dict[str, float] = {}
     model_labels: dict[str, str] = {}
-    # Legendenvergleiche müssen dieselbe zeitliche Basis wie die gezeichnete
-    # laufende Klimakurve verwenden. Insbesondere im Folgemonat ist der letzte
-    # Modellpunkt häufig noch kein vollständiges Monatsmittel.
     average_by_day = dict(average_points)
 
     area_data = model_daily.get(area, {})
-    for model in MODEL_ARCHIVES:
+    for model in sorted(MODEL_ARCHIVES, key=lambda key: MODEL_LABELS[key].casefold()):
         daily_forecasts: dict[date, float] = {}
         for forecast_day, parameter_values in area_data.items():
             if forecast_day < as_of or parameter not in parameter_values:
@@ -836,9 +840,6 @@ def build_chart_series(
             )
 
         if kind == "mean":
-            # Die Modelllinie endet mit dem laufenden Mittel bis estimate_day.
-            # Deshalb muss auch die Abweichung gegen das Klimamittel bis genau
-            # zu diesem Tag berechnet werden – nicht gegen das Monatsmittel.
             comparison = estimate - average_to_date
             label = f"{MODEL_LABELS[model]}={estimate:.2f} ({comparison:+.2f})"
         else:
@@ -856,7 +857,7 @@ def build_chart_series(
     # letzten Beobachtungstag; damit bleibt die Prozentangabe zeitlich fair.
     observed_label = None
     if observed_end is not None:
-        average_to_date = average_by_day.get(last_observed_day, monthly_average)
+        average_to_date = dict(average_points).get(last_observed_day, monthly_average)
         if kind == "mean":
             observed_label = f"OBS={observed_end:.2f} ({observed_end - average_to_date:+.2f})"
         else:
@@ -1112,9 +1113,8 @@ def render_chart(
     if parameter != "TTT":
         draw_observations()
 
-    # Modellreihen und Legende bleiben in derselben Reihenfolge wie die
-    # bisherigen C#-Diagramme; weitere Archivmodelle werden anschließend ergänzt.
-    for model in MODEL_ARCHIVES:
+    # Modellreihen und Legende werden alphabetisch nach Modellnamen sortiert.
+    for model in sorted(MODEL_ARCHIVES, key=lambda key: MODEL_LABELS[key].casefold()):
         points = series["forecast_points"].get(model)
         if not points:
             continue
