@@ -258,7 +258,7 @@ jobs:
 
             log "Starte task=${task}, cycle=${cycle}, index=${index}, slot=${slot}, Versuch ${attempt}."
             gh api --method POST \
-              "repos/${GH_REPO}/actions/workflows/weather_model_scheduler.yml/dispatches" \
+              "repos/${GH_REPO}/actions/workflows/451003548/dispatches" \
               -f ref=main \
               -f "inputs[task]=${task}" \
               -f "inputs[cycle]=${cycle}" \
