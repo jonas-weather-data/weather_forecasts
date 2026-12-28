@@ -1,0 +1,20 @@
+{
+  "script_version": "1.0.0",
+  "created_utc": "2026-12-28T16:15:21.047237+00:00",
+  "source": "Copernicus DEM GLO-30 Public (2021 release)",
+  "source_attribution": "Copernicus DEM; distributed via AWS Open Data",
+  "source_url": "https://copernicus-dem-30m.s3.amazonaws.com",
+  "source_resolution": "1 arc-second, approximately 30 m",
+  "source_data_type": "Digital Surface Model (DSM), includes vegetation/buildings",
+  "station_file": "data/reference/germany/stations.csv",
+  "station_count": 448,
+  "tile_count": 65,
+  "successful_tile_count": 65,
+  "failed_tile_count": 0,
+  "successful_station_count": 448,
+  "stations_without_dem_value": 0,
+  "elapsed_seconds": 57.3,
+  "failed_tiles": [],
+  "output_csv": "analysis\\jonas\\output\\station_geography_test\\copernicus_glo30_station_elevation_test.csv",
+  "note": "DEM elevation is a surface height and may include vegetation/buildings. Difference to DWD stationshoehe is diagnostic only; no source station data is modified."
+}
