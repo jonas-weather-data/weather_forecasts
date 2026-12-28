@@ -1,0 +1,101 @@
+name: JONAS – DWD-Stundenmesswerte
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+      && 'JONAS-DWD-Stundenwerte (manuell)'
+      || 'JONAS-DWD-Stundenwerte' }}
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 01:30 Europe/Berlin im Winter (CET = UTC+1).
+    - cron: '30 0 * * *'
+    # 01:30 Europe/Berlin im Sommer (CEST = UTC+2).
+    - cron: '30 23 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jonas-hourly-dwd-observations
+  cancel-in-progress: false
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Lokale Laufzeit prüfen
+        id: schedule_gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Manueller Start: Import wird unabhängig von der Uhrzeit ausgeführt."
+            exit 0
+          fi
+
+          local_hour=$(TZ=Europe/Berlin date +%H)
+          local_time=$(TZ=Europe/Berlin date +'%F %H:%M:%S')
+          echo "Lokale Zeit: ${local_time} Europe/Berlin"
+
+          # Die beiden UTC-Cronzeiten decken CET und CEST ab.
+          # Der jeweils nicht passende Termin wird ohne Import beendet.
+          if [[ "$local_hour" == "01" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "01-Uhr-Fenster erreicht: Import wird ausgeführt."
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Dieser UTC-Crontermin entspricht nicht 01:30 Europe/Berlin; überspringe ihn."
+          fi
+
+      - name: Repository auschecken
+        if: steps.schedule_gate.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Python einrichten
+        if: steps.schedule_gate.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Benötigte Abhängigkeit installieren
+        if: steps.schedule_gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m pip install --disable-pip-version-check requests
+
+      - name: DWD-Stundenmesswerte für JONAS importieren
+        if: steps.schedule_gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m py_compile analysis/jonas/code/jonas_hourly_dwd_import.py
+          python analysis/jonas/code/jonas_hourly_dwd_import.py
+
+          test -s data/observations/dwd/hourly/manifest.json || {
+            echo "JONAS-DWD-Stundenarchiv: Manifest fehlt oder ist leer." >&2
+            exit 1
+          }
+
+          if [[ -z "$(find data/observations/dwd/hourly -type f -name '*.csv.gz' -size +0c -print -quit)" ]]; then
+            echo "JONAS-DWD-Stundenarchiv enthält keine nichtleeren Stationsarchive." >&2
+            exit 1
+          fi
+
+      - name: Importierte Zusatzdaten veröffentlichen
+        if: steps.schedule_gate.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash .github/scripts/publish_generated.sh \
+            "JONAS-DWD-Stundenmesswerte aktualisieren" \
+            "data/observations/dwd/hourly/"
