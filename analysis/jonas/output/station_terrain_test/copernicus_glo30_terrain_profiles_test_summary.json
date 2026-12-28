@@ -1,0 +1,57 @@
+{
+  "script_version": "1.0.0",
+  "created_utc": "2026-12-28T16:39:48.541744+00:00",
+  "source": "Copernicus DEM GLO-30 Public (2021 release)",
+  "source_attribution": "Copernicus DEM; distributed via AWS Open Data",
+  "source_url": "https://copernicus-dem-30m.s3.amazonaws.com",
+  "source_resolution": "1 arc-second, approximately 30 m",
+  "source_data_type": "Digital Surface Model (DSM), includes vegetation/buildings",
+  "station_file": "data/reference/germany/stations.csv",
+  "station_count": 448,
+  "direction_count": 16,
+  "directions": [
+    "N",
+    "NNE",
+    "NE",
+    "ENE",
+    "E",
+    "ESE",
+    "SE",
+    "SSE",
+    "S",
+    "SSW",
+    "SW",
+    "WSW",
+    "W",
+    "WNW",
+    "NW",
+    "NNW"
+  ],
+  "profile_step_m": 500,
+  "profile_max_distance_m": 30000,
+  "cross_track_offsets_m": [
+    -30.0,
+    0.0,
+    30.0
+  ],
+  "dem_sample_count": 1291584,
+  "tile_count": 78,
+  "successful_tile_count": 77,
+  "failed_tile_count": 1,
+  "elapsed_seconds": 136.6,
+  "failed_tiles": [
+    {
+      "tile": "Copernicus_DSM_COG_10_N55_00_E007_00_DEM",
+      "error": "RasterioIOError: HTTP response code: 404"
+    }
+  ],
+  "stations_with_local_dem_value": 448,
+  "stations_with_all_16_directions": 448,
+  "stations_with_any_direction": 448,
+  "valid_direction_profiles": 7168,
+  "expected_direction_profiles": 7168,
+  "mean_horizon_angle_all_profiles_deg": 1.56,
+  "output_csv": "analysis\\jonas\\output\\station_terrain_test\\copernicus_glo30_terrain_profiles_test.csv",
+  "method": "For each station and 16 bearings, sample terrain every 500 m up to 30 km. At each profile location use the median of three DEM values at cross-track offsets -30 m, 0 m and +30 m. The horizon point is the sample with the largest elevation angle relative to the median local station DEM elevation.",
+  "note": "The source is a DSM and can include vegetation/buildings. Horizon angles are terrain/surface diagnostics, not a meteorological lee, valley or exposure classification. No source station data or productive project files are modified."
+}
