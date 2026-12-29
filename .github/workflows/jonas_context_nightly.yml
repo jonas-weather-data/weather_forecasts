@@ -1,0 +1,389 @@
+name: JONAS – Kontext-Nachtlauf
+
+on:
+  schedule:
+    # 01:30 UTC = 02:30 MEZ bzw. 03:30 MESZ
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: jonas-context-nightly
+  cancel-in-progress: false
+
+jobs:
+  context_nightly:
+    name: Getrennte JONAS-Kontextauswertung
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Python einrichten
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Benötigte Skripte prüfen
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for script in \
+            analysis/jonas/code/jonas_dwd_model_context_import.py \
+            analysis/jonas/code/jonas_model_context_variant.py \
+            analysis/jonas/code/jonas_context_verification_learning.py \
+            analysis/jonas/code/jonas_context_pipeline.py \
+            analysis/jonas/code/jonas_context_backtest.py
+          do
+            if [ ! -f "$script" ]; then
+              echo "::error::Benötigtes Skript fehlt: $script"
+              exit 1
+            fi
+          done
+
+      - name: Python-Abhängigkeiten installieren
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Frühere Kontext- und Messwertarchive wiederherstellen
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p \
+            analysis/jonas/output/context_variant \
+            analysis/jonas/output/context_measurement_archive
+
+          restore_dir="${RUNNER_TEMP}/jonas-context-restore"
+          mkdir -p "$restore_dir"
+
+          run_ids="$(
+            gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/jonas_context_nightly.yml/runs?per_page=100&status=completed" \
+              --jq '
+                .workflow_runs[]
+                | select(.conclusion == "success")
+                | select((.created_at | fromdateiso8601) >= (now - 90*86400))
+                | .id
+              '
+          )"
+
+          for run_id in $run_ids; do
+            target="${restore_dir}/${run_id}"
+            mkdir -p "$target"
+
+            if gh run download "$run_id" \
+              --repo "$GITHUB_REPOSITORY" \
+              --name "jonas-context-${run_id}" \
+              --dir "$target" >/dev/null 2>&1
+            then
+              for folder in context_variant context_measurement_archive; do
+                source_dir="${target}/${folder}"
+                destination="analysis/jonas/output/${folder}"
+
+                if [ -d "$source_dir" ]; then
+                  mkdir -p "$destination"
+                  cp -an "${source_dir}/." "${destination}/"
+                fi
+              done
+            fi
+          done
+
+          echo "Wiederhergestellte Kontextläufe:"
+          find analysis/jonas/output/context_variant \
+            -maxdepth 1 -type f \
+            -name 'jonas_context_variant_20*.csv.gz' | wc -l
+
+          echo "Wiederhergestellte Messwertarchive:"
+          find analysis/jonas/output/context_measurement_archive \
+            -maxdepth 1 -type f \
+            -name 'dwd_measurements_*.csv.gz' | wc -l
+
+      - name: Vorhandene Prognosearchive festhalten
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find analysis/jonas/output/context_variant \
+            -maxdepth 1 -type f \
+            -name 'jonas_context_variant_20*.csv.gz' \
+            -printf '%f\n' | sort \
+            > "${RUNNER_TEMP}/jonas_context_variants_before.txt"
+
+      - name: Selbsttests der Kontext-Datenkette
+        run: |
+          python analysis/jonas/code/jonas_context_pipeline.py --self-test
+
+      - name: Neue DWD-Kontextdaten importieren und JONAS-Variante erzeugen
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python analysis/jonas/code/jonas_context_pipeline.py 2>&1 \
+            | tee "${RUNNER_TEMP}/jonas-context-pipeline.log"
+
+      - name: Gesamten Alt-Neu-Vergleich ausführen
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python analysis/jonas/code/jonas_context_backtest.py 2>&1 \
+            | tee "${RUNNER_TEMP}/jonas-context-backtest.log"
+
+      - name: Neue Messwerte separat archivieren und Tagesarchiv vorbereiten
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          import json
+          import os
+          import shutil
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          import pandas as pd
+
+          root = Path.cwd()
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+
+          variant_dir = root / "analysis/jonas/output/context_variant"
+          measurement_dir = root / "analysis/jonas/output/context_measurement_archive"
+          verification_dir = root / "analysis/jonas/output/context_verification"
+          pipeline_dir = root / "analysis/jonas/output/context_pipeline"
+
+          artifact_dir = runner_temp / "jonas-context-artifact"
+          artifact_dir.mkdir(parents=True, exist_ok=True)
+
+          # ------------------------------------------------------------
+          # 1. Neue, tatsächlich verifizierte DWD-Messwerte ermitteln.
+          #    Bereits archivierte Zuordnungen werden nicht dupliziert.
+          # ------------------------------------------------------------
+          verified_path = verification_dir / "verified_samples.csv.gz"
+          if not verified_path.is_file():
+              raise FileNotFoundError(
+                  f"Verifizierte Messwerte fehlen: {verified_path}"
+              )
+
+          key_columns = [
+              "source_variant_file",
+              "station_id",
+              "forecast_date",
+              "parameter",
+              "observation_dwd",
+          ]
+
+          current = pd.read_csv(
+              verified_path,
+              sep=";",
+              compression="gzip",
+              dtype={column: "string" for column in key_columns},
+          )
+
+          missing = set(key_columns) - set(current.columns)
+          if missing:
+              raise RuntimeError(
+                  "Messwertarchiv kann nicht gebildet werden. "
+                  f"Fehlende Spalten: {sorted(missing)}"
+              )
+
+          measurement_dir.mkdir(parents=True, exist_ok=True)
+          known_keys = set()
+
+          for history_path in sorted(
+              measurement_dir.glob("dwd_measurements_*.csv.gz")
+          ):
+              history = pd.read_csv(
+                  history_path,
+                  sep=";",
+                  compression="gzip",
+                  usecols=key_columns,
+                  dtype="string",
+              )
+              history = history[key_columns].fillna("")
+              known_keys.update(map(tuple, history.to_numpy(dtype=object)))
+
+          current_keys = current[key_columns].fillna("")
+          current_keys = list(map(tuple, current_keys.to_numpy(dtype=object)))
+
+          is_new = [key not in known_keys for key in current_keys]
+          new_measurements = current.loc[is_new].drop_duplicates(
+              subset=key_columns
+          )
+
+          if not new_measurements.empty:
+              stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+              measurement_path = (
+                  measurement_dir / f"dwd_measurements_{stamp}.csv.gz"
+              )
+
+              new_measurements.to_csv(
+                  measurement_path,
+                  index=False,
+                  sep=";",
+                  encoding="utf-8-sig",
+                  compression="gzip",
+                  float_format="%.5f",
+                  lineterminator="\n",
+              )
+
+              destination = artifact_dir / "context_measurement_archive"
+              destination.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(
+                  measurement_path,
+                  destination / measurement_path.name,
+              )
+
+              print(
+                  f"Neue Messwertzuordnungen archiviert: "
+                  f"{len(new_measurements):,}"
+              )
+          else:
+              print("Keine neuen verifizierten Messwertzuordnungen.")
+
+          # ------------------------------------------------------------
+          # 2. Nur neu erzeugte, zeitgestempelte Kontextprognosen sichern.
+          #    Die vorhandenen historischen Varianten bleiben erhalten.
+          # ------------------------------------------------------------
+          before_path = runner_temp / "jonas_context_variants_before.txt"
+          before = set(
+              before_path.read_text(encoding="utf-8").splitlines()
+          ) if before_path.is_file() else set()
+
+          variant_files = sorted(
+              variant_dir.glob("jonas_context_variant_20*.csv.gz")
+          )
+          new_variants = [
+              path for path in variant_files if path.name not in before
+          ]
+
+          variant_artifact_dir = artifact_dir / "context_variant"
+
+          for variant_path in new_variants:
+              variant_artifact_dir.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(
+                  variant_path,
+                  variant_artifact_dir / variant_path.name,
+              )
+
+              matching_summary = None
+              for summary_path in sorted(
+                  variant_dir.glob("quality_summary_*.json")
+              ):
+                  try:
+                      payload = json.loads(
+                          summary_path.read_text(encoding="utf-8")
+                      )
+                  except (OSError, ValueError):
+                      continue
+
+                  if payload.get("variant_file") == variant_path.name:
+                      matching_summary = (summary_path, payload)
+                      break
+
+              if matching_summary is None:
+                  raise RuntimeError(
+                      "Qualitätszusammenfassung fehlt für neue Variante: "
+                      f"{variant_path.name}"
+                  )
+
+              summary_path, payload = matching_summary
+              shutil.copy2(
+                  summary_path,
+                  variant_artifact_dir / summary_path.name,
+              )
+
+              for field in ("quality_csv", "daily_features_file"):
+                  filename = payload.get(field)
+                  if filename:
+                      source = variant_dir / Path(filename).name
+                      if source.is_file():
+                          shutil.copy2(
+                              source,
+                              variant_artifact_dir / source.name,
+                          )
+
+              print(f"Neue JONAS-Kontextprognose archiviert: {variant_path.name}")
+
+          if not new_variants:
+              print("Keine neue Variante erforderlich; vorhandene Archive bleiben bestehen.")
+
+          # ------------------------------------------------------------
+          # 3. Aktuelle Auswertungen und Laufprotokolle sichern.
+          # ------------------------------------------------------------
+          report_dir = artifact_dir / "reports"
+          verification_reports = report_dir / "verification"
+          backtest_reports = report_dir / "backtest"
+
+          verification_reports.mkdir(parents=True, exist_ok=True)
+          backtest_reports.mkdir(parents=True, exist_ok=True)
+
+          for filename in (
+              "summary.json",
+              "skill_by_horizon.csv",
+              "feature_correlations.csv",
+              "learning_candidates.json",
+          ):
+              source = verification_dir / filename
+              if not source.is_file():
+                  raise FileNotFoundError(
+                      f"Verifikationsbericht fehlt: {source}"
+                  )
+              shutil.copy2(source, verification_reports / filename)
+
+          for filename in (
+              "comparison_by_parameter_horizon.csv",
+              "comparison_by_cycle.csv",
+              "comparison_summary.json",
+          ):
+              source = verification_dir / filename
+              if not source.is_file():
+                  raise FileNotFoundError(
+                      f"Backtest-Bericht fehlt: {source}"
+                  )
+              shutil.copy2(source, backtest_reports / filename)
+
+          pipeline_summaries = sorted(
+              pipeline_dir.glob("run_*.json"),
+              key=lambda path: path.stat().st_mtime_ns,
+          )
+          if pipeline_summaries:
+              log_dir = artifact_dir / "run_logs"
+              log_dir.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(
+                  pipeline_summaries[-1],
+                  log_dir / pipeline_summaries[-1].name,
+              )
+
+          for log_name in (
+              "jonas-context-pipeline.log",
+              "jonas-context-backtest.log",
+          ):
+              source = runner_temp / log_name
+              if source.is_file():
+                  log_dir = artifact_dir / "run_logs"
+                  log_dir.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(source, log_dir / log_name)
+
+          print(f"Neue Prognosearchive in diesem Lauf: {len(new_variants)}")
+          print(f"Tagesartefakt vorbereitet: {artifact_dir}")
+          PY
+
+      - name: Kontextdaten und Auswertungen 90 Tage archivieren
+        uses: actions/upload-artifact@v7
+        with:
+          name: jonas-context-${{ github.run_id }}
+          path: ${{ runner.temp }}/jonas-context-artifact/
+          retention-days: 90
+          if-no-files-found: error
