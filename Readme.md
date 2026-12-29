@@ -223,7 +223,7 @@ Die verwendeten Stationsauswahlen und Deutschlandgeometrien kommen aus den zentr
 
 ## 7\. JONAS – das eigenständige Prognosemodell
 
-JONAS soll langfristig eine eigene Prognose aus den maximal den elf verfügbaren Wettermodellen erzeugen (aus weniger, falls manche sich nicht als nützlich genug erweisen).
+JONAS soll langfristig eine eigene Prognose aus maximal den elf verfügbaren Wettermodellen erzeugen (aus weniger, falls manche sich nicht als nützlich genug erweisen).
 
 Die Grundlage sind:
 
