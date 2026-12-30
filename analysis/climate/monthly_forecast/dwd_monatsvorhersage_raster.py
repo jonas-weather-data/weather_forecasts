@@ -128,7 +128,11 @@ def make_monthly_archive_row(
         "einheit": config["unit"],
         "prognose_wert": round(float(value), 4),
         "stationsbasis_anzahl": int(station_count),
-        "raster_methode": "IDW 8 nächste Stationen; flächengewichtet",
+        "raster_methode": (
+            f"{_RASTER.method_description(parameter)}; flächengewichtet"
+            if _RASTER is not None
+            else "IDW; flächengewichtet"
+        ),
         "quellarchiv": source_file,
         "archiviert_am_utc": "",
     }
@@ -279,7 +283,7 @@ def build_raster(
         forecast.log(
             f"{config['label']}: "
             f"{_RASTER.station_count(parameter)} Stationen | "
-            f"IDW 8 nächste Stationen | "
+            f"{_RASTER.method_description(parameter)} | "
             f"mittlere nächste Distanz "
             f"{_RASTER.mean_nearest_distance_km[parameter]:.2f} km"
         )

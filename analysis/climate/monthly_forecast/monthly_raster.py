@@ -1,8 +1,12 @@
-
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""0,1°-IDW-Rasterung für die DWD-Monatsvorhersage."""
+"""0,1°-IDW-Rasterung für die DWD-Monatsvorhersage.
+
+Die Interpolationsparameter werden je Parameter festgelegt. Die Temperatur
+verwendet das abschließend optimierte Verfahren; Niederschlag und
+Sonnenschein behalten ihre bisherige IDW-Einstellung.
+"""
 
 from __future__ import annotations
 
@@ -20,13 +24,35 @@ from shapely.ops import unary_union
 
 
 GRID_STEP = 0.1
-NEIGHBOURS = 8
-IDW_POWER = 2.0
 STATE_EXCLUDE = {"Berlin", "Bremen", "Hamburg"}
 
-# Höhengewichtung ausschließlich für Sonnenschein.
+# Verbindliche Parameter je Messgröße.
+# Temperatur: abschließend optimiertes deutschlandweites Verfahren.
+# Niederschlag und Sonnenschein: bisheriges Produktionsverfahren.
+PARAMETER_INTERPOLATION = {
+    "TTT": {
+        "neighbours": 12,
+        "idw_power": 0.5,
+        "height_scale_m": None,
+    },
+    "RR1c": {
+        "neighbours": 8,
+        "idw_power": 2.0,
+        "height_scale_m": None,
+    },
+    "SunD1": {
+        "neighbours": 8,
+        "idw_power": 2.0,
+        "height_scale_m": 350.0,
+    },
+}
+
+# Die geschätzte Geländehöhenfläche bleibt exakt beim bisherigen Verfahren.
+# Sie ist nur die Bezugsfläche für die Sonnenschein-Höhengewichtung.
+ELEVATION_NEIGHBOURS = 8
+ELEVATION_IDW_POWER = 2.0
+
 SUNSHINE_PARAMETER = "SunD1"
-SUNSHINE_HEIGHT_SCALE_M = 350.0
 
 
 def normalize_station_id(value: object) -> str:
@@ -308,9 +334,8 @@ class RasterInterpolator:
 
             elevations.append(height)
 
-        # Die Höhenfläche wird nur aufgebaut, wenn mindestens
-        # eine gültige Höhenstation vorhanden ist.
-        # Bei fehlenden Höhen bleibt die normale IDW-Rasterung aktiv.
+        # Die Höhenfläche bleibt mit den bisherigen 8 Nachbarn und
+        # der bisherigen Distanzpotenz 2.0 unverändert.
         if elevations:
 
             elevation_coordinates = np.asarray(
@@ -330,7 +355,7 @@ class RasterInterpolator:
             elevation_tree = cKDTree(elevation_xy)
 
             elevation_k = min(
-                NEIGHBOURS,
+                ELEVATION_NEIGHBOURS,
                 len(elevations),
             )
 
@@ -359,7 +384,7 @@ class RasterInterpolator:
 
             elevation_weights = 1.0 / np.power(
                 elevation_distances,
-                IDW_POWER,
+                ELEVATION_IDW_POWER,
             )
 
             elevation_weights /= elevation_weights.sum(
@@ -384,8 +409,19 @@ class RasterInterpolator:
 
         self.networks = {}
         self.mean_nearest_distance_km = {}
+        self.parameter_config = {}
 
         for parameter, stations in station_networks.items():
+
+            if parameter not in PARAMETER_INTERPOLATION:
+                raise ValueError(
+                    f"Keine Interpolationskonfiguration für {parameter}."
+                )
+
+            config = PARAMETER_INTERPOLATION[parameter]
+            neighbours = int(config["neighbours"])
+            idw_power = float(config["idw_power"])
+            height_scale_m = config["height_scale_m"]
 
             station_ids = sorted(stations)
 
@@ -417,7 +453,7 @@ class RasterInterpolator:
             tree = cKDTree(station_xy)
 
             k = min(
-                NEIGHBOURS,
+                neighbours,
                 len(station_ids),
             )
 
@@ -439,7 +475,7 @@ class RasterInterpolator:
 
             weights = 1.0 / np.power(
                 distances,
-                IDW_POWER,
+                idw_power,
             )
 
             exact = distances[:, 0] <= 1.0
@@ -455,6 +491,7 @@ class RasterInterpolator:
 
             if (
                 parameter == SUNSHINE_PARAMETER
+                and height_scale_m is not None
                 and self.grid_elevation is not None
             ):
 
@@ -488,7 +525,7 @@ class RasterInterpolator:
                     -0.5
                     * np.square(
                         height_difference
-                        / SUNSHINE_HEIGHT_SCALE_M
+                        / float(height_scale_m)
                     )
                 )
 
@@ -523,6 +560,12 @@ class RasterInterpolator:
                 "base_weights": weights.astype(np.float64),
             }
 
+            self.parameter_config[parameter] = {
+                "neighbours": neighbours,
+                "idw_power": idw_power,
+                "height_scale_m": height_scale_m,
+            }
+
             self.mean_nearest_distance_km[parameter] = (
                 float(np.mean(distances[:, 0]) / 1000.0)
             )
@@ -535,6 +578,24 @@ class RasterInterpolator:
         return len(
             self.networks[parameter]["station_ids"]
         )
+
+    def method_description(self, parameter: str) -> str:
+        """Liefert die tatsächlich verwendete Interpolationsmethode."""
+
+        config = self.parameter_config[parameter]
+
+        description = (
+            f"IDW {config['neighbours']} nächste Stationen | "
+            f"1/Distanz^{config['idw_power']:g}"
+        )
+
+        height_scale_m = config["height_scale_m"]
+        if height_scale_m is not None:
+            description += (
+                f" | dynamische Höhenähnlichkeit {float(height_scale_m):g} m"
+            )
+
+        return description
 
     def area_means(
         self,
