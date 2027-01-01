@@ -255,8 +255,16 @@ def build_raster(
         }
 
         if not available:
+            forecast.log(
+                f"Hinweis: Für {parameter} liegen im bisherigen Monatsverlauf "
+                f"noch keine Istwerte vor; das Raster verwendet alle "
+                f"{len(stations)} verfügbaren DWD-Stationen."
+            )
+            available = set(stations)
+
+        if not available:
             raise ValueError(
-                f"Keine DWD-Stationen für {parameter} gefunden. "
+                f"Keine DWD-Stationen für {parameter} im Stationsstamm gefunden. "
                 "Raster kann nicht aufgebaut werden."
             )
 
@@ -324,9 +332,29 @@ def load_observations(
     )
 
     if not path.is_file():
-        raise FileNotFoundError(
-            f"DWD-Tagesarchiv fehlt: {path}"
+        if as_of != month_start:
+            raise FileNotFoundError(
+                f"DWD-Tagesarchiv fehlt: {path}"
+            )
+
+        forecast.log(
+            f"Kein DWD-Tagesarchiv für {month_start:%Y-%m} vorhanden. "
+            "Das ist am ersten Monatstag normal; die Monatsprognose wird "
+            "zunächst ohne Istwerte erstellt."
         )
+
+        empty_station_networks = {
+            parameter: set()
+            for parameter in forecast.PARAMETERS
+        }
+        build_raster(
+            root,
+            stations,
+            month_start.month,
+            empty_station_networks
+        )
+        forecast.log("DWD-Istwerte: 0 Beobachtungstage; Modellprognosen werden regulär ausgewertet.")
+        return {}
 
     required = {
         "datum",

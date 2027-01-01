@@ -10,6 +10,8 @@ import numpy as np
 import pandas as pd
 import geopandas as gpd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import matplotlib
 
 matplotlib.use("Agg")
@@ -331,6 +333,22 @@ NS = {
 # ============================================================
 
 HTTP = requests.Session()
+
+HTTP.mount(
+    "https://",
+    HTTPAdapter(
+        max_retries=Retry(
+            total=4,
+            connect=4,
+            read=4,
+            status=4,
+            backoff_factor=2,
+            status_forcelist=(429, 500, 502, 503, 504),
+            allowed_methods=frozenset({"GET"}),
+            respect_retry_after_header=True,
+        )
+    ),
+)
 
 HTTP.headers.update({
     "User-Agent": "DWD-MOSMIX-Deutschlandkarte/1.0"
