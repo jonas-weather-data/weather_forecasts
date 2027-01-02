@@ -21,8 +21,8 @@ und mögliche Wettergefahren ausgewertet.
 -   **Gewitterwahrscheinlichkeit:** Die stündliche
     Gewitterwahrscheinlichkeit wird zur Erkennung und Darstellung von
     Gewitterereignissen herangezogen.
--   **Glättewahrscheinlichkeit:** Die MOSMIX-Wahrscheinlichkeit für
-    gefrierenden Niederschlag ergänzt die Auswertung der Wettercodes.
+-   **Wahrscheinlichkeit für gefrierenden Niederschlag:** Die
+    MOSMIX-Wahrscheinlichkeit ergänzt die Auswertung der Wettercodes.
 -   **Weitere Wetterinformationen:** Bewölkung, Sichtweite und bodennahe
     Temperatur werden zusätzlich ausgewertet. Das unterstützt
     insbesondere die Erkennung von Nebel und gefrierendem Niederschlag.
@@ -58,21 +58,21 @@ beziehungsweise unterschritten werden.
 
 #### Hitze, Frost, Wind und Schnee
 
-  --------------------------------------------------------------------------------
-  Wettergefahr und                   Markant             Heftig             Extrem
-  Messgröße                                                     
-  ----------------------- ------------------ ------------------ ------------------
-  Hitze --                        über 32 °C         über 35 °C         über 38 °C
-  Tageshöchsttemperatur                                         
+  -----------------------------------------------------------------------------
+  Wettergefahr und                  Markant            Heftig            Extrem
+  Messgröße                                                   
+  ----------------------- ----------------- ----------------- -----------------
+  Hitze --                       über 32 °C        über 35 °C        über 38 °C
+  Tageshöchsttemperatur                                       
 
-  Frost --                      unter −10 °C       unter −15 °C       unter −20 °C
-  Tagestiefsttemperatur                                         
+  Frost --                     unter −10 °C      unter −15 °C      unter −20 °C
+  Tagestiefsttemperatur                                       
 
-  Wind -- Böenspitzen           über 80 km/h      über 100 km/h      über 120 km/h
+  Wind -- Böenspitzen          über 80 km/h     über 100 km/h     über 120 km/h
 
-  Schnee -- Niederschlag          über 10 mm         über 20 mm         über 30 mm
-  als Wasseräquivalent                                          
-  --------------------------------------------------------------------------------
+  Schnee -- Niederschlag         über 10 mm        über 20 mm        über 30 mm
+  als Wasseräquivalent                                        
+  -----------------------------------------------------------------------------
 
 Die Schneemengen beziehen sich auf das Wasseräquivalent des als Schnee
 klassifizierten Niederschlags, nicht auf die Neuschneehöhe in
@@ -96,18 +96,33 @@ rollierender Zeitfenster ausgewertet.
 
 #### Glätte und gefrierender Niederschlag
 
-Für Glätte werden Niederschlagsart beziehungsweise
-Glättewahrscheinlichkeit **und** bodennahe Temperatur gemeinsam
+Für Glätte werden Niederschlagsart beziehungsweise Wahrscheinlichkeit
+für gefrierenden Niederschlag **und** bodennahe Temperatur gemeinsam
 berücksichtigt. Die Temperatur muss höchstens **+0,5 °C** betragen.
 
--   **Markant:** MOSMIX-Wettercode 56, 57, 66 oder 67 oder mindestens 30
-    % Glättewahrscheinlichkeit.
--   **Heftig:** MOSMIX-Wettercode 57 oder 67 oder mindestens 50 %
-    Glättewahrscheinlichkeit.
--   **Extrem:** Wettercode 57 oder 67 mit mindestens 2,5 mm
-    Flüssigniederschlag innerhalb von 6 Stunden oder mindestens 70 %
-    Glättewahrscheinlichkeit mit mindestens 1,0 mm Flüssigniederschlag
-    innerhalb von 6 Stunden.
+  -----------------------------------------------------------------------
+  Warnstufe                           Auslösekriterium bei höchstens +0,5
+                                      °C
+  ----------------------------------- -----------------------------------
+  **Markant**                         MOSMIX-Wettercode 56, 57, 66 oder
+                                      67 **oder** mindestens 30 %
+                                      Wahrscheinlichkeit für gefrierenden
+                                      Niederschlag
+
+  **Heftig**                          MOSMIX-Wettercode 57 oder 67
+                                      **oder** mindestens 50 %
+                                      Wahrscheinlichkeit für gefrierenden
+                                      Niederschlag
+
+  **Extrem**                          Wettercode 57 oder 67 mit
+                                      mindestens 2,5 mm
+                                      Flüssigniederschlag innerhalb von 6
+                                      Stunden **oder** mindestens 70 %
+                                      Wahrscheinlichkeit für gefrierenden
+                                      Niederschlag mit mindestens 1,0 mm
+                                      Flüssigniederschlag innerhalb von 6
+                                      Stunden
+  -----------------------------------------------------------------------
 
 Auch für die Stufe „Extrem" muss die Temperaturbedingung von höchstens
 +0,5 °C erfüllt sein. Für die zusätzliche Flüssigmenge werden nur
